@@ -72,17 +72,26 @@ def stiffness(constants, plate):
 class _Solved(AbaqusForbiddenMixin, unittest.TestCase):
     """One isotropic and one orthotropic fit, shared by the tests that only read them."""
 
+    _shared: dict = {}  # solved once for the module: the test classes below read the same two fits
+
     @classmethod
     def setUpClass(cls):
-        cls.iso_plate = declared()
-        cls.iso_set = measured(spectrum(cls.iso_plate, ISOTROPIC))
-        cls.iso_request = request(cls.iso_set)
-        cls.iso_result, cls.iso_block = spe.run_estimation(cls.iso_set, cls.iso_plate, cls.iso_request,
-                                                           ranges={"thickness": (1.9, 2.1)})
-        cls.ortho_plate = declared(400.0, 250.0)
-        cls.ortho_set = measured(spectrum(cls.ortho_plate, ORTHOTROPIC))
-        cls.ortho_request = request(cls.ortho_set, rft.FREE)
-        cls.ortho_result, cls.ortho_block = spe.run_estimation(cls.ortho_set, cls.ortho_plate, cls.ortho_request)
+        shared = _Solved._shared
+        if not shared:
+            iso_plate = declared()
+            iso_set = measured(spectrum(iso_plate, ISOTROPIC))
+            iso_request = request(iso_set)
+            iso_result, iso_block = spe.run_estimation(iso_set, iso_plate, iso_request,
+                                                       ranges={"thickness": (1.9, 2.1)})
+            ortho_plate = declared(400.0, 250.0)
+            ortho_set = measured(spectrum(ortho_plate, ORTHOTROPIC))
+            ortho_request = request(ortho_set, rft.FREE)
+            ortho_result, ortho_block = spe.run_estimation(ortho_set, ortho_plate, ortho_request)
+            shared.update(iso_plate=iso_plate, iso_set=iso_set, iso_request=iso_request, iso_result=iso_result,
+                          iso_block=iso_block, ortho_plate=ortho_plate, ortho_set=ortho_set,
+                          ortho_request=ortho_request, ortho_result=ortho_result, ortho_block=ortho_block)
+        for name, value in shared.items():
+            setattr(cls, name, value)
 
 
 class KnownStiffnessTests(_Solved):
