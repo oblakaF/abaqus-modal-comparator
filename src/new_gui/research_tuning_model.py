@@ -1093,7 +1093,18 @@ def uncertainty_text(uncertainty: Optional[dict]) -> str:
     if not stated:
         text = "No input range was stated: every range is NOT_ASSESSED. Local sensitivities are listed below. "
     exact = "Thickness: E goes as h^-3 with the measured mass held, as h^-2 if the density were held instead; D does not depend on the thickness with the mass held. "
-    return text + exact + uncertainty["statement"]
+    refits = uncertainty.get("tracked_refits")  # PLATE-DIRECT-TRACKED-REFIT-FIX-01: what the tracked refits did
+    tracked = ""
+    if refits:
+        done = [r for r in refits if r["status"] == rru.ASSESSED]
+        moved = [r for r in done if r.get("reference_ranks_moved")]
+        failed = [r for r in refits if r["status"] != rru.ASSESSED]
+        tracked = (f" Tracked refits: {len(done)} of {len(refits)} followed the same reference branches as the result"
+                   + (f"; in {len(moved)} the reference order of the Ritz modes changed with the input and the branches "
+                      "were recognised by Ritz shape, not by rank" if moved else "")
+                   + (f"; {len(failed)} NOT_ASSESSED (no rank-only refit was made in their place): "
+                      + " | ".join(sorted({r["reason"] for r in failed})) if failed else "") + ".")
+    return text + exact + uncertainty["statement"] + tracked
 
 
 def summary_rows(result: rft.TuningResult, block: dict, stability: Optional[dict] = None,
@@ -1445,12 +1456,14 @@ def run_standalone(pset: spe.PlateModalSet, plate: rre.Plate, request: rft.Tunin
 
 def run_standalone_uncertainty(pset: spe.PlateModalSet, plate: rre.Plate, request: rft.TuningRequest,
                                result: rft.TuningResult, ranges: dict, cancel: threading.Event, progress,
-                               tracking: Optional[tuple] = None):
-    """The uncertainty service on the standalone route's own fit; None when cancelled. For a tracked result every refit
-    is tracked too (``tracking``); it never becomes a rank-only refit."""
+                               tracking: Optional[tuple] = None, block: Optional[dict] = None):
+    """The uncertainty service on the standalone route's own fit; None when cancelled. ``block``: the result's own
+    standalone-plate part, which the service requires as its provenance; ``tracking``: the context of a tracked result.
+    The service refuses a missing, stale or inconsistent context (PLATE-DIRECT-TRACKED-REFIT-FIX-01); a tracked result
+    is never refitted by frequency rank."""
     _standalone_unchanged(pset)
     _tracking_unchanged(tracking)
-    return spe.run_uncertainty(pset, plate, request, result, ranges, cancel, progress, tracking)
+    return spe.run_uncertainty(pset, plate, request, result, ranges, cancel, progress, tracking, block)
 
 
 IDENTITY_HEADERS = ("EXP record", "EXP (Hz)", "Role", "Fixed Ritz rank (hypothesis)", "Ritz at the lowest minimum (Hz)",

@@ -1272,7 +1272,8 @@ def _run_tracked(pset: PlateModalSet, plate: rre.Plate, request: rft.TuningReque
              "review": None, "thickness_range_mm": thickness_range, "shape_review": review_document(review),
              "correspondence": {"kind": rre.SHAPE_REVIEWED, "reference": reference, "fitted": fitted,
                                 "statement": TRACKED_STATEMENT},
-             "branch": branch, "minima": minima, "assumptions": list(TRACKED_ASSUMPTIONS), "validity": TRACKED_VALIDITY}
+             "branch": branch, "minima": minima, "assumptions": list(TRACKED_ASSUMPTIONS), "validity": TRACKED_VALIDITY,
+             "tracking": tracking_record(rset, plate, request)}
     block = rre._plain(block)
     block["mac_change"] = rre._plain(mac_change_rows(block["correspondence"]["reference"],
                                                      block["correspondence"]["fitted"], block["branch"]))
@@ -1280,25 +1281,179 @@ def _run_tracked(pset: PlateModalSet, plate: rre.Plate, request: rft.TuningReque
     return result, complete(block, result)
 
 
+# ----------------------------------------------------- PLATE-DIRECT-TRACKED-REFIT-FIX-01: refits of a tracked result
+#
+# The input assessment repeats the fit with one input changed. For a tracked result that is safe only when (1) the
+# refits are tracked fits of the SAME tracking context that made the result, and (2) a changed input cannot quietly
+# make "rank r at the reference" another physical mode. Both are enforced here, at the service boundary: the caller
+# gives the result's own block (its provenance), and a tracked block is refitted only with the point mapping and
+# statement it was made with. For every refit the fixed reference branches are recognised again on the changed plate by
+# their Ritz shape (the M-weighted MAC between the Ritz coefficient vectors of the two plates, whose basis lives on the
+# same normalized rectangle); the refit follows those modes, whatever their rank has become. A branch that cannot be
+# recognised, or a refit whose FIT branches were not followed, is NOT_ASSESSED with its reason. Nothing is ever
+# refitted by frequency rank in the place of a tracked refit.
+
+TRACKING_REQUIRED, TRACKING_MISMATCH, BRANCH_NOT_CARRIED = ("TRACKING_CONTEXT_REQUIRED", "TRACKING_CONTEXT_DOES_NOT_MATCH",
+                                                            "REFERENCE_BRANCH_NOT_RECOGNISED")
+
+
+def tracking_record(rset, plate: rre.Plate, request: rft.TuningRequest) -> dict:
+    """What a tracked result was tracked with: the modal set at its documented positions under the user's statements
+    (one digest), the plate, the basis degree and the fixed branch of every record."""
+    return {"set_identity": rset.identity, "plate_identity": plate.identity(), "degree": int(request.degree),
+            "parameterization": request.parameterization,
+            "branches": [[o.record, o.role, None if o.role == rft.EXCLUDED else int(o.surrogate_rank)]
+                         for o in sorted(request.observations, key=lambda item: item.record)]}
+
+
+def check_uncertainty_context(pset: PlateModalSet, plate: rre.Plate, request: rft.TuningRequest, result: rft.TuningResult,
+                              block: Optional[Mapping], tracking: Optional[tuple]) -> bool:
+    """True for a tracked result, False for a frequency-only one; every other case is refused. The result must come
+    with its own block, the block must be the block of this modal set, plate and estimate, and a tracked block must
+    come with the tracking context it records. Nothing is assumed, and nothing is downgraded to a rank-only refit."""
+    def refuse(code: str, text: str):
+        raise rre.EstimationRefused(code, text + " Nothing was refitted, and nothing is refitted by frequency rank "
+                                                 "instead.")
+
+    if not isinstance(block, Mapping) or block.get("schema") != SCHEMA:
+        refuse(rre.INVALID_INPUT, "The input assessment needs the result's own standalone-plate part (its provenance); "
+                                  "none was given.")
+    try:
+        same_plate = rre.plate_from_document(block["plate"]) == plate
+        lowest = block["minima"][0]
+        same_estimate = all(abs(float(lowest[name]) / float(result.fitted[name]) - 1.0) < 1.0e-9
+                            for name in ("E1", "E2", "G12"))
+        kind = block["correspondence"]["kind"]
+    except (KeyError, IndexError, TypeError, ValueError, ZeroDivisionError, rft.TuningRefused):
+        refuse(rre.INVALID_INPUT, "The result's standalone-plate part is incomplete: its plate, estimate or kind of "
+                                  "correspondence cannot be read.")
+    if block.get("set_identity") != pset.identity:
+        refuse(TRACKING_MISMATCH, "The result was made from another modal set than the one given.")
+    if not same_plate:
+        refuse(TRACKING_MISMATCH, "The result was made for another plate than the one given.")
+    if not same_estimate:
+        refuse(TRACKING_MISMATCH, "The given result is not the estimate its standalone-plate part describes.")
+    if kind != rre.SHAPE_REVIEWED:
+        if kind != rre.RANK_HYPOTHESIS:
+            refuse(rre.INVALID_INPUT, "The result names a kind of correspondence this route cannot have.")
+        if tracking is not None:
+            refuse(TRACKING_MISMATCH, "A tracking context was given for a frequency-only result: it was not fitted on "
+                                      "followed branches, and it is not assessed as if it had been.")
+        return False
+    if tracking is None or tracking[0] is None or tracking[1] is None:
+        refuse(TRACKING_REQUIRED, "This is a tracked result: its refits need the point mapping and the statement it was "
+                                  "fitted with, and none was given.")
+    record = block.get("tracking")
+    if not isinstance(record, Mapping):
+        refuse(TRACKING_REQUIRED, "The tracked result does not record what it was tracked with, so a tracking context "
+                                  "cannot be shown to be its own.")
+    mapping, statement = tracking
+    rset, _frame, _facts = _mapped(pset, mapping, statement, plate)
+    now = rre._plain(tracking_record(rset, plate, request))
+    differing = [name for name in ("set_identity", "plate_identity", "degree", "parameterization", "branches")
+                 if now[name] != record.get(name)]
+    if differing:
+        words = {"set_identity": "the modal file, the point-coordinate document or a statement about it",
+                 "plate_identity": "the plate", "degree": "the basis degree", "parameterization": "the fitted form",
+                 "branches": "the fixed branches or roles"}
+        refuse(TRACKING_MISMATCH, "The tracking context is not the one the result was fitted with: "
+                                  + ", ".join(words[name] for name in differing) + " changed.")
+    if (block.get("branch") or {}).get("verdict") != rre.BRANCHES_TRACKED:
+        refuse(rre.INVALID_INPUT, "The FIT branches of the result itself were not followed to its fitted values: the "
+                                  "sensitivity of such an estimate is not assessed.")
+    return True
+
+
+def carried_request(reference, plate: rre.Plate, changed: rre.Plate, request: rft.TuningRequest) -> tuple:
+    """(the request for the changed plate, what was done). ``reference``: the Ritz solution of the ORIGINAL plate at its
+    reference constants. Each fixed branch (a rank there) is recognised among the modes of the changed plate at the same
+    constants by Ritz shape, one-to-one, at the Ritz service's own tracking level; the returned request names the
+    rank that branch has on the changed plate. A branch that is not recognised is refused: it is never replaced by the
+    mode that happens to have its old rank."""
+    included = [o for o in request.observations if o.role in (rft.FIT, rft.HOLDOUT)]
+    count = reference.coefficients.shape[1]
+    solution = rre._solve(rre.plate_inputs(changed), request.degree, count, changed.reference)
+    cross = reference.coefficients.T @ reference.mass @ solution.coefficients
+    norms = (np.einsum("ij,ij->j", reference.coefficients, reference.mass @ reference.coefficients)[:, np.newaxis]
+             * np.einsum("ij,ij->j", solution.coefficients, reference.mass @ solution.coefficients)[np.newaxis, :])
+    mac = cross * cross / norms
+    rows = np.array([o.surrogate_rank - 1 for o in included], dtype=int)
+    picked, columns = rre.linear_sum_assignment(-mac[rows])
+    found = {included[i].record: (int(columns[j]) + 1, float(mac[rows[i], columns[j]])) for j, i in enumerate(picked)}
+    weak = {record: value for record, (_rank, value) in found.items() if value < rre.TRACKING_MINIMUM_MAC}
+    if weak:
+        raise rre.EstimationRefused(BRANCH_NOT_CARRIED, (
+            "The fixed reference branch of record(s) " + ", ".join(f"{record} (MAC {value:.3f})" for record, value
+                                                                    in sorted(weak.items()))
+            + f" is not recognised on the changed plate at the reference constants (tracking level "
+              f"{rre.TRACKING_MINIMUM_MAC:g}): it is ambiguous or lost there. The refit is NOT_ASSESSED; the record is "
+              "not compared with whatever mode has its old rank."))
+    moved = {o.record: [o.surrogate_rank, found[o.record][0]] for o in included if found[o.record][0] != o.surrogate_rank}
+    observations = tuple(replace(o, surrogate_rank=found[o.record][0]) if o.record in found else o
+                         for o in request.observations)
+    note = {"reference_ranks_moved": moved, "lowest_reference_mac": min(value for _rank, value in found.values())}
+    return replace(request, observations=observations, tracked_spectrum=None,
+                   correspondence=rft.DECLARED if moved else request.correspondence), note
+
+
+def _no_refit(*_args):
+    raise rre.EstimationRefused(rre.INVALID_INPUT, "There is no estimate to refit.")
+
+
 def run_uncertainty(pset: PlateModalSet, plate: rre.Plate, request: rft.TuningRequest, result: rft.TuningResult,
                     ranges: Mapping[str, Sequence[float]], cancel=None, progress=None,
-                    tracking: Optional[tuple] = None) -> Optional[dict]:
+                    tracking: Optional[tuple] = None, block: Optional[Mapping] = None) -> Optional[dict]:
     """The uncertainty service's sensitivities and one-input ranges, every refit by this route's own fit. Like that
     service it needs ONE estimate: a result with competing minima is refused there.
 
-    ``tracking``: (point mapping, statement) of a tracked result. Every refit is then a tracked fit too: the shapes are
-    reviewed again for the changed plate and the same fixed ranks are followed from there. A refit whose review or
-    tracking is refused is reported as not done with its reason; it is never replaced by a rank-only refit."""
-    if tracking is None:
+    ``block``: the standalone-plate part of ``result`` (its provenance), required. ``tracking``: (point mapping,
+    statement), required for a tracked result and refused for a frequency-only one; it must be the context the result
+    records (``check_uncertainty_context``). Every refit of a tracked result is a tracked fit of the changed plate, on
+    the reference branches of the result recognised again by Ritz shape (``carried_request``). A refit whose review,
+    tracking or branch recognition is refused, or whose FIT branches were not followed, is listed as NOT_ASSESSED with
+    its reason; it is never replaced by a rank-only refit. ``tracked_refits`` in the outcome lists what every refit
+    did."""
+    if result.status not in (rft.SUPPORTED, rft.MIRROR):  # the uncertainty service's own refusal, in its own words
+        return rru.run_uncertainty(pset, plate, request, None, result, ranges, cancel, progress, estimate=_no_refit)
+    if not check_uncertainty_context(pset, plate, request, result, block, tracking):
         return rru.run_uncertainty(pset, plate, request, None, result, ranges, cancel, progress,
                                    estimate=lambda changed, same, c, p: run_estimation(pset, changed, same, c, p))
     mapping, statement = tracking
+    top = max(o.surrogate_rank for o in request.observations if o.role in (rft.FIT, rft.HOLDOUT))
+    reference = rre._solve(rre.plate_inputs(plate), request.degree, rre._window(top, request.degree), plate.reference)
+    log = []
 
     def refit(changed, same, c, p):
-        review = shape_review(pset, mapping, statement, changed, same.degree)
-        return run_estimation(pset, changed, same, c, p, review=review, tracking=tracking)
+        entry = {"changed": {name: getattr(changed, name) for name in changed.__dataclass_fields__
+                             if getattr(changed, name) != getattr(plate, name)}, "status": rru.NOT_ASSESSED, "reason": ""}
+        log.append(entry)
+        try:
+            carried, note = carried_request(reference, plate, changed, same)
+            entry.update(note)
+            review = shape_review(pset, mapping, statement, changed, carried.degree)
+            refitted, part = run_estimation(pset, changed, carried, c, p, review=review, tracking=tracking)
+            if part is not None:
+                entry["branch_verdict"] = part["branch"]["verdict"]
+                failed = [row for row in part["branch"]["rows"] if row["status"] != rre.TRACKED and row["role"] == rft.FIT]
+                if failed or not is_tracked(part):
+                    raise rre.EstimationRefused(BRANCH_NOT_CARRIED, (
+                        "In the refit the FIT branch of record(s) " + ", ".join(
+                            f"{row['record']} ({row['status']})" for row in failed) + " was not followed from the "
+                        "reference to the fitted values (ambiguous or lost): the refit is NOT_ASSESSED."))
+                if refitted.status in (rft.SUPPORTED, rft.MIRROR):
+                    entry["status"] = rru.ASSESSED
+                else:
+                    entry["reason"] = f"the refit gives no estimate (optimizer status {refitted.status})"
+            return refitted, part
+        except rft.TuningRefused as refusal:
+            entry["reason"] = str(refusal)
+            raise
 
-    return rru.run_uncertainty(pset, plate, request, None, result, ranges, cancel, progress, estimate=refit)
+    found = rru.run_uncertainty(pset, plate, request, None, result, ranges, cancel, progress, estimate=refit)
+    if found is not None:
+        found["tracked_refits"] = rre._plain(log)
+        found["tracking"] = dict(block["tracking"])
+    return found
 
 
 def export_document(result: rft.TuningResult, block: Mapping, stability: Optional[Mapping] = None) -> dict:
@@ -1378,7 +1533,8 @@ def block_from_export(document: Mapping, result: rft.TuningResult) -> Optional[d
 
 
 __all__ = ["ASSUMPTIONS", "BRANCH_FIXED", "COMPETING", "COMPETING_TRACKED", "LABEL_TRACKED", "SHAPE_TRACKED",
-           "TRACKED_STATEMENT", "is_tracked", "mac_change_rows", "tracked_request", "EXPORT_KEY", "FRAME_TEXT", "FREQUENCY_ONLY", "INPUT_CATEGORIES", "LABEL",
+           "TRACKED_STATEMENT", "is_tracked", "mac_change_rows", "tracked_request", "BRANCH_NOT_CARRIED", "TRACKING_MISMATCH", "TRACKING_REQUIRED", "carried_request",
+           "check_uncertainty_context", "tracking_record", "EXPORT_KEY", "FRAME_TEXT", "FREQUENCY_ONLY", "INPUT_CATEGORIES", "LABEL",
            "MAPPING_CONDITIONAL", "MAPPING_DECLARED", "MAPPING_REQUIRED", "MappingStatement", "NEUTRAL_REFERENCE",
            "NO_ESTIMATE", "NO_MAPPING", "NOT_AN_IDENTITY", "PLATE_AXIS_VALUES", "PlateModalSet", "PlateShapes", "PointMapping", "SCHEMA",
            "SHAPE_LABEL", "SHAPE_SCHEMA", "SHOWN_STATUSES", "UNRESOLVED", "WITHHELD", "block_from_export", "check_request", "check_review",

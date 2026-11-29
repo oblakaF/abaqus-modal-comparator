@@ -1880,8 +1880,9 @@ class ResearchTuningPanel(QWidget):
             if spe.is_tracked(self.block) and tracking is None:
                 self._say("Not assessed: the tracked result has no live point mapping; nothing is refitted by rank instead.")
                 return False
+            block = self.block  # the result's own part: the service checks the tracking context against it
             return self._start("uncertainty", lambda cancel, solved: rm.run_standalone_uncertainty(
-                rset, plate, request, result, ranges, cancel, solved, tracking))
+                rset, plate, request, result, ranges, cancel, solved, tracking, block))
         return self._start("uncertainty", lambda cancel, solved: rm.run_uncertainty(source, rset, plate, request, review,
                                                                                    result, ranges, cancel, solved))
 

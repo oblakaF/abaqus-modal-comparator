@@ -17,6 +17,8 @@ correspondence. What is checked:
 
 from __future__ import annotations
 
+import copy
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -32,6 +34,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "tests"))
 
+from modal_core import modal_assurance_criterion  # noqa: E402
 from plate_forward_support import AbaqusForbiddenMixin  # noqa: E402
 from services import registered_ritz_estimation as rre  # noqa: E402
 from services import research_frequency_tuning as rft  # noqa: E402
@@ -316,7 +319,7 @@ class StaleReviewTests(_Recovered):
         spe.run_estimation = spy
         try:
             found = spe.run_uncertainty(c["pset"], c["plate"], c["request"], result, {"mass": (310.0, 330.0)},
-                                        tracking=c["tracking"])
+                                        tracking=c["tracking"], block=self.ortho_block)
         finally:
             spe.run_estimation = original
         self.assertTrue(calls)
@@ -326,6 +329,196 @@ class StaleReviewTests(_Recovered):
             self.assertNotEqual(rows[name]["status"], "ASSESSED")
             self.assertIn("The document gives its coordinates on a", rows[name]["reason"])
         self.assertEqual(rows["nu12"]["status"], "ASSESSED")
+        log = found["tracked_refits"]
+        self.assertEqual(len(log), found["refits"])
+        self.assertEqual(sum(1 for entry in log if entry["status"] == "ASSESSED"), 2)  # the two nu12 refits
+        self.assertTrue(all(entry["reason"] for entry in log if entry["status"] != "ASSESSED"))
+
+
+class RefitContextTests(_Recovered):
+    """PLATE-DIRECT-TRACKED-REFIT-FIX-01: the input assessment is refused at the service boundary unless it comes with
+    the result's own provenance and, for a tracked result, the tracking context that result records."""
+
+    def refused(self, code, part, **changes):
+        c = self.ortho
+        given = dict(pset=c["pset"], plate=c["plate"], request=c["request"], result=self.ortho_result,
+                     tracking=c["tracking"], block=self.ortho_block)
+        given.update(changes)
+        calls, original = [], spe.run_estimation
+        spe.run_estimation = lambda *args, **kwargs: calls.append(args) or original(*args, **kwargs)
+        try:
+            with self.assertRaises(rre.EstimationRefused) as caught:
+                spe.run_uncertainty(given["pset"], given["plate"], given["request"], given["result"],
+                                    {"mass": (310.0, 330.0)}, tracking=given["tracking"], block=given["block"])
+        finally:
+            spe.run_estimation = original
+        self.assertEqual(caught.exception.code, code, str(caught.exception))
+        self.assertIn(part, str(caught.exception))
+        self.assertIn("nothing is refitted by frequency rank instead", str(caught.exception))
+        self.assertEqual(calls, [])  # refused before any refit, of any kind
+
+    def test_a_tracked_result_without_its_provenance_or_tracking_context_is_refused(self):
+        self.refused(rre.INVALID_INPUT, "needs the result's own standalone-plate part", block=None)
+        self.refused(spe.TRACKING_REQUIRED, "need the point mapping and the statement", tracking=None)
+        self.refused(spe.TRACKING_REQUIRED, "need the point mapping and the statement", tracking=(None, None))
+        unrecorded = {key: value for key, value in self.ortho_block.items() if key != "tracking"}
+        self.refused(spe.TRACKING_REQUIRED, "does not record what it was tracked with", block=unrecorded)
+
+    def test_a_stale_mapping_statement_plate_request_or_result_is_refused(self):
+        c = self.ortho
+        moved = document(c["ids"], c["xy"] + 1.0, c["plate"])
+        changed = "the modal file, the point-coordinate document or a statement about it changed"
+        self.refused(spe.TRACKING_MISMATCH, changed, tracking=(moved, c["statement"]))
+        self.refused(spe.TRACKING_MISMATCH, changed, tracking=(c["mapping"], SAME_SESSION))
+        self.refused(spe.TRACKING_MISMATCH, "another plate", plate=plate_of(400.0, 250.0, c["plate"].reference, mass_g=321.0))
+        other = dict(c["declared"])
+        other[7], other[8] = other[8], other[7]
+        request = rft.TuningRequest(rft.observations_by_rank(c["pset"].records, holdout=(9, 10), declared=other), rft.FREE,
+                                    rft.DECLARED)
+        self.refused(spe.TRACKING_MISMATCH, "the fixed branches or roles changed", request=request)
+        roles = rft.TuningRequest(rft.observations_by_rank(c["pset"].records, holdout=(10,), declared=c["declared"]),
+                                  rft.FREE, rft.DECLARED)
+        self.refused(spe.TRACKING_MISMATCH, "the fixed branches or roles changed", request=roles)
+        fitted_ = dict(self.ortho_result.fitted, E1=self.ortho_result.fitted["E1"] * 1.01)
+        self.refused(spe.TRACKING_MISMATCH, "not the estimate", result=replace(self.ortho_result, fitted=fitted_))
+        self.refused(spe.TRACKING_MISMATCH, "another modal set",
+                     pset=modal_set([mode(k + 1, c["hz"][k] * 1.001, c["ids"], np.ones(len(c["ids"]))) for k in range(10)]))
+
+    def test_a_result_whose_own_branches_were_not_followed_is_not_assessed(self):
+        block = copy.deepcopy(self.ortho_block)
+        block["branch"]["verdict"] = rre.BRANCH_NOT_IDENTIFIABLE
+        self.refused(rre.INVALID_INPUT, "FIT branches of the result itself were not followed", block=block)
+
+    def test_a_frequency_only_result_is_assessed_as_before_and_never_with_a_tracking_context(self):
+        c = self.shear
+        request = rft.TuningRequest(rft.observations_by_rank(c["pset"].records, holdout=(8, 9)), rft.FREE)
+        result, block = spe.run_estimation(c["pset"], c["plate"], request)
+        self.assertFalse(spe.is_tracked(block))
+        self.assertNotIn("tracking", block)
+        single = replace(result, status=rft.SUPPORTED)  # stands for a frequency-only result with one estimate
+        with self.assertRaises(rre.EstimationRefused) as caught:
+            spe.run_uncertainty(c["pset"], c["plate"], request, single, {}, tracking=c["tracking"], block=block)
+        self.assertEqual(caught.exception.code, spe.TRACKING_MISMATCH)
+        self.assertIn("A tracking context was given for a frequency-only result", str(caught.exception))
+        calls, original = [], spe.run_estimation
+
+        def quick(*args, **kwargs):  # the refit itself is not what is tested here: how it is asked for is
+            calls.append((args[2], kwargs))
+            return single, block
+
+        spe.run_estimation = quick
+        try:
+            found = spe.run_uncertainty(c["pset"], c["plate"], request, single, {"mass": (310.0, 330.0)}, block=block)
+        finally:
+            spe.run_estimation = original
+        self.assertEqual(len(calls), found["refits"])
+        self.assertTrue(all(asked is request and not kwargs for asked, kwargs in calls))  # the same plain rank request
+        self.assertNotIn("tracked_refits", found)
+        self.assertEqual({row["status"] for row in found["sensitivity"]}, {"ASSESSED"})
+
+
+class RefitBranchTests(AbaqusForbiddenMixin, unittest.TestCase):
+    """Refits of a tracked result on a changed plate. One assessment is shared: the plate widened from 250 to 300 mm,
+    where two of the fixed reference modes change their order, and lengthened from 400 to 440 mm, where two fixed
+    reference modes mix and cannot be told apart any more."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.c = c = case((30000.0, 20000.0, 9000.0), (36000.0, 17000.0, 11000.0), (400.0, 250.0), 8, (7, 8),
+                         with_plan=False)
+        cls.result, cls.block = fitted(c)
+        cls.asked, original = [], spe.run_estimation
+
+        def spy(*args, **kwargs):
+            cls.asked.append((args[1], args[2], kwargs.get("tracking")))
+            return original(*args, **kwargs)
+
+        spe.run_estimation = spy
+        try:
+            cls.found = spe.run_uncertainty(c["pset"], c["plate"], c["request"], cls.result,
+                                            {"width": (250.0, 300.0), "length": (400.0, 440.0)}, tracking=c["tracking"],
+                                            block=cls.block)
+        finally:
+            spe.run_estimation = original
+        cls.log = cls.found["tracked_refits"]
+
+    def entry(self, **changed):
+        return next(entry for entry in self.log if entry["changed"] == changed)
+
+    def test_the_result_records_what_it_was_tracked_with(self):
+        record = self.block["tracking"]
+        self.assertEqual(record["degree"], self.c["request"].degree)
+        self.assertEqual(record["branches"], [[o.record, o.role, o.surrogate_rank] for o in self.c["request"].observations])
+        self.assertEqual(self.found["tracking"], record)
+
+    def test_small_perturbations_are_tracked_refits_on_the_same_branches(self):
+        small = [e for e in self.log if any(abs(value / getattr(self.c["plate"], name) - 1.0) < 0.011
+                                            for name, value in e["changed"].items())]
+        self.assertEqual(len(small), 6)  # length, width and nu12 by -/+ 1 %
+        for e in small:
+            self.assertEqual(e["status"], "ASSESSED", e)
+            self.assertEqual(e["reference_ranks_moved"], {})
+            self.assertGreater(e["lowest_reference_mac"], 0.99)
+            self.assertEqual(e["branch_verdict"], rre.BRANCHES_TRACKED)
+        rows = {row["input"]: row for row in self.found["sensitivity"] if row["method"].startswith("the same fit")}
+        for name in ("length", "width", "nu12"):
+            self.assertEqual(rows[name]["status"], "ASSESSED")
+            self.assertTrue(all(np.isfinite(value) for value in rows[name]["exponents"].values()))
+        self.assertTrue(all(tracking is self.c["tracking"] for _plate, _request, tracking in self.asked))
+
+    def test_a_reference_mode_crossing_under_a_perturbation_is_followed_by_shape_not_by_rank(self):
+        e = self.entry(width_mm=300.0)
+        moved = {int(record): ranks for record, ranks in e["reference_ranks_moved"].items()}
+        self.assertTrue(moved, e)  # on the wider plate the fixed reference modes have other ranks
+        self.assertGreaterEqual(e["lowest_reference_mac"], rre.TRACKING_MINIMUM_MAC)
+        plate, request, _tracking = next(item for item in self.asked if item[0].width_mm == 300.0)
+        ranks = {o.record: o.surrogate_rank for o in request.observations}
+        nominal = {o.record: o.surrogate_rank for o in self.c["request"].observations}
+        for record, (before, after) in moved.items():
+            self.assertEqual((nominal[record], ranks[record]), (before, after))
+        self.assertEqual({r: k for r, k in ranks.items() if r not in moved}, {r: k for r, k in nominal.items() if r not in moved})
+        # the mode asked for on the wider plate has the shape of the nominal reference mode, on the same relative grid
+        xy = self.c["xy"]
+        _hz, before_shapes = ritz_at(self.c["plate"], xy, self.c["plate"].reference, count=12)
+        _hz, after_shapes = ritz_at(plate, xy * np.array([1.0, 300.0 / 250.0]), plate.reference, count=12)
+        for record, (before, after) in moved.items():
+            self.assertGreater(modal_assurance_criterion(before_shapes[:, before - 1], after_shapes[:, after - 1]), 0.85)
+            self.assertLess(modal_assurance_criterion(before_shapes[:, before - 1], after_shapes[:, before - 1]), 0.3)
+
+    def test_a_reference_branch_that_cannot_be_recognised_is_not_assessed_and_says_why(self):
+        e = self.entry(length_mm=440.0)
+        self.assertEqual(e["status"], "NOT_ASSESSED")
+        self.assertIn("is not recognised on the changed plate", e["reason"])
+        self.assertIn("not compared with whatever mode has its old rank", e["reason"])
+        self.assertFalse(any(plate.length_mm == 440.0 for plate, _request, _tracking in self.asked))  # no fit at all
+        row = next(row for row in self.found["ranges"] if row["input"] == "length" and row["value"] == 440.0)
+        self.assertEqual(row["status"], "NOT_ASSESSED")
+        self.assertIn("is not recognised on the changed plate", row["reason"])
+        self.assertIsNone(row["values"])
+
+    def test_a_refit_that_lost_a_fit_branch_is_not_assessed(self):
+        """The refit ends with a FIT branch that was not followed (made so here): its numbers are not used."""
+        c, original = self.c, spe.run_estimation
+
+        def lossy(*args, **kwargs):
+            part = copy.deepcopy(self.block)
+            part["branch"]["rows"][2].update(status=rre.LOST, role=rft.FIT)
+            part["branch"]["verdict"] = rre.BRANCH_NOT_IDENTIFIABLE
+            return self.result, part
+
+        spe.run_estimation = lossy
+        try:
+            found = spe.run_uncertainty(c["pset"], c["plate"], c["request"], self.result, {"nu12": (0.29, 0.31)},
+                                        tracking=c["tracking"], block=self.block)
+        finally:
+            spe.run_estimation = original
+        self.assertTrue(found["tracked_refits"])
+        for e in found["tracked_refits"]:
+            self.assertEqual(e["status"], "NOT_ASSESSED")
+            self.assertIn("was not followed from the reference to the fitted values", e["reason"])
+        self.assertTrue(all(row["status"] == "NOT_ASSESSED" and row["reason"] for row in found["sensitivity"]
+                            if row["method"].startswith("the same fit")))
+        self.assertTrue(all(row["status"] == "NOT_ASSESSED" for row in found["ranges"] if row["input"] == "nu12"))
 
 
 class SavedTrackedResultTests(_Recovered):
