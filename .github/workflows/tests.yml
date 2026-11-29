@@ -63,7 +63,7 @@ jobs:
         run: python tests/ci_blas_threading_probe.py --rounds 0 --out machine-before.json --title "machine before the suite"
       - name: Run unit tests (full suite, one process)
         shell: bash
-        timeout-minutes: 60
+        timeout-minutes: 80
         run: |
           # CI-LINUX-PERF-ROOT-CAUSE-1: once a minute, beside the suite: load, free memory and swap, CPU time by kind.
           ( while true; do
