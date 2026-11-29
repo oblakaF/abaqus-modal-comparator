@@ -262,6 +262,13 @@ class ResearchTuningPanel(QWidget):
         # registration, no shape review); the same form and result area serve it, with the FE-only parts hidden
         self.standalone = False
         self.plate_path = ""
+        # PLATE-DIRECT-SHAPE-REVIEW-01: the point-coordinate document of the standalone plate, when one is chosen; a
+        # shape review exists only with it and with the user's statements about it
+        self.mapping: Optional[spe.PointMapping] = None
+        self._review_key = None
+        self.shape_plot_data = b""
+        self._ask_points = self._dialog_points
+        self._ask_save_review = self._dialog_save_review
         self.review: Optional[dict] = None  # the shape review of the entered plate, when it is current
         self.review_table: Optional[dict] = None
         self.block: Optional[dict] = None  # the registered-estimation part of the shown result
@@ -918,12 +925,13 @@ class ResearchTuningPanel(QWidget):
         self.registered_check = _label("", "warnings")
         self.registered_check.setObjectName("tuningRegisteredCheck")
         form.addWidget(self.registered_check)
+        self._build_mapping(form)
         row = QHBoxLayout()
         self.review_button = QPushButton("Review Ritz shapes")
         self.review_button.setObjectName("regReview")
         self.review_button.setMinimumHeight(32)
         self.review_button.clicked.connect(lambda: self.review_shapes())
-        row.addWidget(fe_only(self.review_button))
+        row.addWidget(self.review_button)
         row.addStretch(1)
         form.addLayout(row)
         self.review_note = _label(rm.RANK_ONLY_NOTE, "hint")
@@ -931,6 +939,9 @@ class ResearchTuningPanel(QWidget):
         form.addWidget(self.review_note)
         for key, title in (("reg_frame", "How the Ritz rectangle is tied to the registered frame"),
                            ("reg_mac", "Shape review: MAC of the records against the Ritz modes"),
+                           ("plate_shape_records", rm.SHAPE_RECORD_TITLE),
+                           ("plate_shape_ambiguous", rm.SHAPE_AMBIGUOUS_TITLE),
+                           ("plate_shape_groups", rm.SHAPE_GROUP_TITLE),
                            ("reg_correspondence", "The correspondence of section 2 against the reviewed shapes"),
                            ("reg_groups", "Close Ritz modes: individual and group agreement, kept apart")):
             caption = _label(title, "sectionTitle")
@@ -939,15 +950,113 @@ class ResearchTuningPanel(QWidget):
             box = QVBoxLayout()
             form.addLayout(box)
             self.review_boxes[key] = (caption, box)
+            if key == "reg_mac":
+                self._build_shape_view(form)
         self.review_summary = _label("", "warnings")
         self.review_summary.setObjectName("tuningReviewSummary")
         self.review_summary.setVisible(False)
         form.addWidget(self.review_summary)
+        self.shape_limits = _label("", "warnings")
+        self.shape_limits.setObjectName("tuningShapeLimits")
+        self.shape_limits.setVisible(False)
+        form.addWidget(self.shape_limits)
+        row = QHBoxLayout()
+        self.shape_export_button = QPushButton("Export shape review...")
+        self.shape_export_button.setObjectName("tuningExportShapeReview")
+        self.shape_export_button.clicked.connect(lambda: self.export_shape_review())
+        self.shape_export_button.setVisible(False)
+        row.addWidget(self.shape_export_button)
+        row.addStretch(1)
+        form.addLayout(row)
+        self.shape_export_note = _label("", "hint")
+        self.shape_export_note.setObjectName("tuningShapeExportNote")
+        self.shape_export_note.setVisible(False)
+        form.addWidget(self.shape_export_note)
         self.reg_fixed = QCheckBox(rm.FIX_CHECK)
         self.reg_fixed.setObjectName("regFixed")
         self.reg_fixed.toggled.connect(lambda on: self._fix_toggled(on))
         form.addWidget(self.reg_fixed)
         form.addWidget(_label(rm.FIX_TEXT, "hint"))
+
+    def _build_mapping(self, form) -> None:
+        """PLATE-DIRECT-SHAPE-REVIEW-01: the point-coordinate document of a standalone plate and what the user states
+        about it. Shown for a standalone plate only; nothing here is ticked or filled by the program."""
+        self._standalone_only: list = []
+
+        def only(widget):
+            self._standalone_only.append(widget)
+            return widget
+
+        form.addWidget(only(_label(rm.MAPPING_TITLE, "sectionTitle")))
+        form.addWidget(only(_label(rm.MAPPING_INTRO, "hint")))
+        self.points_field = QLineEdit()
+        self.points_field.setObjectName("tuningPointsFile")
+        self.points_field.setAccessibleName("Standalone plate: point-coordinate document")
+        self.points_field.setReadOnly(True)
+        self.points_field.setPlaceholderText("not chosen")
+        self.points_field.setMinimumWidth(80)
+        form.addWidget(only(self.points_field))
+        row = QHBoxLayout()
+        self.points_button = QPushButton(rm.MAPPING_CHOOSE)
+        self.points_button.setObjectName("tuningChoosePoints")
+        self.points_button.clicked.connect(lambda: self.choose_points_file())
+        row.addWidget(only(self.points_button))
+        self.points_clear_button = QPushButton("Remove the document")
+        self.points_clear_button.setObjectName("tuningClearPoints")
+        self.points_clear_button.clicked.connect(lambda: self.clear_points())
+        row.addWidget(only(self.points_clear_button))
+        row.addStretch(1)
+        form.addLayout(row)
+        self.points_state = _label(rm.MAPPING_NONE, "hint")
+        self.points_state.setObjectName("tuningPointsState")
+        form.addWidget(only(self.points_state))
+        self.points_identity_box = QVBoxLayout()
+        form.addLayout(self.points_identity_box)
+        self.map_fields, self.map_checks = {}, {}
+        for key, caption in (("evidence", rm.MAPPING_EVIDENCE), ("carryover", rm.MAPPING_CARRYOVER)):
+            field = QLineEdit()
+            field.setObjectName(f"tuningMap_{key}")
+            field.setAccessibleName(caption)
+            field.setMinimumWidth(80)
+            field.textChanged.connect(lambda _t: self._mapping_edited())
+            self.map_fields[key] = (only(_label(caption)), only(field))
+        for key, caption, hint in (("frame", rm.MAPPING_FRAME_CHECK, rm.MAPPING_FRAME_TEXT),
+                                   ("normal", rm.MAPPING_NORMAL_CHECK, ""),
+                                   ("session", rm.MAPPING_SESSION_CHECK, rm.MAPPING_SESSION_TEXT)):
+            check = QCheckBox(caption)
+            check.setObjectName(f"tuningMap_{key}")
+            check.toggled.connect(lambda _on: self._mapping_edited())
+            self.map_checks[key] = (only(check), only(_label(hint, "hint")) if hint else None)
+        for widget in (*self.map_fields["evidence"], *self.map_checks["frame"], self.map_checks["normal"][0],
+                       *self.map_checks["session"], *self.map_fields["carryover"]):
+            form.addWidget(widget)
+
+    def _build_shape_view(self, form) -> None:
+        """One measured shape beside one Ritz shape, chosen by the reader. A drawing of the review; it selects nothing."""
+        row = QHBoxLayout()
+        self.shape_record = QComboBox()
+        self.shape_record.setObjectName("tuningShapeRecord")
+        self.shape_record.setAccessibleName("Shape drawing: experimental record")
+        self.shape_rank = QComboBox()
+        self.shape_rank.setObjectName("tuningShapeRank")
+        self.shape_rank.setAccessibleName("Shape drawing: Ritz mode")
+        self.shape_caption = QLabel("Draw EXP record")  # plain labels: a wrapping label gets no width beside a drop-down
+        self.shape_rank_caption = QLabel("beside Ritz mode")
+        for widget in (self.shape_caption, self.shape_record, self.shape_rank_caption, self.shape_rank):
+            row.addWidget(widget)
+        row.addStretch(1)
+        form.addLayout(row)
+        self.shape_record.currentIndexChanged.connect(lambda _i: self._shape_record_changed())
+        self.shape_rank.currentIndexChanged.connect(lambda _i: self._show_shape_plot())
+        self.shape_plot = QLabel()
+        self.shape_plot.setObjectName("tuningShapePlot")
+        self.shape_plot.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.shape_plot.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.shape_plot.setMinimumSize(1, 1)
+        form.addWidget(self.shape_plot)
+        self._shape_view = (self.shape_caption, self.shape_record, self.shape_rank_caption, self.shape_rank, self.shape_plot)
+        for widget in self._shape_view:
+            widget.setVisible(False)
 
     def _line(self, layout, key: str, caption: str, mark=lambda widget: widget) -> None:
         layout.addWidget(mark(_label(caption)))
@@ -973,6 +1082,9 @@ class ResearchTuningPanel(QWidget):
             self.registered_form.setVisible(shown)
         for widget in self._fe_only:
             widget.setVisible(not standalone)
+        for widget in self._standalone_only:
+            widget.setVisible(standalone)
+        self.review_button.setText(rm.SHAPE_REVIEW_BUTTON if standalone else "Review Ritz shapes")
         for choice in self.reg_categories.values():
             choice.buttons[-1].setVisible(not standalone)  # "From FE"
             if standalone and choice.value() == rre.IMPORTED_FE:
@@ -1135,6 +1247,7 @@ class ResearchTuningPanel(QWidget):
 
     def _leave_standalone(self, text: str) -> None:
         self.standalone, self.plate_path = False, ""
+        self._forget_points()
         self.plate_field.setText("")
         self.plate_field.setToolTip("")
         self._table("standalone_identity", None, (), (), 0)
@@ -1184,8 +1297,10 @@ class ResearchTuningPanel(QWidget):
                     rm.standalone_identity_rows(pset), 1)
         self.registered_form.setVisible(True)
         self.registered_state.setText(rm.REGISTERED_NONE)
+        self._forget_points()
         self.standalone_state.setText(f"Standalone plate in use: {len(pset.records)} curve-fitted records of "
-                                      f"{pset.source.get('modal_set_title', '')}. Frequencies only; no mode shape is compared.")
+                                      f"{pset.source.get('modal_set_title', '')}. The fit uses frequencies only; mode "
+                                      "shapes are compared only in a shape review, with a point-coordinate document.")
         self._show_records()
         self._registered_changed()
         self.state.setText("Modal file read. Enter the plate, set the roles and fix the correspondence hypothesis.")
@@ -1246,8 +1361,8 @@ class ResearchTuningPanel(QWidget):
         return True
 
     def _correspondence_signature(self) -> tuple:
-        return (tuple(sorted(self.roles().items())), self.declared.text().strip(),
-                None if self.review is None else (self.review["set_identity"], self.review["plate_identity"]))
+        return (tuple(sorted(self.roles().items())), self.declared.text().strip(),  # a standalone review fixes nothing
+                None if self.review is None or self.standalone else (self.review["set_identity"], self.review["plate_identity"]))
 
     def _fix_toggled(self, on: bool) -> None:
         self._fixed_signature = self._correspondence_signature() if on else None
@@ -1261,15 +1376,23 @@ class ResearchTuningPanel(QWidget):
             self.reg_fixed.setChecked(False)
             self.reg_fixed.blockSignals(False)
 
-    def _drop_review(self) -> None:
-        self.review, self._review_plate = None, None
+    def _drop_review(self, unfix: bool = True) -> None:
+        """``unfix`` False: a standalone plate's review went out of date. Its hypothesis of section 2 never rested on
+        the review, so the fixing stays."""
+        self.review, self._review_plate, self._review_key = None, None, None
+        self.review_table = None
+        self.shape_plot_data = b""
         for key, (caption, _box) in self.review_boxes.items():
             self._table(key, None, (), (), 0)
             caption.setVisible(False)
         if self.reg_fields:
             self.review_summary.setVisible(False)
             self.review_note.setText(rm.STANDALONE_RANK_NOTE if self.standalone else rm.RANK_ONLY_NOTE)
-        self._unfix()
+            for widget in (*self._shape_view, self.shape_limits, self.shape_export_button, self.shape_export_note):
+                widget.setVisible(False)
+            self.shape_plot.clear()
+        if unfix:
+            self._unfix()
 
     def _stale_registered_result(self) -> None:
         if self.registered is not None and self.result is not None and self.saved_path is None and self._active is None:
@@ -1284,7 +1407,7 @@ class ResearchTuningPanel(QWidget):
             return
         plate, problems = self._plate()
         if self.review is not None and (plate is None or plate != self._review_plate):
-            self._drop_review()
+            self._drop_review(unfix=not self.standalone)
         self._stale_registered_result()
         self.registered_check.setText("Not ready: " + " ".join(problems) if problems else "")
         self.registered_check.setVisible(bool(problems))
@@ -1292,12 +1415,14 @@ class ResearchTuningPanel(QWidget):
 
     def review_shapes(self) -> bool:
         """The MAC of every record against every Ritz rank at the reference constants, in the background."""
-        if self.registered is None or self._active is not None or self.standalone:
-            return False  # a standalone plate has no point mapping: there is no shape to review
+        if self.registered is None or self._active is not None:
+            return False
         plate, problems = self._plate()
         if problems:
             self._say("Not reviewed: " + " ".join(problems))
             return False
+        if self.standalone:
+            return self._review_standalone(plate)
         try:
             degree = int(self.degree.text())
             if not 4 <= degree <= 24:
@@ -1312,7 +1437,215 @@ class ResearchTuningPanel(QWidget):
         self.state.setText("Evaluating the Ritz shapes at the registered points...")
         return self._start("review", lambda _cancel, _s: rre.shape_review(rset, plate, degree))
 
+    # ------------------------------------------------------------------ PLATE-DIRECT-SHAPE-REVIEW-01: the standalone review
+
+    def _dialog_points(self, start: str) -> str:
+        path, _f = QFileDialog.getOpenFileName(self, "Choose the point-coordinate document", start, rm.POINTS_FILTER)
+        return path
+
+    def _dialog_save_review(self, start: str) -> str:
+        path, _f = QFileDialog.getSaveFileName(self, "Export shape review", start, rm.SHAPE_REVIEW_FILTER)
+        return path
+
+    def _forget_points(self) -> None:
+        self.mapping = None
+        if not self.reg_fields:
+            return
+        self.points_field.setText("")
+        self.points_field.setToolTip("")
+        self.points_state.setText(rm.MAPPING_NONE)
+        self._table("points_identity", None, (), (), 0)
+        for _caption, field in self.map_fields.values():
+            field.blockSignals(True)
+            field.setText("")
+            field.blockSignals(False)
+        for check, _hint in self.map_checks.values():  # a statement about one document is never carried to another
+            check.blockSignals(True)
+            check.setChecked(False)
+            check.blockSignals(False)
+
+    def choose_points_file(self, path: Optional[str] = None) -> bool:
+        """Choose the document that gives the measurement points their x, y on the plate. It is read once, with its
+        SHA-256; every statement about an earlier document is cleared."""
+        if not self.standalone or self.registered is None or self._active not in QUIET_JOBS:
+            return False
+        start = str(Path(self.mapping.source["path"]).parent) if self.mapping is not None else ""
+        path = path if path is not None else self._ask_points(start)
+        if not path:
+            return False
+        self._drop_review(unfix=False)
+        self._forget_points()
+        try:
+            mapping = rm.read_point_coordinates(path)
+        except rm.ReadFailed as error:
+            self.points_state.setText(f"Not read: {error}")
+            self._say(f"The point-coordinate document was not read: {error}")
+            self._refresh()
+            return False
+        self.mapping = mapping
+        self.points_field.setText(str(path))
+        self.points_field.setToolTip(str(path))
+        self._table("points_identity", self.points_identity_box, ("Point-coordinate document", "Value"),
+                    rm.mapping_identity_rows(mapping), 1)
+        self.points_state.setText(f"Document read: {len(mapping.point_ids)} points. State below where it comes from and "
+                                  "what it means; the program verifies none of it.")
+        self._say("")
+        self._refresh()
+        return True
+
+    def clear_points(self) -> bool:
+        if not self.standalone or self._active not in QUIET_JOBS:
+            return False
+        self._drop_review(unfix=False)
+        self._forget_points()
+        self._refresh()
+        return True
+
+    def set_mapping(self, **values) -> None:
+        """Enter the statements about the document (for tests and scripted use): evidence, carryover, frame, normal,
+        session."""
+        for key in ("evidence", "carryover"):
+            if key in values:
+                self.map_fields[key][1].setText(str(values[key]))
+        for key in ("frame", "normal", "session"):
+            if key in values:
+                self.map_checks[key][0].setChecked(bool(values[key]))
+
+    def mapping_statement(self) -> spe.MappingStatement:
+        return spe.MappingStatement(self.map_fields["evidence"][1].text().strip(), self.map_checks["frame"][0].isChecked(),
+                                    self.map_checks["normal"][0].isChecked(), self.map_checks["session"][0].isChecked(),
+                                    self.map_fields["carryover"][1].text().strip())
+
+    def _mapping_edited(self) -> None:
+        """A statement about the document changed: a review made under other statements is dropped at once."""
+        if self.standalone and self.review is not None:
+            self._drop_review(unfix=False)
+        self._refresh()
+
+    def _degree(self) -> Optional[int]:
+        try:
+            degree = int(self.degree.text())
+        except ValueError:
+            return None
+        return degree if 4 <= degree <= 24 else None
+
+    def _review_standalone(self, plate: rre.Plate) -> bool:
+        """The shape review of a standalone plate, in the background. Every refusal is said: a missing document or
+        statement leaves the frequency-only diagnostic as it was."""
+        degree = self._degree()
+        if degree is None:
+            self._say("Not reviewed: the Ritz basis degree must be a whole number between 4 and 24.")
+            return False
+        pset, mapping, statement = self.registered, self.mapping, self.mapping_statement()
+        try:
+            spe.check_review(pset, mapping, statement if mapping is not None else None, plate)  # before any thread
+        except rft.TuningRefused as refusal:
+            self._say(f"Not reviewed: {refusal}")
+            return False
+        self._say("")
+        self._drop_review(unfix=False)
+        self._review_plate = plate
+        self._review_key = spe.review_key(pset, mapping, statement, plate, degree)
+        self.state.setText("Evaluating the Ritz shapes at the documented points...")
+        return self._start("review", lambda _cancel, _s: rm.run_shape_review(pset, mapping, statement, plate, degree))
+
+    def current_review(self, plate: Optional[rre.Plate]) -> Optional[dict]:
+        """The standalone review, while it is the review of the present file, document, statements, plate and degree."""
+        if not self.standalone or self.review is None or self.registered is None or plate is None:
+            return None
+        key = spe.review_key(self.registered, self.mapping, self.mapping_statement(), plate, self._degree())
+        return self.review if key == self._review_key else None
+
+    def _show_standalone_review(self, review: dict) -> None:
+        self.review = review
+        self.review_note.setText(rm.SHAPE_REVIEW_NOTE)
+        tables = {"reg_frame": (("Item", "Value"), rm.frame_rows(review), 1),
+                  "reg_mac": (rm.review_headers(review), rm.review_rows(review), 0),
+                  "plate_shape_records": (rm.SHAPE_RECORD_HEADERS, rm.shape_record_rows(review), 7),
+                  "plate_shape_ambiguous": (rm.SHAPE_AMBIGUOUS_HEADERS, rm.shape_ambiguous_rows(review), 3),
+                  "plate_shape_groups": (rm.SHAPE_GROUP_HEADERS, rm.shape_group_rows(review), 1)}
+        for key, (headers, rows, stretch) in tables.items():
+            caption, box = self.review_boxes[key]
+            caption.setVisible(bool(rows) or key in ("plate_shape_ambiguous", "plate_shape_groups"))
+            self._table(key, box, headers, rows or (("none",) + ("",) * (len(headers) - 1),), stretch)
+        self.review_boxes["reg_frame"][0].setText(rm.SHAPE_FRAME_TITLE)
+        self.review_boxes["reg_mac"][0].setText("Shape review: the full MAC matrix of the records against the Ritz modes "
+                                                "(diagnostic, no pairing)")
+        self.shape_limits.setText(rm.shape_limitations_text(review))
+        self.shape_limits.setVisible(True)
+        self.shape_export_button.setVisible(True)
+        self.shape_export_note.setText("")
+        self.shape_export_note.setVisible(False)
+        for combo, items in ((self.shape_record, [(f"{record} ({hz:.2f} Hz)", record) for record, hz in review["records"]]),
+                             (self.shape_rank, [(f"{rank} ({hz:.2f} Hz)", rank)
+                                                for rank, hz in zip(review["ranks"], review["ritz_hz"])])):
+            combo.blockSignals(True)
+            combo.clear()
+            for text, data in items:
+                combo.addItem(text, data)
+            combo.blockSignals(False)
+        for widget in self._shape_view:
+            widget.setVisible(True)
+        self._shape_record_changed()
+        self._show_review_correspondence()
+        mapping = review["mapping"]
+        self.state.setText(f"Shapes reviewed at the reference constants: {len(review['records'])} records against "
+                           f"{len(review['ranks'])} Ritz modes on {review['dof_count']} measured DOFs; point mapping "
+                           + ("CONDITIONAL (carried over from another session)." if mapping["conditional"] else
+                              "declared, not verified."))
+
+    def _shape_record_changed(self) -> None:
+        """Another record is drawn: the Ritz mode beside it is the one the MAC table shows as most alike. The reader may
+        choose any other; the choice is a view and is stored nowhere."""
+        if self.review is None or not self.standalone:
+            return
+        record = self.shape_record.currentData()
+        row = next((r for r in self.review.get("records_review", ()) if r["record"] == record), None)
+        if row is not None:
+            index = self.shape_rank.findData(row["best_rank"])
+            if index >= 0 and index != self.shape_rank.currentIndex():
+                self.shape_rank.setCurrentIndex(index)  # draws
+                return
+        self._show_shape_plot()
+
+    def _show_shape_plot(self) -> None:
+        if self.review is None or not self.standalone:
+            return
+        record, rank = self.shape_record.currentData(), self.shape_rank.currentData()
+        if record is None or rank is None:
+            return
+        width = max(400, self.shape_plot.width() or 900)
+        ratio = self.devicePixelRatioF()
+        self.shape_plot_data = rm.shape_plot(self.review, record, rank, width, 400, ratio) or b""
+        pixmap = QPixmap()
+        if self.shape_plot_data and pixmap.loadFromData(self.shape_plot_data, "PNG"):
+            pixmap.setDevicePixelRatio(ratio)
+            self.shape_plot.setPixmap(pixmap)
+            self.shape_plot.setFixedHeight(400)
+
+    def export_shape_review(self, path: Optional[str] = None) -> bool:
+        """The shown shape review as a JSON record and a readable text beside it. It is a diagnostic record of its own:
+        no fit is needed for it and none is made."""
+        if not self.standalone or self.review is None or self._active not in QUIET_JOBS:
+            return False
+        path = path if path is not None else self._ask_save_review("standalone_plate_shape_review.json")
+        if not path:
+            return False
+        try:
+            written, text = rm.write_shape_review(self.review, path)
+        except Exception as error:  # noqa: BLE001  (a message, never a silent failure of an export)
+            self._say(f"Not exported: {type(error).__name__}: {error}")
+            return False
+        self.shape_export_note.setText(f"Shape review exported: {written} and {text.name}")
+        self.shape_export_note.setVisible(True)
+        return True
+
     def _show_review(self, review: dict) -> None:
+        if review.get("schema") == spe.SHAPE_SCHEMA:
+            self._show_standalone_review(review)
+            return
+        self.review_boxes["reg_frame"][0].setText("How the Ritz rectangle is tied to the registered frame")
+        self.review_boxes["reg_mac"][0].setText("Shape review: MAC of the records against the Ritz modes")
         self.review = review
         self.review_note.setText(rm.REVIEW_NOTE)
         tables = {"reg_frame": (("Item", "Value"), rm.frame_rows(review), 1),
@@ -1333,7 +1666,11 @@ class ResearchTuningPanel(QWidget):
         try:
             observations = self.build_request().observations
             rft.validate_correspondence(observations)
-            table = rre.review_correspondence(self.review, self.registered, self._review_plate, observations)
+            if self.standalone:
+                table = spe.review_correspondence(self.review, self.registered, self.mapping, self.mapping_statement(),
+                                                  self._review_plate, observations)
+            else:
+                table = rre.review_correspondence(self.review, self.registered, self._review_plate, observations)
         except (ValueError, KeyError) as error:
             for key in ("reg_correspondence", "reg_groups"):
                 self._table(key, None, (), (), 0)
@@ -1349,7 +1686,9 @@ class ResearchTuningPanel(QWidget):
         rows = rm.group_rows(table)
         caption.setVisible(bool(rows))
         self._table("reg_groups", box, rm.GROUP_HEADERS, rows, 2)
-        self.review_summary.setText(rm.correspondence_summary_text(table))
+        self.review_summary.setText(rm.correspondence_summary_text(table) + (
+            " This compares your frequency-rank hypothesis with the reviewed shapes; it changes neither the hypothesis "
+            "nor the fit, and no record is excluded by it." if self.standalone else ""))
         self.review_summary.setVisible(True)
 
     def _run_registered(self) -> bool:
@@ -1365,7 +1704,7 @@ class ResearchTuningPanel(QWidget):
                 raise ValueError("The Ritz basis degree must be between 4 and 24.")
             ranges = {}
             if self.standalone:
-                review = None
+                review = self.current_review(plate)  # a diagnostic beside the result; the fit never reads it
                 ranges, range_problems = self._ranges()
                 if range_problems:
                     raise ValueError("Ranges not usable: " + " ".join(range_problems))
@@ -1384,7 +1723,7 @@ class ResearchTuningPanel(QWidget):
             self._say("Not started: the record -> Ritz rank correspondence is not fixed. Review it and tick the fixing "
                       "statement; a fit never starts on a correspondence nobody fixed.")
             return False
-        text = (rm.standalone_confirmation_text(self.registered, plate, request, ranges) if self.standalone else
+        text = (rm.standalone_confirmation_text(self.registered, plate, request, ranges, review) if self.standalone else
                 rm.confirmation_text(self.registered, plate, request, review is not None, self.review_table))
         if not self._ask_confirm("Run one research fit", text):
             self._say("")
@@ -1398,7 +1737,7 @@ class ResearchTuningPanel(QWidget):
         self.state.setText("Checking the source files and fitting...")
         if self.standalone:
             return self._start("registered_fit", lambda cancel, solved: rm.run_standalone(rset, plate, request, ranges,
-                                                                                           cancel, solved))
+                                                                                           cancel, solved, review))
         return self._start("registered_fit", lambda cancel, solved: rm.run_registered(source, rset, plate, request, review,
                                                                                        cancel, solved))
 
@@ -1645,7 +1984,7 @@ class ResearchTuningPanel(QWidget):
             except ValueError:
                 degree = None
             if self.review is not None and degree != self.review["degree"]:
-                self._drop_review()  # the review was made with another basis
+                self._drop_review(unfix=not self.standalone)  # the review was made with another basis
             elif self._fixed_signature is not None and self._fixed_signature != self._correspondence_signature():
                 self._unfix()  # the correspondence that was fixed is not the one shown now
             self._show_review_correspondence()
@@ -2598,7 +2937,11 @@ class ResearchTuningPanel(QWidget):
         self.plate_button.setEnabled(not running)
         self.registered_form.setEnabled(not running)
         if self.reg_fields:
-            self.review_button.setEnabled(not running and self.registered is not None and not self.standalone)
+            self.review_button.setEnabled(not running and self.registered is not None)
+            self.points_button.setEnabled(not running)
+            self.points_clear_button.setEnabled(not running and self.mapping is not None)
+            self.map_fields["carryover"][1].setEnabled(not self.map_checks["session"][0].isChecked())
+            self.shape_export_button.setEnabled(not running and self.standalone and self.review is not None)
         self.run_button.setText("Run research fit..." if self.registered is not None else "Run tuning")
         live = self.result is not None and self.result.status != rft.CANCELLED and self.saved_path is None
         self.stability_button.setEnabled(not running and live)

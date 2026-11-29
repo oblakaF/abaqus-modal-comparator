@@ -64,22 +64,99 @@ CORRESPONDENCE_STATEMENT = ("UNVERIFIED CORRESPONDENCE HYPOTHESIS, fixed by the 
 
 
 @dataclass(frozen=True)
+class PlateShapes:
+    """PLATE-DIRECT-SHAPE-REVIEW-01: the measured shapes of the records at their measured DOFs, as read. No position on
+    the plate belongs to them: that comes only from a point-coordinate document and the user's statements."""
+
+    point_ids: tuple  # one per measured DOF: the point id as text
+    components: tuple  # one per measured DOF: "x", "y" or "z", the experimental component that was measured
+    values: np.ndarray  # (records, DOFs), complex as read
+    identity: str
+
+    @property
+    def labels(self) -> tuple:
+        return tuple(f"{point}:{component}" for point, component in zip(self.point_ids, self.components))
+
+    @property
+    def point_count(self) -> int:
+        return len(set(self.point_ids))
+
+
+@dataclass(frozen=True)
 class PlateModalSet:
-    """The curve-fitted records of one experimental file: numbers and frequencies only. It carries no registration."""
+    """The curve-fitted records of one experimental file: numbers and frequencies, and the measured shapes when the file
+    gives them with explicit measured DOFs. It carries no registration."""
 
     source: dict  # experimental_file, experimental_path, experimental_sha256, experimental_size, modal_set_title, ...
     records: tuple  # (record number as read, Hz)
     identity: str
+    shapes: Optional[PlateShapes] = None  # None: frequency-only diagnostics remain available
+    shapes_problem: str = ""  # why the file's shapes cannot be compared, when they cannot
 
     registration = {}  # no physical registration exists in this route
     pairs = ()
     labels = ()
 
 
+def _point_key(value) -> str:
+    """A point id as text: whole numbers without a decimal part, so that 12, 12.0 and "12" name the same point."""
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, float) and math.isfinite(value) and value == int(value):
+        return str(int(value))
+    text = str(value).strip()
+    try:
+        number = float(text)
+    except ValueError:
+        return text
+    return str(int(number)) if math.isfinite(number) and number == int(number) else text
+
+
+def plate_shapes(modes: Sequence) -> PlateShapes:
+    """The measured DOFs of the records, by the registered route's own rules: an explicit measured-DOF mask, the same
+    points and the same mask in every record, a finite value at every measured DOF. Nothing is assumed or completed."""
+    modes = list(modes)
+    if not modes:
+        raise rre.EstimationRefused(rre.UNSUPPORTED_MEASUREMENT, "The modal set holds no record with a shape.")
+    reference = np.asarray(modes[0].node_ids, dtype=object)
+    masks = []
+    for mode in modes:
+        explicit = rre._explicit_measurement_mask(mode)
+        if explicit is None:
+            raise rre.EstimationRefused(rre.UNSUPPORTED_MEASUREMENT,
+                                        f"Record {mode.number} has no explicit measured-DOF mask: its measured directions "
+                                        "are not known, and none is assumed.")
+        if len(mode.node_ids) != len(reference) or any(str(a) != str(b) for a, b in zip(mode.node_ids, reference)):
+            raise rre.EstimationRefused(rre.UNSUPPORTED_MEASUREMENT, f"Record {mode.number} is not given on the same points "
+                                                                     f"as record {modes[0].number}.")
+        masks.append(np.asarray(explicit, dtype=bool))
+    if any(not np.array_equal(mask, masks[0]) for mask in masks[1:]):
+        raise rre.EstimationRefused(rre.UNSUPPORTED_MEASUREMENT, "The measured DOFs differ between the records of the set.")
+    rows, columns = np.nonzero(masks[0])
+    if not rows.size:
+        raise rre.EstimationRefused(rre.UNSUPPORTED_MEASUREMENT, "The modal set has no measured DOF.")
+    values = np.array([rre._vectors_on_nodes(mode, reference)[rows, columns] for mode in modes])
+    if not (np.all(np.isfinite(values.real)) and np.all(np.isfinite(values.imag))):
+        raise rre.EstimationRefused(rre.UNSUPPORTED_MEASUREMENT, "A record has no value at a measured DOF.")
+    points = tuple(_point_key(reference[row]) for row in rows)
+    components = tuple("xyz"[column] for column in columns)
+    if len(set(zip(points, components))) != len(points):
+        raise rre.EstimationRefused(rre.UNSUPPORTED_MEASUREMENT, "A measurement point is given more than once in the file.")
+    numbers = [int(mode.number) for mode in modes]
+    return PlateShapes(points, components, values, rre._digest(numbers, points, components, values))
+
+
 def modal_set(*, experimental_file: str, experimental_path: str = "", experimental_sha256: str, experimental_size: int = 0,
-              modal_set_title: str = "", records: Sequence, other_fitted_sets: Sequence[str] = ()) -> PlateModalSet:
+              modal_set_title: str = "", records: Sequence, other_fitted_sets: Sequence[str] = (),
+              modes: Optional[Sequence] = None) -> PlateModalSet:
     """The records as read. Refused: no record, a repeated record number, a frequency that is not positive and finite,
-    a file without a content identity."""
+    a file without a content identity.
+
+    ``modes`` (PLATE-DIRECT-SHAPE-REVIEW-01): the importer's mode objects of the same records. Their measured shapes
+    are kept when they can be compared; when they cannot, the reason is kept instead and the set stays usable for the
+    frequency-only route. The identity of the set (numbers and frequencies) does not depend on them."""
     if not str(experimental_sha256).strip():
         raise rre.EstimationRefused(rre.INVALID_INPUT, "The experimental file has no content identity (it changed while "
                                                        "it was read, or could not be read again). Choose it again.")
@@ -99,7 +176,17 @@ def modal_set(*, experimental_file: str, experimental_path: str = "", experiment
     source = {"experimental_file": str(experimental_file), "experimental_path": str(experimental_path),
               "experimental_sha256": str(experimental_sha256), "experimental_size": int(experimental_size),
               "modal_set_title": str(modal_set_title), "other_fitted_sets": [str(title) for title in other_fitted_sets]}
-    return PlateModalSet(source, rows, rre._digest(source, rows))
+    shapes, problem = None, ""
+    if modes is not None:
+        try:
+            if [int(mode.number) for mode in modes] != numbers:
+                raise rre.EstimationRefused(rre.UNSUPPORTED_MEASUREMENT, "The shapes are not those of the records read.")
+            shapes = plate_shapes(modes)
+        except rre.EstimationRefused as refusal:
+            problem = str(refusal)
+        except (AttributeError, TypeError, ValueError, IndexError) as error:
+            problem = f"The shapes of the file could not be read as measured DOFs ({type(error).__name__}: {error})."
+    return PlateModalSet(source, rows, rre._digest(source, rows), shapes, problem)
 
 
 def plate_problems(plate: rre.Plate) -> list:
@@ -137,6 +224,413 @@ def check_request(pset: PlateModalSet, plate: rre.Plate, request: rft.TuningRequ
 def _surrogate(inputs: rft.AbaqusPlateInputs, request: rft.TuningRequest) -> rft.Surrogate:
     included = [o for o in request.observations if o.role in (rft.FIT, rft.HOLDOUT)]
     return rft.Surrogate(inputs, request.degree, max(max(o.surrogate_rank for o in included) + 4, 12))
+
+
+# ------------------------------------------------------------------------- PLATE-DIRECT-SHAPE-REVIEW-01: the shape review
+#
+# A measured shape can be compared with a Ritz shape only when the measurement points have a position on the plate. This
+# route holds no registration, so the positions come from ONE document that the user chooses (point id, x, y in the
+# plate frame) together with the user's statements about it. The program checks what can be checked without a
+# threshold of its own: every measured point is in the document once, every position is finite and inside the entered
+# rectangle, and the measured component is one and the same. It verifies nothing else. Coordinates recorded in another
+# session are a CONDITIONAL CARRYOVER and are named so in every output. No orientation, mirror or offset is tried, no
+# pair is made and no record is excluded: the review is a diagnostic at DECLARED reference constants.
+
+SHAPE_SCHEMA = "standalone-plate-shape-review/1"
+SHAPE_LABEL = ("STANDALONE_PLATE_SHAPE_REVIEW — DIAGNOSTIC_AT_DECLARED_REFERENCE_CONSTANTS — POINT_MAPPING_DECLARED_NOT_VERIFIED "
+               "— NO_PAIRING — NOT_A_REGISTRATION — NOT_PRODUCTION_AUTO_ID")
+MAPPING_REQUIRED = "POINT_MAPPING_REQUIRED"
+MAPPING_DECLARED = "DECLARED_POINT_COORDINATES_OF_THE_SAME_SESSION_NOT_VERIFIED_BY_THE_PROGRAM"
+MAPPING_CONDITIONAL = "CONDITIONAL_CARRYOVER_OF_POINT_COORDINATES_FROM_ANOTHER_SESSION_NOT_VERIFIED"
+FRAME_TEXT = ("origin at one corner of the plate, x along the length a, y along the width b, both in mm, seen from the "
+              "measured side")
+_ID_KEYS, _XY_KEYS, _PLATE_KEYS = ("point_ids", "unv_node_ids"), ("xy_mm", "scan_points_panel_mm"), ("plate_mm",
+                                                                                                      "panel_dimensions_mm")
+
+
+@dataclass(frozen=True)
+class PointMapping:
+    """The point coordinates of one document, as written. It states positions; it is not a registration."""
+
+    source: dict  # file, path, sha256, size, schema, document_status, document_sources
+    point_ids: tuple
+    xy_mm: np.ndarray  # (points, 2)
+    document_plate_mm: Optional[tuple]  # the plate plan the document states, when it states one
+    identity: str
+
+
+@dataclass(frozen=True)
+class MappingStatement:
+    """What the user states about the document. Nothing has a default that could pass for a statement."""
+
+    evidence: str = ""  # where the coordinates come from (the independent record)
+    frame_stated: bool = False  # the coordinates are in the plate frame of FRAME_TEXT
+    normal_stated: bool = False  # the measured component is the motion normal to the plate
+    same_session: bool = False  # recorded in the session of this modal file; otherwise a conditional carryover
+    carryover_basis: str = ""  # on what the carryover from another session rests (needed when not the same session)
+
+    @property
+    def status(self) -> str:
+        return MAPPING_DECLARED if self.same_session else MAPPING_CONDITIONAL
+
+
+def point_coordinates(document, *, file: str, path: str = "", sha256: str, size: int = 0) -> PointMapping:
+    """The coordinates of a document: a mapping with point ids and their x, y in mm (``point_ids`` / ``xy_mm``, or the
+    corrected scan reconstruction's ``unv_node_ids`` / ``scan_points_panel_mm``), or rows of (id, x, y). Refused: a
+    missing part, unequal counts, a repeated id, a value that is not a finite number, a file without an identity."""
+
+    def refuse(text: str):
+        raise rre.EstimationRefused(rre.INVALID_INPUT, f"The point-coordinate document {file} is not usable: {text}")
+
+    if not str(sha256).strip():
+        refuse("it has no content identity (it changed while it was read, or could not be read again).")
+    info = {"schema": "", "document_status": "", "document_sources": ""}
+    plate_mm = None
+    if isinstance(document, Mapping):
+        ids = next((document[key] for key in _ID_KEYS if key in document), None)
+        xy = next((document[key] for key in _XY_KEYS if key in document), None)
+        if ids is None or xy is None:
+            refuse("it needs the point ids (" + " or ".join(_ID_KEYS) + ") and their x, y in mm (" + " or ".join(_XY_KEYS) + ").")
+        plate_mm = next((document[key] for key in _PLATE_KEYS if key in document), None)
+        info["schema"] = str(document.get("schema", ""))
+        info["document_status"] = str(document.get("status", ""))
+        sources = document.get("sources")
+        if isinstance(sources, Mapping):
+            info["document_sources"] = "; ".join(
+                f"{name}: {value.get('file', '')}" for name, value in sources.items()
+                if isinstance(value, Mapping) and value.get("file"))
+    else:
+        rows = list(document)
+        ids, xy = [row[0] for row in rows if len(row) >= 3], [row[1:3] for row in rows if len(row) >= 3]
+        if len(ids) != len(rows):
+            refuse("every row needs a point id, x and y.")
+    if isinstance(ids, (str, bytes)) or isinstance(xy, (str, bytes)):
+        refuse("the point ids and coordinates must be lists.")
+    try:
+        keys = tuple(_point_key(value) for value in ids)
+        values = np.array([[float(v) for v in row] for row in xy], dtype=float)
+    except (TypeError, ValueError):
+        refuse("a coordinate is not a number.")
+    if not keys:
+        refuse("it holds no point.")
+    if values.ndim != 2 or values.shape != (len(keys), 2):
+        refuse(f"{len(keys)} point ids but coordinates of shape {values.shape}; every point needs exactly x and y.")
+    if not np.all(np.isfinite(values)):
+        refuse(f"{int(np.sum(~np.all(np.isfinite(values), axis=1)))} point(s) have a coordinate that is not a finite number.")
+    repeated = sorted({key for key in keys if keys.count(key) > 1})
+    if repeated:
+        refuse("point id(s) " + ", ".join(repeated[:8]) + " are given more than once.")
+    if plate_mm is not None:
+        try:
+            plate_mm = tuple(float(v) for v in plate_mm)
+        except (TypeError, ValueError):
+            refuse("its plate dimensions are not numbers.")
+        if len(plate_mm) != 2 or not all(math.isfinite(v) and v > 0.0 for v in plate_mm):
+            refuse("its plate dimensions must be two positive numbers (mm).")
+    source = {"file": str(file), "path": str(path), "sha256": str(sha256), "size": int(size), **info}
+    return PointMapping(source, keys, values, plate_mm, rre._digest(source, keys, values, plate_mm))
+
+
+def statement_problems(statement: MappingStatement) -> list:
+    problems = []
+    if not str(statement.evidence).strip():
+        problems.append("State where the point coordinates come from (the independent record of the positions).")
+    if not statement.frame_stated:
+        problems.append(f"State that the coordinates are in the plate frame ({FRAME_TEXT}).")
+    if not statement.normal_stated:
+        problems.append("State that the measured component is the motion normal to the plate.")
+    if not statement.same_session and not str(statement.carryover_basis).strip():
+        problems.append("The coordinates are not stated to be of this modal file's session: state on what their carryover "
+                        "from the other session rests (for example the owner's statement that the same points were "
+                        "scanned). The review then stays conditional on it.")
+    return problems
+
+
+def _mapped(pset: PlateModalSet, mapping: Optional[PointMapping], statement: Optional[MappingStatement],
+            plate: rre.Plate) -> tuple:
+    """(the set at its documented positions, the plate frame, the facts of the mapping), or the refusal.
+
+    The set is given in the form the registered route's shape functions read (``RegisteredSet``), with the plate's own
+    corner frame in the place of FE coordinates; it is not a registration and is never stored as one."""
+    problems = plate_problems(plate)
+    if problems:
+        raise rre.EstimationRefused(rre.INVALID_INPUT, " ".join(problems))
+    if tuple(plate.reference) == NEUTRAL_REFERENCE:
+        raise rre.EstimationRefused(rre.INVALID_INPUT, "Enter the reference Ex, Ey and Gxy: the shapes are reviewed at "
+                                                       "DECLARED reference stiffnesses, and nothing is fitted to make the "
+                                                       "review.")
+    if pset.shapes is None:
+        raise rre.EstimationRefused(rre.UNSUPPORTED_MEASUREMENT, "The measured shapes of this modal file cannot be compared: "
+                                    + (pset.shapes_problem or "the file gave no shapes.") + " The frequency-only "
+                                    "diagnostic stays available.")
+    if mapping is None or statement is None:
+        raise rre.EstimationRefused(MAPPING_REQUIRED, NO_MAPPING + " Choose a point-coordinate document to compare shapes; "
+                                                                   "the frequency-only diagnostic stays available.")
+    problems = statement_problems(statement)
+    if problems:
+        raise rre.EstimationRefused(MAPPING_REQUIRED, " ".join(problems))
+    shapes = pset.shapes
+    components = sorted(set(shapes.components))
+    if len(components) != 1:
+        raise rre.EstimationRefused(rre.UNSUPPORTED_MEASUREMENT,
+                                    "The file measures the components " + ", ".join(components) + ". This route places no "
+                                    "experimental axis in the plate: it compares one measured component that is stated to "
+                                    "be normal to the plate, and treats no other measurement as transverse motion.")
+    position = {key: index for index, key in enumerate(mapping.point_ids)}
+    missing = [point for point in shapes.point_ids if point not in position]
+    if missing:
+        raise rre.EstimationRefused(MAPPING_REQUIRED, f"{len(missing)} of {len(shapes.point_ids)} measured points have no "
+                                                      "coordinate in the document (for example point " + missing[0]
+                                                      + "): no position is guessed or interpolated.")
+    a, b = float(plate.length_mm), float(plate.width_mm)
+    if mapping.document_plate_mm is not None:
+        stated = mapping.document_plate_mm
+        if any(abs(s - e) > rre.EDGE_ROUNDING * e for s, e in zip(stated, (a, b))):
+            raise rre.EstimationRefused(MAPPING_REQUIRED, f"The document gives its coordinates on a {stated[0]:g} x "
+                                                          f"{stated[1]:g} mm plate (x by y); the entered plate is {a:g} x "
+                                                          f"{b:g} mm (length a by width b). Nothing is turned, exchanged or "
+                                                          "scaled to make them agree.")
+    xy = mapping.xy_mm[[position[point] for point in shapes.point_ids]]
+    low, high = np.zeros(2), np.array([a, b])
+    over = np.maximum(np.maximum(low - xy, xy - high), 0.0)
+    outside = np.any(over > rre.EDGE_ROUNDING * high, axis=1)
+    if np.any(outside):
+        raise rre.EstimationRefused(MAPPING_REQUIRED, f"{int(np.sum(outside))} of {len(xy)} measured points lie outside the "
+                                                      f"entered {a:g} x {b:g} mm plate (by up to {float(np.max(over)):.4g} "
+                                                      "mm) in the stated corner frame: these are not positions on this plate.")
+    xy = np.clip(xy, low, high)
+    distinct = np.unique(np.round(xy, 9), axis=0)
+    if len(distinct) != len(xy):
+        raise rre.EstimationRefused(MAPPING_REQUIRED, f"{len(xy) - len(distinct)} measured point(s) share a position with "
+                                                      "another point: the document does not place the points separately.")
+    if len(distinct) < 3 or np.linalg.matrix_rank(distinct - distinct.mean(axis=0)) < 2:
+        raise rre.EstimationRefused(MAPPING_REQUIRED, "The measured points lie on one line (or are fewer than three): a "
+                                                      "plate shape cannot be told on them.")
+    count = len(xy)
+    directions = np.tile(np.array([0.0, 0.0, 1.0]), (count, 1))
+    registration = {"registration_hash": rre._digest(mapping.identity, statement.__dict__, shapes.identity),
+                    "kind": statement.status, "fe_unit": "mm"}
+    points = np.column_stack((xy, np.zeros(count)))
+    rset = rre.RegisteredSet(dict(pset.source), registration, pset.records, shapes.labels, points, directions,
+                             shapes.values, (0.0, 0.0, 0.0), (a, b, 0.0), (),
+                             rre._digest(pset.identity, registration, points, shapes.values))
+    conditional = not statement.same_session
+    gaps = (float(xy[:, 0].min()), float(a - xy[:, 0].max()), float(xy[:, 1].min()), float(b - xy[:, 1].max()))
+    lines = (
+        ("Point mapping", (MAPPING_CONDITIONAL if conditional else MAPPING_DECLARED) + ". The program verifies no position: "
+                          "it checks only that every measured point is in the document once and lies inside the entered "
+                          "plate."),
+        ("Coordinate document", f"{mapping.source['file']}, SHA-256 {mapping.source['sha256'][:16]}…, "
+                                f"{len(mapping.point_ids)} points" + (f"; schema {mapping.source['schema']}"
+                                                                      if mapping.source.get("schema") else "")),
+        ("The document about itself", (mapping.source.get("document_status") or "no status written in the document")
+                                      + (f" Sources named in it: {mapping.source['document_sources']}."
+                                         if mapping.source.get("document_sources") else "")),
+        ("Evidence stated by the user", str(statement.evidence).strip()),
+        ("Session of the coordinates", "stated by the user to be the session of this modal file" if not conditional else
+                                       "ANOTHER SESSION — CONDITIONAL CARRYOVER, NOT VERIFIED. It rests on: "
+                                       + str(statement.carryover_basis).strip()),
+        ("Plate frame", f"DECLARED BY THE USER: {FRAME_TEXT}. Ritz x = length a ({a:g} mm), y = width b ({b:g} mm). No "
+                        "other orientation, mirror or offset was tried."),
+        ("Measured DOFs", f"{count} at {shapes.point_count} points, experimental component {components[0]} only, as the "
+                          "file marks them; stated by the user to be normal to the plate (transverse w). Complex values "
+                          "are compared as read."),
+        ("Points on the plate", f"x from {xy[:, 0].min():.4g} to {xy[:, 0].max():.4g} mm, y from {xy[:, 1].min():.4g} to "
+                                f"{xy[:, 1].max():.4g} mm; distance to the edges x = 0 / x = a / y = 0 / y = b: "
+                                + " / ".join(f"{gap:.3g}" for gap in gaps) + " mm"
+                                + (f"; {len(mapping.point_ids) - shapes.point_count} further point(s) of the document are "
+                                   "not measured in this file" if len(mapping.point_ids) > shapes.point_count else "")),
+    )
+    frame = rre.Frame((xy[:, 0] - 0.5 * a) * 1.0e-3, (xy[:, 1] - 0.5 * b) * 1.0e-3, directions, None, lines)
+    facts = {"status": statement.status, "conditional": conditional, "document": dict(mapping.source),
+             "mapping_identity": mapping.identity, "evidence": str(statement.evidence).strip(),
+             "carryover_basis": str(statement.carryover_basis).strip() if conditional else "",
+             "frame": FRAME_TEXT, "component": components[0], "dof_count": count, "point_count": shapes.point_count,
+             "xy_mm": xy}
+    return rset, frame, facts
+
+
+def check_review(pset: PlateModalSet, mapping: Optional[PointMapping], statement: Optional[MappingStatement],
+                 plate: rre.Plate) -> None:
+    """Every refusal of a shape review, before anything is solved."""
+    _mapped(pset, mapping, statement, plate)
+
+
+def _displayed(values: np.ndarray) -> tuple:
+    """(the real part of a complex shape after the one phase rotation that makes it largest, the share of the shape
+    that this real part holds). For drawing only; every MAC uses the complex values as read."""
+    values = np.asarray(values, dtype=complex)
+    rotated = values * np.exp(-0.5j * np.angle(np.sum(values ** 2)))
+    norm = float(np.vdot(values, values).real)
+    return rotated.real, (float(np.sum(rotated.real ** 2)) / norm if norm > 0.0 else 0.0)
+
+
+def review_limitations(facts: Mapping) -> list:
+    """What the review does not establish. Always given with it."""
+    limits = []
+    if facts["conditional"]:
+        limits.append("CONDITIONAL: the point coordinates were recorded in another session. Their carryover to this modal "
+                      "file is not verified by any instrument record; it rests on: " + facts["carryover_basis"] + ". If "
+                      "the points of this session lie elsewhere, every MAC here changes.")
+    else:
+        limits.append("The point coordinates are stated by the user to be of this session; the program has no instrument "
+                      "record to check them against.")
+    limits += [
+        "The plate frame of the document (which corner is the origin, which edge is x, the measured side) is the user's "
+        "statement. A turned or mirrored frame gives other MAC values; none was tried, and none is chosen by MAC.",
+        "The Ritz shapes are those of the DECLARED reference stiffnesses, of a free homogeneous Kirchhoff plate. Other "
+        "stiffnesses give other shapes inside groups of close modes; nothing was fitted to raise a MAC.",
+        "A MAC is computed on the measured DOFs only (one transverse component). It is a diagnostic: no record is paired "
+        "with a Ritz mode, no record is excluded and no mode identity is established by this review.",
+        "This is not a physical registration and it changes no accepted registration, gate or status.",
+    ]
+    return limits
+
+
+def shape_review(pset: PlateModalSet, mapping: Optional[PointMapping], statement: Optional[MappingStatement],
+                 plate: rre.Plate, degree: int = 14) -> dict:
+    """The MAC of every record against every Ritz rank at the declared reference constants, at the documented points
+    (``registered_ritz_estimation.shape_review`` on this route's frame), with what a reader needs beside it: the
+    frequencies, for every record the Ritz modes it resembles most, the ambiguous records, the groups of close Ritz modes
+    with their subspace values, the shapes for drawing, and the limitations. Nothing is paired, fitted or excluded."""
+    rset, frame, facts = _mapped(pset, mapping, statement, plate)
+    review = rre.shape_review(rset, plate, degree, frame=frame)
+    shown = len(review["ranks"])
+    solution = rre._solve(rre.plate_inputs(plate), degree, rre._window(len(rset.records), degree), plate.reference)
+    ritz = rre._ritz_shapes(solution, rre.observation_set(rset, frame))[:, :shown]  # (DOFs, ranks)
+    mac = np.asarray(review["mac"], dtype=float)
+    hz = np.asarray(review["ritz_hz"], dtype=float)
+    groups = [list(group) for group in review["close_groups"]]
+    groups += [list(group) for group in review["degenerate_groups"] if list(group) not in groups]
+    group_of = {rank: index for index, group in enumerate(groups) for rank in group}
+    degenerate = {rank for group in review["degenerate_groups"] for rank in group}
+    best = [int(np.argmax(row)) + 1 for row in mac]
+    rows = []
+    for index, (record, record_hz) in enumerate(rset.records):
+        order = np.argsort(mac[index])[::-1]
+        first, second = int(order[0]) + 1, (int(order[1]) + 1 if shown > 1 else None)
+        nearest = int(np.argmin(np.abs(np.log(hz / record_hz)))) + 1
+        sharing = [other for position, (other, _hz) in enumerate(rset.records) if position != index and best[position] == first]
+        reasons = []
+        if first in degenerate:
+            reasons.append(f"its most alike Ritz mode {first} is exactly degenerate at the reference: that mode's own shape "
+                           "is not defined")
+        elif first in group_of:
+            reasons.append("its most alike Ritz mode " + str(first) + " lies among close Ritz modes (ranks "
+                           + ", ".join(map(str, groups[group_of[first]])) + "), which mix under small changes")
+        if sharing:
+            reasons.append("record(s) " + ", ".join(map(str, sharing)) + f" resemble the same Ritz mode {first} most")
+        _real, real_share = _displayed(rset.values[index])
+        rows.append({"record": record, "hz": record_hz, "best_rank": first, "best_hz": float(hz[first - 1]),
+                     "best_mac": float(mac[index, first - 1]), "second_rank": second,
+                     "second_mac": None if second is None else float(mac[index, second - 1]),
+                     "frequency_difference": float(hz[first - 1] / record_hz - 1.0),
+                     "nearest_rank": nearest, "nearest_hz": float(hz[nearest - 1]),
+                     "nearest_mac": float(mac[index, nearest - 1]),
+                     "span_share": float(rre.clusters.subspace_mac(ritz, rset.values[index])),
+                     "real_share": real_share, "group": group_of.get(first), "ambiguous": bool(reasons),
+                     "reasons": reasons})
+    group_rows = []
+    for index, group in enumerate(groups):
+        members = [rank for rank in group if rank <= shown]
+        if not members:
+            continue
+        model = ritz[:, [rank - 1 for rank in members]]
+        inside = [row for row in rows if row["best_rank"] in members]
+        item = {"ranks": members, "ritz_hz": [float(hz[rank - 1]) for rank in members],
+                "exactly_degenerate": any(rank in degenerate for rank in members),
+                "records": [[row["record"], row["best_rank"], row["best_mac"],
+                             float(rre.clusters.subspace_mac(model, rset.values[position_of(rset, row["record"])]))]
+                            for row in inside],
+                "subspace_mac": None, "subspace_note": ""}
+        if len(inside) >= 2:
+            measured = np.column_stack([rset.values[position_of(rset, row["record"])] for row in inside])
+            try:
+                item["subspace_mac"] = float(rre.clusters.subspace_mac(model, measured))
+                item["subspace_note"] = (f"{len(inside)} records against the {len(members)} Ritz modes of the group on "
+                                         f"{model.shape[0]} DOFs; a group value, not an identity of any record")
+            except ValueError as error:
+                item["subspace_note"] = f"NOT_AVAILABLE: {error}"
+        else:
+            item["subspace_note"] = (f"NOT_AVAILABLE: {len(inside)} record(s) resemble a mode of this group most; a "
+                                     "subspace of records needs at least two.")
+        group_rows.append(item)
+    review.update({
+        "schema": SHAPE_SCHEMA, "label": SHAPE_LABEL, "plate": rre.plate_document(plate), "source": dict(pset.source),
+        "mapping": {key: value for key, value in facts.items() if key != "xy_mm"},
+        "records_review": rows, "groups": group_rows,
+        "ambiguous_records": [row["record"] for row in rows if row["ambiguous"]],
+        "limitations": review_limitations(facts),
+        "display": {"x_mm": facts["xy_mm"][:, 0], "y_mm": facts["xy_mm"][:, 1],
+                    "measured": np.array([_displayed(values)[0] for values in rset.values]), "ritz": ritz.T.copy()},
+    })
+    return review
+
+
+def position_of(rset, record: int) -> int:
+    return next(index for index, (number, _hz) in enumerate(rset.records) if number == record)
+
+
+def review_key(pset: PlateModalSet, mapping: Optional[PointMapping], statement: Optional[MappingStatement],
+               plate: Optional[rre.Plate], degree) -> tuple:
+    """What a review was made for; a review is current only while this is unchanged."""
+    return (pset.identity, None if pset.shapes is None else pset.shapes.identity, None if mapping is None else mapping.identity,
+            statement, None if plate is None else plate.identity(), degree)
+
+
+def review_correspondence(review: Mapping, pset: PlateModalSet, mapping: PointMapping, statement: MappingStatement,
+                          plate: rre.Plate, observations: Sequence[rft.Observation]) -> dict:
+    """The rank hypothesis of section 2 against the reviewed shapes, by the registered route's own table (no MAC limit).
+    It changes nothing in the hypothesis and nothing in the fit, which stays a frequency-only fit."""
+    rset, frame, _facts = _mapped(pset, mapping, statement, plate)
+    return rre.review_correspondence(review, rset, plate, observations, frame=frame)
+
+
+_REVIEW_KEYS = ("schema", "label", "degree", "reference", "records", "ranks", "ritz_hz", "mac", "close_groups",
+                "degenerate_groups", "frame", "dof_count", "plate", "source", "mapping", "records_review", "groups",
+                "ambiguous_records", "limitations")
+
+
+def review_document(review: Mapping) -> dict:
+    """The review as it is saved: every table and statement, without the shapes that are kept for drawing only."""
+    return rre._plain({key: review[key] for key in _REVIEW_KEYS})
+
+
+def review_from_document(document) -> dict:
+    """A saved review, checked: the tables are shown as saved, the label and the limitations are this program's own (a
+    file cannot make its mapping less conditional than its saved facts say)."""
+    if not isinstance(document, dict) or document.get("schema") != SHAPE_SCHEMA:
+        raise rft.TuningRefused("The export holds a shape review of another version; it is not opened.")
+    missing = [key for key in _REVIEW_KEYS if key not in document]
+    if missing:
+        raise rft.TuningRefused(f"The saved shape review is incomplete: {', '.join(missing)} missing.")
+    try:
+        review = dict(document)
+        mapping = dict(review["mapping"])
+        mapping["conditional"] = mapping.get("status") != MAPPING_DECLARED
+        mapping["status"] = MAPPING_CONDITIONAL if mapping["conditional"] else MAPPING_DECLARED
+        mapping["carryover_basis"] = str(mapping.get("carryover_basis", "")) or "not stated in the file"
+        review["mapping"] = mapping
+        review["label"] = SHAPE_LABEL
+        review["limitations"] = review_limitations(mapping)
+        mac = np.asarray(review["mac"], dtype=float)
+        if mac.shape != (len(review["records"]), len(review["ranks"])) or len(review["ritz_hz"]) != len(review["ranks"]):
+            raise ValueError("the MAC table does not have one row per record and one column per Ritz rank")
+        if not np.all(np.isfinite(mac)) or np.any(mac < 0.0) or np.any(mac > 1.0 + 1.0e-12):
+            raise ValueError("a MAC value is not a number between 0 and 1")
+        for row in review["records_review"]:
+            row["record"], row["hz"], row["best_rank"], row["best_mac"], row["ambiguous"], row["reasons"]
+        for group in review["groups"]:
+            group["ranks"], group["ritz_hz"], group["records"], group["subspace_note"]
+        for line in review["frame"]:
+            line[0], line[1]
+        rre.plate_from_document(review["plate"])
+    except rft.TuningRefused:
+        raise
+    except (KeyError, TypeError, ValueError, AttributeError, IndexError) as error:
+        raise rft.TuningRefused(f"The saved shape review is damaged ({type(error).__name__}: {error}).") from None
+    review.pop("display", None)
+    return review
 
 
 # ---------------------------------------------------------------------------------------------- what stays unresolved
@@ -413,10 +907,13 @@ def thickness_range_of(plate: rre.Plate, ranges: Optional[Mapping[str, Sequence[
 
 
 def run_estimation(pset: PlateModalSet, plate: rre.Plate, request: rft.TuningRequest, cancel=None, progress=None,
-                   ranges: Optional[Mapping[str, Sequence[float]]] = None) -> tuple:
+                   ranges: Optional[Mapping[str, Sequence[float]]] = None, review: Optional[Mapping] = None) -> tuple:
     """(result, block). ``request`` holds the FIXED rank hypothesis and roles; ``ranges``: the stated input ranges, of
     which only the thickness is used here (for the conditional moduli). Refused before anything is solved: an
-    inadmissible plate, an invalid correspondence, too few FIT records, an invalid thickness range."""
+    inadmissible plate, an invalid correspondence, too few FIT records, an invalid thickness range.
+
+    ``review`` (PLATE-DIRECT-SHAPE-REVIEW-01): a current shape review of the same plate, kept beside the result as a
+    diagnostic. It takes no part in the fit, which stays a frequency-only fit under the fixed rank hypothesis."""
     inputs = check_request(pset, plate, request)
     thickness_range = thickness_range_of(plate, ranges)
     names = rft.PARAMETERIZATIONS[request.parameterization]
@@ -448,6 +945,7 @@ def run_estimation(pset: PlateModalSet, plate: rre.Plate, request: rft.TuningReq
     block = {"schema": SCHEMA, "label": LABEL, "source": pset.source, "registration": {}, "set_identity": pset.identity,
              "plate": rre.plate_document(plate), "records": [[record, hz] for record, hz in pset.records], "fe_pairs": [],
              "frame": [], "review": None, "thickness_range_mm": thickness_range,
+             "shape_review": None if review is None else review_document(review),
              "correspondence": {"kind": rre.RANK_HYPOTHESIS, "reference": None, "fitted": None,
                                 "statement": CORRESPONDENCE_STATEMENT},
              "branch": {"verdict": rre.BRANCHES_NOT_FOLLOWED, "rows": [],
@@ -510,6 +1008,8 @@ def block_from_export(document: Mapping, result: rft.TuningResult) -> Optional[d
         for row in block["identities"]["rows"]:
             row["record"], row["status"], row["note"], row["role"]
         block["identities"]["ambiguity"], block["identities"]["statement"]
+        if block.get("shape_review") is not None:
+            block["shape_review"] = review_from_document(block["shape_review"])
         complete(block, result)
     except rft.TuningRefused:
         raise
@@ -518,8 +1018,11 @@ def block_from_export(document: Mapping, result: rft.TuningResult) -> Optional[d
     return block
 
 
-__all__ = ["ASSUMPTIONS", "COMPETING", "EXPORT_KEY", "FREQUENCY_ONLY", "INPUT_CATEGORIES", "LABEL", "NEUTRAL_REFERENCE",
-           "NO_ESTIMATE", "NO_MAPPING", "PLATE_AXIS_VALUES", "PlateModalSet", "SCHEMA", "SHOWN_STATUSES", "UNRESOLVED",
-           "WITHHELD", "block_from_export", "check_request", "complete", "constants_report", "export_document",
-           "identities_report", "minima_report", "modal_set", "plate_problems", "presentation_of", "quantity_table",
-           "run_estimation", "run_uncertainty", "statements", "stiffness_report", "thickness_range_of"]
+__all__ = ["ASSUMPTIONS", "COMPETING", "EXPORT_KEY", "FRAME_TEXT", "FREQUENCY_ONLY", "INPUT_CATEGORIES", "LABEL",
+           "MAPPING_CONDITIONAL", "MAPPING_DECLARED", "MAPPING_REQUIRED", "MappingStatement", "NEUTRAL_REFERENCE",
+           "NO_ESTIMATE", "NO_MAPPING", "PLATE_AXIS_VALUES", "PlateModalSet", "PlateShapes", "PointMapping", "SCHEMA",
+           "SHAPE_LABEL", "SHAPE_SCHEMA", "SHOWN_STATUSES", "UNRESOLVED", "WITHHELD", "block_from_export", "check_request", "check_review",
+           "complete", "constants_report", "export_document", "identities_report", "minima_report", "modal_set",
+           "plate_problems", "plate_shapes", "point_coordinates", "presentation_of", "quantity_table", "review_correspondence",
+           "review_document", "review_from_document", "review_key", "review_limitations", "run_estimation",
+           "run_uncertainty", "shape_review", "statement_problems", "statements", "stiffness_report", "thickness_range_of"]

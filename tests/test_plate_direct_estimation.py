@@ -480,9 +480,13 @@ class PageTests(AbaqusForbiddenMixin, unittest.TestCase):
         self.assertIn("10 curve-fitted records", panel.standalone_state.text())
         self.assertTrue(panel.registered_form.isVisible())
         self.assertIs(panel.registered_form.parentWidget(), panel.plate_button.parentWidget())  # in the standalone card
-        for widget in (panel.take_fe_button, panel.reg_linked, panel.reg_material_axis, panel.review_button,
+        for widget in (panel.take_fe_button, panel.reg_linked, panel.reg_material_axis,
                        panel.reg_axes["length_axis"], panel.reg_fields["axis_evidence"]):
-            self.assertFalse(widget.isVisible(), widget.objectName())  # nothing of an FE frame or a shape review
+            self.assertFalse(widget.isVisible(), widget.objectName())  # nothing of an FE frame or a material axis
+        # PLATE-DIRECT-SHAPE-REVIEW-01: a shape review is offered, and exists only with a point-coordinate document
+        self.assertTrue(panel.review_button.isVisible())
+        self.assertIsNone(panel.mapping)
+        self.assertIsNone(panel.review)
         for choice in panel.reg_categories.values():
             self.assertEqual([b.text() for b in choice.buttons if b.isVisible()], ["Measured", "Declared"])
         self.assertEqual(panel.registered_check.text(), "")  # the reference constants are optional here
@@ -490,7 +494,7 @@ class PageTests(AbaqusForbiddenMixin, unittest.TestCase):
         self.assertEqual(panel.run_button.text(), "Run research fit...")
         cells = dict(panel.table_cells("standalone_identity"))
         self.assertEqual(cells["FE model, registration"], "none")
-        self.assertIn("not used", cells["Mode shapes and point positions"])
+        self.assertIn("the fit never uses them", cells["Mode shapes"])
 
     def test_the_hypothesis_must_be_fixed_and_confirmed_before_a_fit(self):
         panel = self.entered(self.panel(confirm=False))

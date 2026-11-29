@@ -12,6 +12,7 @@ import csv
 from dataclasses import dataclass
 import hashlib
 import io
+import json
 from pathlib import Path
 import threading
 from typing import Optional
@@ -158,14 +159,15 @@ def read_sources(inp_path, unv_path, cancel: threading.Event, odb_path=None) -> 
         except rft.TuningRefused:
             rows = ()
     elastic, classification = _classify(odb_path, cancel)
-    title, records, identity, _others = read_fitted_records(unv_path, cancel)
+    title, records, identity, _others, _modes = read_fitted_records(unv_path, cancel)
     return Sources(inputs, str(dat) if rows else None, rows, elastic, classification, str(unv_path),
                    str(identity.get("sha256", "")), title, records, report)
 
 
 def read_fitted_records(unv_path, cancel: threading.Event) -> tuple:
-    """(modal set title, ((record, Hz), ...), file identity, titles of the further fitted sets) of the first
-    curve-fitted modal set of an experimental file, by the program's own importer. FRF peak records are refused."""
+    """(modal set title, ((record, Hz), ...), file identity, titles of the further fitted sets, the importer's modes of
+    that set) of the first curve-fitted modal set of an experimental file, by the program's own importer. FRF peak
+    records are refused."""
     outcome = pm.run_read(EXPERIMENTAL, unv_path, 0, cancel)
     if outcome.cancelled:
         raise ReadFailed("Cancelled.")
@@ -176,7 +178,8 @@ def read_fitted_records(unv_path, cancel: threading.Event) -> tuple:
         raise ReadFailed("The experimental file holds no curve-fitted modal set; FRF peak records are never used as modes.")
     chosen = fitted[0]
     records = tuple((int(r.number), float(r.frequency_hz)) for r in chosen.records)
-    return chosen.title, records, outcome.identity or {}, tuple(item.title for item in fitted[1:])
+    modes = tuple(getattr(getattr(chosen, "dataset", None), "modes", ()) or ())
+    return chosen.title, records, outcome.identity or {}, tuple(item.title for item in fitted[1:]), modes
 
 
 def default_holdout(records) -> tuple:
@@ -1146,6 +1149,11 @@ def summary_rows(result: rft.TuningResult, block: dict, stability: Optional[dict
         registration = ("2. Registration", "NONE. Standalone plate: no FE model and no physical point mapping. The plate "
                                            "is the one entered by the user; no measured shape is placed on it.")
         modes = ("3. Mode correspondence and ambiguity", block["identities"]["statement"])
+        if block.get("shape_review"):  # PLATE-DIRECT-SHAPE-REVIEW-01: a diagnostic beside the fit, never part of it
+            registration = ("2. Registration", "NONE. " + shape_review_status_text(block["shape_review"]) + " The fit "
+                                               "used frequencies only.")
+            modes = (modes[0], modes[1] + " A shape review at the declared reference constants accompanies this result: "
+                               + shape_review_summary(block["shape_review"]))
     return (
         ("1. Experimental source", f"{s.get('experimental_file', '')}, SHA-256 {s.get('experimental_sha256', '')}; modal set "
                                    f"{s.get('modal_set_title', '')}; records " + ", ".join(
@@ -1205,6 +1213,8 @@ def summary_text(result: rft.TuningResult, block: dict, stability: Optional[dict
                           competing_rows(block)),
                          ("Mode identities: every one unresolved (frequency rank only)", IDENTITY_HEADERS,
                           identity_rows(block))]
+        if block.get("shape_review"):
+            sections += shape_review_sections(block["shape_review"])
     table = block["correspondence"].get("reference")
     if table:
         sections.insert(1, ("Fixed correspondence against the reviewed shapes", CORRESPONDENCE_HEADERS,
@@ -1255,15 +1265,18 @@ def is_standalone(block: Optional[dict]) -> bool:
 
 
 def read_standalone(unv_path, cancel: threading.Event) -> spe.PlateModalSet:
-    """The first curve-fitted modal set of an experimental file as the standalone route's modal set. Only the record
-    numbers and frequencies are taken. FRF peak records, an unreadable file and a file that changed while it was read
-    are refused."""
-    title, records, identity, others = read_fitted_records(unv_path, cancel)
+    """The first curve-fitted modal set of an experimental file as the standalone route's modal set: the record
+    numbers and frequencies, and the measured shapes at their measured DOFs when the file gives them (for the shape
+    review only; a file without usable shapes stays good for the frequency-only route). FRF peak records, an unreadable
+    file and a file that changed while it was read are refused."""
+    title, records, identity, others, modes = read_fitted_records(unv_path, cancel)
+    numbers = {int(record) for record, _hz in records}
+    modes = [mode for mode in modes if int(mode.number) in numbers]
     try:
         return spe.modal_set(experimental_file=Path(unv_path).name, experimental_path=str(unv_path),
                              experimental_sha256=str(identity.get("sha256", "")),
                              experimental_size=int(identity.get("size", 0) or 0), modal_set_title=title, records=records,
-                             other_fitted_sets=others)
+                             other_fitted_sets=others, modes=modes if len(modes) == len(records) else None)
     except rft.TuningRefused as error:
         raise ReadFailed(str(error)) from error
 
@@ -1274,7 +1287,12 @@ def standalone_identity_rows(pset: spe.PlateModalSet) -> tuple:
                                   f"({s.get('experimental_size', 0)} bytes)"),
             ("SHA-256", str(s.get("experimental_sha256", ""))), ("Modal set (curve-fitted)", str(s.get("modal_set_title", ""))),
             ("Records (as read)", ", ".join(f"{record}: {hz:.4f} Hz" for record, hz in pset.records)),
-            ("Mode shapes and point positions", "not used: no physical point mapping is established in this route"),
+            ("Mode shapes", (f"read: {len(pset.shapes.point_ids)} measured DOFs at {pset.shapes.point_count} points, "
+                             f"component {', '.join(sorted(set(pset.shapes.components)))}; complex values kept as read. "
+                             "They are compared only in the shape review, with a point-coordinate document; the fit never "
+                             "uses them" if pset.shapes is not None else
+                             "not usable for a shape review: " + (pset.shapes_problem or "the file gave no shapes")
+                             + " The frequency-only route is not affected")),
             ("FE model, registration", "none")]
     if s.get("other_fitted_sets"):
         rows.insert(3, ("Further fitted sets in the file (not used)", ", ".join(s["other_fitted_sets"])))
@@ -1292,7 +1310,7 @@ def standalone_sources_changed(pset: spe.PlateModalSet) -> str:
 
 
 def standalone_confirmation_text(pset: spe.PlateModalSet, plate: rre.Plate, request: rft.TuningRequest,
-                                 ranges: Optional[dict] = None) -> str:
+                                 ranges: Optional[dict] = None, review: Optional[dict] = None) -> str:
     """What the user confirms before a standalone fit starts: every input, the fixed hypothesis and the assumptions."""
     categories = dict(zip(rre.INPUT_NAMES, plate.categories))
     neutral = tuple(plate.reference) == spe.NEUTRAL_REFERENCE
@@ -1300,7 +1318,9 @@ def standalone_confirmation_text(pset: spe.PlateModalSet, plate: rre.Plate, requ
     lines = ["Run ONE bounded research fit of the Ritz model on frequencies only?", "",
              f"Modal file: {pset.source.get('experimental_file', '')}, SHA-256 "
              f"{str(pset.source.get('experimental_sha256', ''))[:16]}…, {pset.source.get('modal_set_title', '')}",
-             "FE model: none. Registration: none. No mode shape is compared.", "",
+             "FE model: none. Registration: none. " + (
+                 "The fit compares no mode shape. A shape review is kept beside the result as a diagnostic only: "
+                 + shape_review_status_text(review) if review else "No mode shape is compared."), "",
              "Fixed correspondence (UNVERIFIED frequency-rank hypothesis):"]
     for o in sorted(request.observations, key=lambda item: item.record):
         lines.append(f"  record {o.record} ({o.hz:.4f} Hz): {o.role}"
@@ -1332,11 +1352,12 @@ def _standalone_unchanged(pset: spe.PlateModalSet) -> None:
 
 
 def run_standalone(pset: spe.PlateModalSet, plate: rre.Plate, request: rft.TuningRequest, ranges: Optional[dict],
-                   cancel: threading.Event, progress) -> tuple:
+                   cancel: threading.Event, progress, review: Optional[dict] = None) -> tuple:
     """(result, block) of ``standalone_plate_estimation.run_estimation``, once the experimental file is confirmed to be
-    the file that was read. A changed file is a refusal: nothing is fitted on other data."""
+    the file that was read. A changed file is a refusal: nothing is fitted on other data. ``review``: a current shape
+    review, kept beside the result; it takes no part in the fit."""
     _standalone_unchanged(pset)
-    return spe.run_estimation(pset, plate, request, cancel, progress, ranges)
+    return spe.run_estimation(pset, plate, request, cancel, progress, ranges, review)
 
 
 def run_standalone_uncertainty(pset: spe.PlateModalSet, plate: rre.Plate, request: rft.TuningRequest,
@@ -1376,6 +1397,258 @@ def competing_rows(block: dict) -> tuple:
 def ambiguity_text(block: dict) -> str:
     identities = block["identities"]
     return identities["statement"]
+
+
+# ================================================================================================ PLATE-DIRECT-SHAPE-REVIEW-01
+
+POINTS_FILTER = "Point coordinates (*.json *.csv *.txt);;All files (*)"
+POINTS_MAX_BYTES = 8 * 2 ** 20  # a coordinate list is some kB; anything far larger is not one
+SHAPE_REVIEW_FILTER = "Shape review (*.json)"
+MAPPING_TITLE = "Measurement points on the plate (optional: needed only to compare mode shapes)"
+MAPPING_INTRO = ("To compare the measured shapes with the Ritz shapes the program must know where every measurement point "
+                 "lies on the plate. This route has no registration, so choose ONE document that gives each point id its "
+                 "x and y in mm in the plate frame (origin at a corner, x along the length a, y along the width b): a "
+                 ".json with point_ids and xy_mm, the corrected scan reconstruction of the program, or a .csv with id, x, "
+                 "y. Nothing is turned, mirrored, shifted or interpolated, and no position is chosen by MAC. Without a "
+                 "document only the frequency-only diagnostic is available.")
+MAPPING_NONE = "No point-coordinate document chosen: no mode shape is compared; the frequency-only diagnostic is available."
+MAPPING_CHOOSE = "Choose point coordinates (.json / .csv)..."
+MAPPING_EVIDENCE = "Where these coordinates come from (the independent record of the positions)"
+MAPPING_FRAME_CHECK = "The coordinates are in the plate frame"
+MAPPING_FRAME_TEXT = (f"By ticking this you state: {spe.FRAME_TEXT}. The program does not verify it and tries no other "
+                      "orientation.")
+MAPPING_NORMAL_CHECK = "The measured component is normal to the plate"
+MAPPING_SESSION_CHECK = "The coordinates were recorded in the session of this modal file"
+MAPPING_SESSION_TEXT = ("Leave this unticked when the positions were recorded in another session and are carried over. The "
+                        "review is then shown as a CONDITIONAL CARRYOVER, and you state below on what it rests.")
+MAPPING_CARRYOVER = "Carryover from another session rests on (for example the owner's statement that the same points were scanned)"
+SHAPE_REVIEW_BUTTON = "Review shapes at the reference constants"
+SHAPE_REVIEW_NOTE = ("MAC of every record (row) against every Ritz mode (column) at the DECLARED reference constants, at "
+                     "the documented points, on the measured DOFs. A diagnostic: no pair is made from it, no record is "
+                     "excluded, nothing is fitted, and the fit of this page stays a frequency-only fit.")
+SHAPE_FRAME_TITLE = "How the measurement points are placed on the plate (declared, not verified)"
+SHAPE_RECORD_TITLE = "Every record: experimental against Ritz frequency and the Ritz modes it resembles most (no pairing)"
+SHAPE_AMBIGUOUS_TITLE = "Ambiguous records"
+SHAPE_GROUP_TITLE = "Close Ritz modes at the reference constants: records and subspace values (group values, not identities)"
+SHAPE_RECORD_HEADERS = ("EXP record", "EXP (Hz)", "Most alike Ritz mode", "Ritz (Hz)", "Ritz against EXP", "MAC",
+                        "Second most alike", "Ritz mode nearest in frequency", "Share inside the shown Ritz modes",
+                        "Real share of the measured shape", "Ambiguous")
+SHAPE_AMBIGUOUS_HEADERS = ("EXP record", "EXP (Hz)", "Most alike Ritz mode", "Why it is ambiguous")
+SHAPE_GROUP_HEADERS = ("Close Ritz modes", "Records that resemble a mode of the group most: MAC, share inside the group",
+                       "Subspace MAC of those records (group, not an identity)")
+
+
+def read_point_coordinates(path) -> spe.PointMapping:
+    """The point-coordinate document of a standalone plate, read once with its identity. A .json is a mapping (point_ids
+    and xy_mm, or the corrected scan reconstruction); any other file is read as rows of id, x, y separated by comma,
+    semicolon or tab, with an optional header line. Only this file is read: no path named in it is looked at."""
+    path = Path(path)
+    try:
+        if path.stat().st_size > POINTS_MAX_BYTES:
+            raise ReadFailed(f"{path.name} is larger than a point-coordinate document can be; it was not read.")
+        raw = path.read_bytes()
+    except OSError as error:
+        raise ReadFailed(f"The point-coordinate document could not be read: {error}") from error
+    identity = dict(file=path.name, path=str(path), sha256=hashlib.sha256(raw).hexdigest(), size=len(raw))
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ReadFailed(f"{path.name} is not a text file (UTF-8).") from None
+    try:
+        if path.suffix.lower() == ".json":
+            try:
+                document = json.loads(text)
+            except ValueError as error:
+                raise ReadFailed(f"{path.name} is not valid JSON: {error}") from None
+            if not isinstance(document, dict):
+                raise ReadFailed(f"{path.name} does not hold a JSON object with point ids and coordinates.")
+            return spe.point_coordinates(document, **identity)
+        lines = [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+        delimiter = next((d for d in (";", "\t", ",") if lines and d in lines[0]), ",")
+        rows = [[cell.strip() for cell in row] for row in csv.reader(lines, delimiter=delimiter)]
+        if rows and len(rows[0]) >= 3:
+            try:
+                float(rows[0][1].replace(",", ".")), float(rows[0][2].replace(",", "."))
+            except ValueError:
+                rows = rows[1:]  # a header line
+        if delimiter != ",":
+            rows = [[row[0]] + [cell.replace(",", ".") for cell in row[1:]] for row in rows]
+        return spe.point_coordinates(rows, **identity)
+    except rft.TuningRefused as error:
+        raise ReadFailed(str(error)) from error
+
+
+def mapping_identity_rows(mapping: spe.PointMapping) -> tuple:
+    s = mapping.source
+    rows = [("Coordinate document", f"{s.get('path') or s.get('file', '')} ({s.get('size', 0)} bytes)"),
+            ("SHA-256", str(s.get("sha256", ""))), ("Points", f"{len(mapping.point_ids)} with x, y in mm"),
+            ("Plate plan stated by the document", "not stated" if mapping.document_plate_mm is None else
+             f"{mapping.document_plate_mm[0]:g} x {mapping.document_plate_mm[1]:g} mm (x by y)"),
+            ("The document about itself", s.get("document_status") or "no status written in the document")]
+    if s.get("schema"):
+        rows.insert(2, ("Schema", s["schema"]))
+    if s.get("document_sources"):
+        rows.append(("Sources named in the document", s["document_sources"]))
+    return tuple(rows)
+
+
+def mapping_changed(mapping: Optional[spe.PointMapping]) -> str:
+    """"" when the coordinate document on disk is still the document that was read, otherwise the reason."""
+    if mapping is None:
+        return ""
+    try:
+        now = _file_sha256(mapping.source.get("path", ""))
+    except OSError as error:
+        return f"the point-coordinate document cannot be read ({error})"
+    return "" if now == mapping.source.get("sha256") else "the point-coordinate document changed on disk"
+
+
+def run_shape_review(pset: spe.PlateModalSet, mapping: Optional[spe.PointMapping], statement: Optional[spe.MappingStatement],
+                     plate: rre.Plate, degree: int) -> dict:
+    """``standalone_plate_estimation.shape_review`` once both files are confirmed to be the files that were read."""
+    _standalone_unchanged(pset)
+    changed = mapping_changed(mapping)
+    if changed:
+        raise ReadFailed(f"Not reviewed: {changed} after it was read. Choose the document again.")
+    return spe.shape_review(pset, mapping, statement, plate, degree)
+
+
+def shape_review_status_text(review: dict) -> str:
+    m = review["mapping"]
+    if m["conditional"]:
+        return ("Shape review with a CONDITIONAL CARRYOVER of point coordinates from another session, NOT VERIFIED (it "
+                f"rests on: {m.get('carryover_basis', '')}); document {m['document'].get('file', '')}, SHA-256 "
+                f"{str(m['document'].get('sha256', ''))[:16]}…; no physical registration.")
+    return ("Shape review with point coordinates DECLARED by the user to be of this session, not verified by the program; "
+            f"document {m['document'].get('file', '')}, SHA-256 {str(m['document'].get('sha256', ''))[:16]}…; no physical "
+            "registration.")
+
+
+def shape_review_summary(review: dict) -> str:
+    rows = review["records_review"]
+    ambiguous = review["ambiguous_records"]
+    reference = review["reference"]
+    return (f"{len(rows)} records against {len(review['ranks'])} Ritz modes on {review['dof_count']} measured DOFs at Ex "
+            f"{reference['E1']:g}, Ey {reference['E2']:g}, Gxy {reference['G12']:g} MPa (declared, not fitted). "
+            + ("Ambiguous record(s): " + ", ".join(map(str, ambiguous)) + " (listed separately). " if ambiguous else
+               "No record is ambiguous by the two stated rules; that pairs nothing. ")
+            + f"{len(review['groups'])} group(s) of close Ritz modes. " + shape_review_status_text(review)
+            + " No pair is made, no record is excluded, and no mode identity is established.")
+
+
+def shape_record_rows(review: dict) -> tuple:
+    rows = []
+    for r in review["records_review"]:
+        second = "—" if r.get("second_rank") is None else f"rank {r['second_rank']} (MAC {r['second_mac']:.3f})"
+        rows.append((str(r["record"]), f"{r['hz']:.4f}", f"rank {r['best_rank']}", f"{r['best_hz']:.3f}",
+                     f"{round(r['frequency_difference'], 4) + 0.0:+.1%}", f"{r['best_mac']:.3f}", second,
+                     f"rank {r['nearest_rank']} ({r['nearest_hz']:.3f} Hz, MAC {r['nearest_mac']:.3f})",
+                     f"{r['span_share']:.3f}", f"{r['real_share']:.3f}", "AMBIGUOUS" if r["ambiguous"] else "—"))
+    return tuple(rows)
+
+
+def shape_ambiguous_rows(review: dict) -> tuple:
+    return tuple((str(r["record"]), f"{r['hz']:.4f}", f"rank {r['best_rank']} (MAC {r['best_mac']:.3f})",
+                  "; ".join(r["reasons"])) for r in review["records_review"] if r["ambiguous"])
+
+
+def shape_group_rows(review: dict) -> tuple:
+    rows = []
+    for g in review["groups"]:
+        name = ", ".join(f"rank {rank} ({hz:.2f} Hz)" for rank, hz in zip(g["ranks"], g["ritz_hz"]))
+        if g.get("exactly_degenerate"):
+            name += " — exactly degenerate: the individual shapes are not defined"
+        records = "; ".join(f"record {record} with rank {rank}: MAC {mac:.3f}, share inside the group {share:.3f}"
+                            for record, rank, mac, share in g["records"]) or "none"
+        subspace = (f"{g['subspace_mac']:.3f} — " if g.get("subspace_mac") is not None else "") + g.get("subspace_note", "")
+        rows.append((name, records, subspace))
+    return tuple(rows)
+
+
+def shape_limitations_text(review: dict) -> str:
+    return review["label"] + "\n" + "\n".join(f"- {text}" for text in review["limitations"])
+
+
+def shape_review_sections(review: dict) -> list:
+    """The review as titled tables, for a text summary."""
+    return [("Shape review: how the measurement points are placed on the plate (declared, not verified)", ("Item", "Value"),
+             frame_rows(review)),
+            ("Shape review: full MAC matrix at the declared reference constants (diagnostic, no pairing)",
+             review_headers(review), review_rows(review)),
+            (SHAPE_RECORD_TITLE, SHAPE_RECORD_HEADERS, shape_record_rows(review)),
+            (SHAPE_AMBIGUOUS_TITLE, SHAPE_AMBIGUOUS_HEADERS, shape_ambiguous_rows(review)),
+            (SHAPE_GROUP_TITLE, SHAPE_GROUP_HEADERS, shape_group_rows(review))]
+
+
+def shape_review_text(review: dict) -> str:
+    """The shape review as a readable text record. A rendering: nothing is calculated for it."""
+    s, plate = review["source"], review["plate"]
+    lines = ["SHAPE REVIEW - standalone plate: measured shapes against Kirchhoff-Ritz shapes", "=" * 78, review["label"], "",
+             f"Experimental source: {s.get('experimental_file', '')}, SHA-256 {s.get('experimental_sha256', '')}; modal set "
+             f"{s.get('modal_set_title', '')}.",
+             f"Entered plate: {plate['length_mm']:g} x {plate['width_mm']:g} x {plate['thickness_mm']:g} mm, mass "
+             f"{plate['mass_g']:g} g, nu12 {plate['nu12']:g}; source: {plate.get('inputs_source', '')}.",
+             "Summary: " + shape_review_summary(review), ""]
+    for title, headers, rows in shape_review_sections(review):
+        lines += [title, "-" * len(title)] + (_text_table(headers, rows) if rows else ["(none)"]) + [""]
+    lines += ["Limitations", "-----------"] + [f"- {text}" for text in review["limitations"]]
+    lines += ["", "This review is a research diagnostic. It pairs nothing, registers nothing, releases no material property "
+                  "and changes no production status."]
+    return "\n".join(lines) + "\n"
+
+
+def write_shape_review(review: dict, path) -> tuple:
+    """(the JSON file, the text file beside it) of a shape review: the tables and statements, without the drawn shapes."""
+    path = Path(path)
+    document = {"schema": spe.SHAPE_SCHEMA, "label": spe.SHAPE_LABEL, "shape_review": spe.review_document(review)}
+    rft.write_export(document, path)
+    text = path.with_suffix(".txt")
+    text.write_text(shape_review_text(review), encoding="utf-8")
+    return path, text
+
+
+def shape_plot(review: dict, record: int, rank: int, width: int = 900, height: int = 400, scale: float = 1.0) -> Optional[bytes]:
+    """One measured shape beside one Ritz shape at the documented points (a drawing; the MAC table is the comparison).
+    The measured shape is the real part after one phase rotation; both are scaled to their largest value, and the Ritz
+    shape is given the sign that agrees with the measured one. Nothing is fitted to draw it."""
+    display = review.get("display")
+    records = [number for number, _hz in review["records"]]
+    if not display or record not in records or rank not in review["ranks"]:
+        return None
+    row, column = records.index(record), review["ranks"].index(rank)
+    x, y = np.asarray(display["x_mm"], dtype=float), np.asarray(display["y_mm"], dtype=float)
+    measured = np.asarray(display["measured"], dtype=float)[row]
+    ritz = np.asarray(display["ritz"], dtype=float)[column]
+    measured = measured / (float(np.max(np.abs(measured))) or 1.0)
+    ritz = ritz / (float(np.max(np.abs(ritz))) or 1.0)
+    if float(measured @ ritz) < 0.0:
+        ritz = -ritz
+    plate = review["plate"]
+    figure = Figure(figsize=(width / DPI, height / DPI), dpi=DPI * scale, layout="constrained", facecolor="#ffffff")
+    axes = figure.subplots(1, 2, sharex=True, sharey=True)
+    size = float(np.clip(9000.0 / max(len(x), 1), 6.0, 60.0))
+    mac = review["mac"][row][column]
+    titles = (f"EXP record {record}, {review['records'][row][1]:.2f} Hz (measured, real part)",
+              f"Ritz mode {rank}, {review['ritz_hz'][column]:.2f} Hz (reference constants); MAC {mac:.3f}")
+    mesh = None
+    for axis, values, title in zip(axes, (measured, ritz), titles):
+        mesh = axis.scatter(x, y, c=values, s=size, cmap="RdBu_r", vmin=-1.0, vmax=1.0, linewidths=0)
+        axis.plot([0, plate["length_mm"], plate["length_mm"], 0, 0], [0, 0, plate["width_mm"], plate["width_mm"], 0],
+                  color="#3e4c59", linewidth=1.0)
+        axis.set_aspect("equal")
+        axis.set_title(title, fontsize=10, loc="left", color="#3e4c59")
+        axis.set_xlabel("x along the length a, mm", fontsize=9, color="#52606d")
+        axis.tick_params(labelsize=8, colors="#52606d")
+        for side in ("top", "right"):
+            axis.spines[side].set_visible(False)
+    axes[0].set_ylabel("y along the width b, mm", fontsize=9, color="#52606d")
+    bar = figure.colorbar(mesh, ax=list(axes), shrink=0.85, pad=0.02)
+    bar.set_label("normal displacement, scaled to ±1", fontsize=9, color="#52606d")
+    bar.ax.tick_params(labelsize=8, colors="#52606d")
+    FigureCanvasAgg(figure)
+    out = io.BytesIO()
+    figure.savefig(out, format="png", dpi=figure.dpi)
+    return out.getvalue()
 
 
 # ================================================================================================ ABM-SOLID-5: solid mode

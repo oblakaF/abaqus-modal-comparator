@@ -433,11 +433,14 @@ def _solve(inputs: rft.AbaqusPlateInputs, degree: int, count: int, moduli: Seque
         raise EstimationRefused(MODEL_REFUSED, f"The Ritz model refuses these values: {refusal.reason}") from refusal
 
 
-def shape_review(rset: RegisteredSet, plate: Plate, degree: int = 14) -> dict:
+def shape_review(rset: RegisteredSet, plate: Plate, degree: int = 14, frame: Optional[Frame] = None) -> dict:
     """The MAC of every record against every Ritz rank at the declared reference constants, on the registered measured
-    DOFs. A diagnostic for the user's review: it assigns nothing, and no constant is fitted to make it."""
+    DOFs. A diagnostic for the user's review: it assigns nothing, and no constant is fitted to make it.
+
+    ``frame`` (PLATE-DIRECT-SHAPE-REVIEW-01): the measured DOFs already placed in the plate frame by another route (a
+    standalone plate with documented point coordinates); by default the frame of the registered FE body."""
     inputs = plate_inputs(plate)
-    frame = plate_frame(rset, plate)
+    frame = plate_frame(rset, plate) if frame is None else frame
     observations = observation_set(rset, frame)
     count = _window(len(rset.records), degree)
     solution = _solve(inputs, degree, count, plate.reference)
@@ -529,12 +532,15 @@ def _group_subspaces(table: dict, rset: RegisteredSet, shapes: np.ndarray) -> No
             group["subspace_note"] = f"NOT_AVAILABLE: {error}"
 
 
-def review_correspondence(review: Mapping, rset: RegisteredSet, plate: Plate, observations: Sequence[rft.Observation]) -> dict:
-    """The fixed correspondence against the reviewed shapes at the reference constants."""
+def review_correspondence(review: Mapping, rset: RegisteredSet, plate: Plate, observations: Sequence[rft.Observation],
+                          frame: Optional[Frame] = None) -> dict:
+    """The fixed correspondence against the reviewed shapes at the reference constants. ``frame``: as in
+    ``shape_review``."""
     table = correspondence_table(review["mac"], review["ritz_hz"], review["close_groups"], review["degenerate_groups"],
                                  rset, observations)
     solution = _solve(plate_inputs(plate), review["degree"], _window(len(rset.records), review["degree"]), plate.reference)
-    _group_subspaces(table, rset, _ritz_shapes(solution, observation_set(rset, plate_frame(rset, plate))))
+    frame = plate_frame(rset, plate) if frame is None else frame
+    _group_subspaces(table, rset, _ritz_shapes(solution, observation_set(rset, frame)))
     return table
 
 
