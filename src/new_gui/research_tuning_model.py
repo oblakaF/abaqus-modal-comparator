@@ -677,6 +677,11 @@ PRESENTATION_TEXT = {
     spe.FREQUENCY_ONLY: "FREQUENCY-ONLY DIAGNOSTIC HYPOTHESIS — not a verified estimate; no mode identity; not a material property.",
     spe.COMPETING: ("COMPETING FREQUENCY-ONLY HYPOTHESES — several minima fit; every one is listed, none is chosen; not a "
                     "verified estimate."),
+    spe.SHAPE_TRACKED: ("SHAPE-TRACKED DIAGNOSTIC HYPOTHESIS — the fit followed the Ritz branches you fixed after the shape "
+                        "review; the point mapping is not verified; no mode identity; not a verified estimate; not a "
+                        "material property."),
+    spe.COMPETING_TRACKED: ("COMPETING SHAPE-TRACKED HYPOTHESES — several minima fit under the same fixed branches; every "
+                            "one is listed, none is chosen; no mode identity; not a verified estimate."),
 }
 REGISTERED_SAVED_NOTE = (" The registration, the comparison and the source files of this saved result were not revalidated: "
                          "nothing of it is carried into a new calculation.")
@@ -836,7 +841,9 @@ def stiffness_rows(block: dict) -> tuple:
         return ()
     category = {rre.SUPPORTED_ESTIMATE: rre.ESTIMATE,
                 spe.FREQUENCY_ONLY: "PRIMARY RESEARCH ESTIMATE: FREQUENCY-ONLY DIAGNOSTIC HYPOTHESIS",
-                spe.COMPETING: "COMPETING FREQUENCY-ONLY HYPOTHESIS, NOT CHOSEN"}.get(verdict, "DIAGNOSTIC ONLY")
+                spe.COMPETING: "COMPETING FREQUENCY-ONLY HYPOTHESIS, NOT CHOSEN",
+                spe.SHAPE_TRACKED: "PRIMARY RESEARCH ESTIMATE: SHAPE-TRACKED DIAGNOSTIC HYPOTHESIS",
+                spe.COMPETING_TRACKED: "COMPETING SHAPE-TRACKED HYPOTHESIS, NOT CHOSEN"}.get(verdict, "DIAGNOSTIC ONLY")
     if s["alternatives"]:
         rows = []
         for a in s["alternatives"]:
@@ -860,6 +867,8 @@ CONSTANT_KIND_TEXT = {"CONDITIONAL_ENGINEERING_CONSTANTS": "CONDITIONAL RESEARCH
 def constant_rows(block: dict) -> tuple:
     c = block["constants"]
     category = CONSTANT_KIND_TEXT.get(c["kind"], c["kind"])
+    if c["kind"] == spe.PLATE_AXIS_VALUES and spe.is_tracked(block):
+        category = "CONDITIONAL ON THE THICKNESS: SHAPE-TRACKED DIAGNOSTIC HYPOTHESIS"
     rows = [(name, f"{value:.0f} MPa ({value / 1000.0:.3f} GPa)" if isinstance(value, (int, float)) else str(value),
              category if isinstance(value, (int, float)) else "NOTE") for name, value in c["rows"]]
     span = c.get("thickness_range_mm")
@@ -960,7 +969,7 @@ def open_saved_registered(path) -> tuple:
             for rows in (stiffness_rows, constant_rows, statement_rows, branch_rows, frame_rows):
                 rows(block)
             if is_standalone(block):
-                identity_rows(block), competing_rows(block), ambiguity_text(block)
+                identity_rows(block), competing_rows(block), ambiguity_text(block), mac_change_rows(block)
             constants_note(block), presentation_text(block)
             for key in ("reference", "fitted"):
                 table = block["correspondence"].get(key)
@@ -1106,7 +1115,7 @@ def summary_rows(result: rft.TuningResult, block: dict, stability: Optional[dict
     if verdict == rre.NO_ESTIMATE:
         d_text = "No estimate: " + " ".join(block["presentation"]["reasons"])
     elif stiffness["alternatives"]:
-        d_text = ("Two alternatives, neither chosen: " if verdict != spe.COMPETING else
+        d_text = ("Two alternatives, neither chosen: " if verdict not in (spe.COMPETING, spe.COMPETING_TRACKED) else
                   f"{len(stiffness['alternatives'])} competing minima, none chosen: ") + "; ".join(
             f"{a['alternative']}: D11 {a['D11']:.4f}, D22 {a['D22']:.4f}, D66 {a['D66']:.4f} N m" for a in stiffness["alternatives"])
     else:
@@ -1114,7 +1123,8 @@ def summary_rows(result: rft.TuningResult, block: dict, stability: Optional[dict
         d_text = (f"D11 {v['D11']:.4f} (x = {stiffness['frame']['x']}), D22 {v['D22']:.4f} (y = {stiffness['frame']['y']}), "
                   f"D66 {v['D66']:.4f}, D12 {v['D12']:.4f} N m. D12 is the fixed relation nu12 x D22, not an estimate."
                   + ("" if verdict == rre.SUPPORTED_ESTIMATE else " FREQUENCY-ONLY DIAGNOSTIC HYPOTHESIS."
-                     if verdict == spe.FREQUENCY_ONLY else " DIAGNOSTIC ONLY."))
+                     if verdict == spe.FREQUENCY_ONLY else " SHAPE-TRACKED DIAGNOSTIC HYPOTHESIS."
+                     if verdict == spe.SHAPE_TRACKED else " DIAGNOSTIC ONLY."))
     e_text = "; ".join(f"{name}: {value:.0f} MPa" if isinstance(value, (int, float)) else f"{name}: {value}"
                        for name, value in constants["rows"]) or "none given"
     e_text = f"{CONSTANT_KIND_TEXT.get(constants['kind'], constants['kind'])}. {e_text}. " + " ".join(constants["reasons"])
@@ -1154,6 +1164,12 @@ def summary_rows(result: rft.TuningResult, block: dict, stability: Optional[dict
                                                "used frequencies only.")
             modes = (modes[0], modes[1] + " A shape review at the declared reference constants accompanies this result: "
                                + shape_review_summary(block["shape_review"]))
+        if spe.is_tracked(block):  # PLATE-DIRECT-TRACKED-FIT-01
+            registration = ("2. Registration", "NONE. " + shape_review_status_text(block["shape_review"]) + " The fit "
+                                               "followed the Ritz branches fixed after that review; it minimized frequency "
+                                               "residuals only.")
+            modes = ("3. Mode correspondence, branches and ambiguity",
+                     f"Branches: {branch['verdict']}. {branch.get('statement', '')} " + block["identities"]["statement"])
     return (
         ("1. Experimental source", f"{s.get('experimental_file', '')}, SHA-256 {s.get('experimental_sha256', '')}; modal set "
                                    f"{s.get('modal_set_title', '')}; records " + ", ".join(
@@ -1213,6 +1229,14 @@ def summary_text(result: rft.TuningResult, block: dict, stability: Optional[dict
                           competing_rows(block)),
                          ("Mode identities: every one unresolved (frequency rank only)", IDENTITY_HEADERS,
                           identity_rows(block))]
+        if spe.is_tracked(block):
+            sections[4:6] = [("Minima reached from the starts under the same fixed branches (none is chosen)",
+                              competing_headers(block), competing_rows(block)),
+                             ("Measured against Ritz shapes before and after the fit (MAC; not an identity)",
+                              MAC_CHANGE_HEADERS, mac_change_rows(block)),
+                             ("Fixed branches: from the reviewed reference to the fitted values", BRANCH_HEADERS,
+                              branch_rows(block)),
+                             ("Mode identities: none established", identity_headers(block), identity_rows(block))]
         if block.get("shape_review"):
             sections += shape_review_sections(block["shape_review"])
     table = block["correspondence"].get("reference")
@@ -1310,8 +1334,13 @@ def standalone_sources_changed(pset: spe.PlateModalSet) -> str:
 
 
 def standalone_confirmation_text(pset: spe.PlateModalSet, plate: rre.Plate, request: rft.TuningRequest,
-                                 ranges: Optional[dict] = None, review: Optional[dict] = None) -> str:
-    """What the user confirms before a standalone fit starts: every input, the fixed hypothesis and the assumptions."""
+                                 ranges: Optional[dict] = None, review: Optional[dict] = None, tracked: bool = False,
+                                 table: Optional[dict] = None) -> str:
+    """What the user confirms before a standalone fit starts: every input, the fixed hypothesis and the assumptions.
+    ``tracked``: the fit follows the Ritz branches of ``review``; ``table``: the correspondence against the reviewed
+    shapes, as shown on the page."""
+    if tracked:
+        return _tracked_confirmation_text(pset, plate, request, ranges, review, table)
     categories = dict(zip(rre.INPUT_NAMES, plate.categories))
     neutral = tuple(plate.reference) == spe.NEUTRAL_REFERENCE
     lowest = min(request.observations, key=lambda o: (o.hz, o.record))
@@ -1345,39 +1374,142 @@ def standalone_confirmation_text(pset: spe.PlateModalSet, plate: rre.Plate, requ
     return "\n".join(lines)
 
 
+def _tracked_confirmation_text(pset, plate, request, ranges, review, table) -> str:
+    categories = dict(zip(rre.INPUT_NAMES, plate.categories))
+    mapping = review["mapping"]
+    lowest = min(request.observations, key=lambda o: (o.hz, o.record))
+    verdicts = {row["record"]: row for row in (table or {}).get("rows", ())}
+    lines = ["Run ONE bounded research fit of the Ritz model that follows the Ritz branches you fixed?", "",
+             f"Modal file: {pset.source.get('experimental_file', '')}, SHA-256 "
+             f"{str(pset.source.get('experimental_sha256', ''))[:16]}…, {pset.source.get('modal_set_title', '')}",
+             "FE model: none. Registration: none. " + shape_review_status_text(review),
+             "The fit minimizes frequency residuals only. Measured shapes are not fitted; a MAC is not part of the "
+             "objective. Each record is compared with the Ritz mode that has its fixed rank AT THE REFERENCE CONSTANTS, "
+             "followed by Ritz shape wherever its rank moves. FIT, HOLDOUT and every minimum read the same branches.", "",
+             "Correspondence fixed by you after the shape review (not an established identity):"]
+    for o in sorted(request.observations, key=lambda item: item.record):
+        row = verdicts.get(o.record) or {}
+        shape = ("" if o.role == rft.EXCLUDED or row.get("mac") is None else
+                 f", MAC {row['mac']:.3f} at the reference, {VERDICT_TEXT.get(row['verdict'], row['verdict'])}")
+        lines.append(f"  record {o.record} ({o.hz:.4f} Hz): {o.role}"
+                     + ("" if o.role == rft.EXCLUDED else f", Ritz mode {o.surrogate_rank} at the reference{shape}"))
+    lines.append(f"Lowest measured record {lowest.record}: {lowest.role}"
+                 + (" BY YOUR CHOICE (the program does not drop it)." if lowest.role == rft.EXCLUDED else "."))
+    if table:
+        lines.append("Against the reviewed shapes: " + correspondence_summary_text(table))
+    thickness = (ranges or {}).get("thickness")
+    lines += ["", f"Fixed inputs: length {plate.length_mm:g} mm ({categories['length']}), width {plate.width_mm:g} mm "
+                  f"({categories['width']}), thickness {plate.thickness_mm:g} mm ({categories['thickness']}), mass "
+                  f"{plate.mass_g:g} g ({categories['mass']}), nu12 {plate.nu12:g} ({categories['nu12']}).",
+              f"Source of these values: {plate.inputs_source}",
+              "Stated thickness range: " + (f"{thickness[0]:g} to {thickness[1]:g} mm" if thickness else "none"),
+              "Reference constants of the review (declared): " + ", ".join(
+                  f"{n} {v:g}" for n, v in zip(("Ex", "Ey", "Gxy"), plate.reference)) + " MPa. They set neither the start "
+              "nor the bounds of the fit.",
+              "Point positions: " + ("CONDITIONAL CARRYOVER from another session, NOT VERIFIED; it rests on: "
+                                     + str(mapping.get("carryover_basis", "")) if mapping["conditional"] else
+                                     "declared by you to be of this session; not verified by the program") + ".",
+              f"Fitted: {request.parameterization} (E1 = Ex along the length, E2 = Ey along the width, G12 = Gxy). Search "
+              f"bounds: the start scaled from the measured frequencies, divided and multiplied by "
+              f"{request.search_factor:g}. Ritz basis degree {request.degree}.",
+              "", "Model assumptions:"] + [f"  - {text}" for text in spe.TRACKED_ASSUMPTIONS]
+    lines += ["", "Research only: the result is a shape-tracked diagnostic hypothesis. " + spe.NOT_AN_IDENTITY + " It is "
+                  "not a verified estimate or a material property, it changes no production status, and this confirmation "
+                  "is not a scientific approval of any value."]
+    return "\n".join(lines)
+
+
 def _standalone_unchanged(pset: spe.PlateModalSet) -> None:
     changed = standalone_sources_changed(pset)
     if changed:
         raise ReadFailed(f"Not started: {changed} after it was read. Choose the file again.")
 
 
+def _tracking_unchanged(tracking: Optional[tuple]) -> None:
+    changed = mapping_changed(tracking[0]) if tracking else ""
+    if changed:
+        raise ReadFailed(f"Not started: {changed} after it was read. Choose the document and review the shapes again.")
+
+
 def run_standalone(pset: spe.PlateModalSet, plate: rre.Plate, request: rft.TuningRequest, ranges: Optional[dict],
-                   cancel: threading.Event, progress, review: Optional[dict] = None) -> tuple:
+                   cancel: threading.Event, progress, review: Optional[dict] = None, tracking: Optional[tuple] = None) -> tuple:
     """(result, block) of ``standalone_plate_estimation.run_estimation``, once the experimental file is confirmed to be
     the file that was read. A changed file is a refusal: nothing is fitted on other data. ``review``: a current shape
-    review, kept beside the result; it takes no part in the fit."""
+    review; without ``tracking`` it is kept beside the result and takes no part in the fit. ``tracking``: (point mapping,
+    statement) of a fit that follows the reviewed branches (PLATE-DIRECT-TRACKED-FIT-01); the coordinate document must
+    be unchanged too."""
     _standalone_unchanged(pset)
-    return spe.run_estimation(pset, plate, request, cancel, progress, ranges, review)
+    _tracking_unchanged(tracking)
+    return spe.run_estimation(pset, plate, request, cancel, progress, ranges, review, tracking)
 
 
 def run_standalone_uncertainty(pset: spe.PlateModalSet, plate: rre.Plate, request: rft.TuningRequest,
-                               result: rft.TuningResult, ranges: dict, cancel: threading.Event, progress):
-    """The uncertainty service on the standalone route's own fit; None when cancelled."""
+                               result: rft.TuningResult, ranges: dict, cancel: threading.Event, progress,
+                               tracking: Optional[tuple] = None):
+    """The uncertainty service on the standalone route's own fit; None when cancelled. For a tracked result every refit
+    is tracked too (``tracking``); it never becomes a rank-only refit."""
     _standalone_unchanged(pset)
-    return spe.run_uncertainty(pset, plate, request, result, ranges, cancel, progress)
+    _tracking_unchanged(tracking)
+    return spe.run_uncertainty(pset, plate, request, result, ranges, cancel, progress, tracking)
 
 
 IDENTITY_HEADERS = ("EXP record", "EXP (Hz)", "Role", "Fixed Ritz rank (hypothesis)", "Ritz at the lowest minimum (Hz)",
                     "Ritz rank nearest in frequency", "Mode identity", "Note")
 
 
+TRACKED_IDENTITY_HEADERS = ("EXP record", "EXP (Hz)", "Role", "Fixed Ritz mode (rank at the reference)",
+                            "Its branch at the lowest minimum (Hz)", "Most alike Ritz mode at the fitted values",
+                            "Mode identity", "Note")
+TRACK_CHECK = "Follow the reviewed Ritz branches in the fit"
+TRACK_TEXT = ("By ticking this you state that the ranks of section 2 name the Ritz modes AT THE REFERENCE CONSTANTS of the "
+              "shape review above, and you ask the fit to follow those modes by their Ritz shape when their order changes "
+              "(instead of comparing by frequency rank). It needs the current shape review; if the file, the document, a "
+              "statement, the plate or the degree changes, the review and this choice are withdrawn and nothing is "
+              "fitted by rank instead. The fit still minimizes frequency residuals only. A high or unique MAC does not "
+              "establish a mode identity. Then fix the correspondence below.")
+TRACK_NEEDS_REVIEW = ("Not started: the fit was asked to follow the reviewed Ritz branches, and there is no current shape "
+                      "review (the modal file, the point-coordinate document, a statement, the plate or the basis degree "
+                      "changed). Review the shapes and fix the correspondence again. Nothing was fitted by frequency rank "
+                      "instead.")
+MAC_CHANGE_TITLE = "Measured against Ritz shapes before and after the fit (MAC on the measured DOFs; not an identity)"
+MAC_CHANGE_HEADERS = ("EXP record", "EXP (Hz)", "Role", "Ritz mode at the reference", "MAC at the reference",
+                      "Shape verdict at the reference", "Rank of that branch at the fitted values", "Ritz (Hz) there",
+                      "MAC at the fitted values", "Shape verdict there", "Branch")
+TRACKED_COMPETING_HEADERS = ("Minimum", "Ex (MPa)", "Ey (MPa)", "Gxy (MPa)", "FIT RMS (ln f)",
+                             "HOLDOUT RMS (ln f), same branches", "Branches there", "Lowest FIT MAC there", "Status")
+
+
+def identity_headers(block: dict) -> tuple:
+    return TRACKED_IDENTITY_HEADERS if spe.is_tracked(block) else IDENTITY_HEADERS
+
+
+def competing_headers(block: dict) -> tuple:
+    return TRACKED_COMPETING_HEADERS if spe.is_tracked(block) else COMPETING_HEADERS
+
+
+def mac_change_rows(block: dict) -> tuple:
+    """PLATE-DIRECT-TRACKED-FIT-01: every record's MAC with its fixed Ritz branch before and after the fit."""
+    def number(value, form="{:.3f}"):
+        return "—" if value is None else form.format(value)
+
+    return tuple((str(r["record"]), f"{r['hz']:.4f}", r["role"], number(r["reference_rank"], "{}"),
+                  number(r["reference_mac"]), VERDICT_TEXT.get(r["reference_verdict"], r["reference_verdict"]),
+                  number(r["fitted_rank"], "{}"), number(r["fitted_hz"]), number(r["fitted_mac"]),
+                  VERDICT_TEXT.get(r["fitted_verdict"], r["fitted_verdict"]),
+                  "—" if not r.get("branch") else r["branch"] + (f": {r['branch_note']}" if r.get("branch_note") else ""))
+                 for r in block.get("mac_change") or ())
+
+
 def identity_rows(block: dict) -> tuple:
     rows = []
     for r in block["identities"]["rows"]:
+        nearest = ("—" if r["nearest_rank"] is None else f"rank {r['nearest_rank']}"
+                   + ("" if r.get("nearest_hz") is None else f" ({r['nearest_hz']:.3f} Hz)"))
         rows.append((str(r["record"]), f"{r['hz']:.4f}", r["role"], "—" if r["rank"] is None else str(r["rank"]),
-                     "—" if r["ritz_hz"] is None else f"{r['ritz_hz']:.3f}",
-                     "—" if r["nearest_rank"] is None else f"rank {r['nearest_rank']} ({r['nearest_hz']:.3f} Hz)",
-                     {spe.UNRESOLVED: "UNRESOLVED (frequency rank only)"}.get(r["status"], r["status"]), r["note"]))
+                     "—" if r["ritz_hz"] is None else f"{r['ritz_hz']:.3f}", nearest,
+                     {spe.UNRESOLVED: "UNRESOLVED (frequency rank only)",
+                      spe.BRANCH_FIXED: "NOT ESTABLISHED (branch fixed by the user after the shape review)"}.get(
+                          r["status"], r["status"]), r["note"]))
     return tuple(rows)
 
 
@@ -1386,6 +1518,16 @@ COMPETING_HEADERS = ("Minimum", "Ex (MPa)", "Ey (MPa)", "Gxy (MPa)", "FIT RMS (l
 
 def competing_rows(block: dict) -> tuple:
     rows = []
+    if spe.is_tracked(block):
+        for m in block["minima"]:
+            lost = "; ".join(f"record {record} ({role}): {status}" for record, role, status in m.get("not_tracked") or ())
+            rows.append((str(m["minimum"]), f"{m['E1']:.0f}", f"{m['E2']:.0f}", f"{m['G12']:.0f}", _rms(m.get("fit_rms_ln")),
+                         _rms(m.get("holdout_rms_ln")) if m.get("holdout_rms_ln") is not None else "no HOLDOUT record",
+                         str(m.get("branch_verdict")) + (f" — {lost}" if lost else ""),
+                         "—" if m.get("lowest_fit_mac") is None else f"{m['lowest_fit_mac']:.3f}",
+                         "lowest FIT residual; not chosen" if m["minimum"] == 1 and len(block["minima"]) > 1 else
+                         "the only minimum reached" if len(block["minima"]) == 1 else "competing; not chosen"))
+        return tuple(rows)
     for m in block["minima"]:
         rows.append((str(m["minimum"]), f"{m['E1']:.0f}", f"{m['E2']:.0f}", f"{m['G12']:.0f}", _rms(m.get("fit_rms_ln")),
                      _rms(m.get("holdout_rms_ln")) if m.get("holdout_rms_ln") is not None else "no HOLDOUT record",

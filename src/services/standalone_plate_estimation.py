@@ -46,6 +46,15 @@ COMPETING = "COMPETING_FREQUENCY_ONLY_HYPOTHESES"  # several minima: every one i
 SHOWN_STATUSES = (rft.SUPPORTED, rft.MIRROR, rft.STARTS_DISAGREE)  # the optimizer statuses with numbers to show
 PLATE_AXIS_VALUES, WITHHELD = "CONDITIONAL_PLATE_AXIS_VALUES", "WITHHELD"
 UNRESOLVED = "UNRESOLVED_FREQUENCY_RANK_ONLY"
+# PLATE-DIRECT-TRACKED-FIT-01: a fit that follows the Ritz branches the user fixed after a shape review. It is still a
+# diagnostic hypothesis: the point mapping is declared (or carried over), never verified, and a MAC is not an identity.
+LABEL_TRACKED = ("STANDALONE_PLATE_SHAPE_TRACKED_DIAGNOSTIC_HYPOTHESIS — POINT_MAPPING_DECLARED_NOT_VERIFIED — "
+                 "NO_MODE_IDENTITY_ESTABLISHED — NOT_A_VERIFIED_ESTIMATE — NOT_A_MATERIAL_PROPERTY — NOT_PRODUCTION_AUTO_ID")
+SHAPE_TRACKED = "SHAPE_TRACKED_DIAGNOSTIC_HYPOTHESIS"
+COMPETING_TRACKED = "COMPETING_SHAPE_TRACKED_HYPOTHESES"  # several minima under the same fixed branches: none is chosen
+BRANCH_FIXED = "BRANCH_FIXED_BY_THE_USER_AFTER_SHAPE_REVIEW_NOT_AN_IDENTITY"
+NOT_AN_IDENTITY = ("A MAC, also a unique best MAC, shows that two shapes are alike on the measured DOFs under the declared "
+                   "point mapping and this Ritz model. It does not prove which mode a record is.")
 INPUT_CATEGORIES = (rre.MEASURED, rre.DECLARED)  # there is no FE model to import a value from
 NEUTRAL_REFERENCE = (rft.REFERENCE_MPA, rft.REFERENCE_MPA, rft.REFERENCE_MPA)  # for the "before" column only
 NO_MAPPING = ("No independently established physical point mapping: no measured shape was compared with a Ritz shape, "
@@ -61,6 +70,22 @@ VALIDITY_TEXT = ("NOT ESTABLISHED. This is a frequency-only diagnostic hypothesi
                  "conditional on the entered plate, the fixed rank hypothesis and the Kirchhoff-Ritz model.")
 CORRESPONDENCE_STATEMENT = ("UNVERIFIED CORRESPONDENCE HYPOTHESIS, fixed by the user before the fit: records are matched "
                             "to Ritz modes by frequency rank only. " + NO_MAPPING)
+TRACKED_STATEMENT = ("CORRESPONDENCE FIXED BY THE USER AFTER A SHAPE REVIEW: each record is compared with the Ritz branch "
+                     "that had its fixed rank at the reference constants, and the fit followed those branches by Ritz shape "
+                     "(not by frequency rank). The measured shapes took no part in the fit, which minimized frequency "
+                     "residuals only. The point mapping is declared by the user and not verified. " + NOT_AN_IDENTITY)
+TRACKED_ASSUMPTIONS = rre.ASSUMPTIONS[:4] + (
+    "The measurement points lie where the chosen document places them, in the plate frame the user states; the program "
+    "verifies no position. Coordinates of another session are a conditional carryover.",
+    "Each measured record is compared with the Ritz branch fixed by the user after the shape review; no pairing is made "
+    "by frequency agreement, by MAC or by the fit, and no record is excluded by the program.",
+    "Ex, Ey and Gxy are values along the plate's edges (x = length a, y = width b) of one homogeneous layer of the "
+    "declared thickness. Whether an edge is a material axis is not known here.",
+)
+TRACKED_VALIDITY = ("NOT ESTABLISHED. This is a shape-tracked diagnostic hypothesis: followed branches, small residuals and "
+                    "high MAC values do not verify the point mapping, the correspondence, the model or any material "
+                    "property. The values are conditional on the entered plate, the declared point mapping, the fixed "
+                    "correspondence and the Kirchhoff-Ritz model.")
 
 
 @dataclass(frozen=True)
@@ -633,6 +658,225 @@ def review_from_document(document) -> dict:
     return review
 
 
+# ------------------------------------------------------------------ PLATE-DIRECT-TRACKED-FIT-01: the fit on fixed branches
+#
+# With a current shape review the user may fix the correspondence as "record -> the Ritz mode of this rank AT THE
+# REFERENCE CONSTANTS" and ask the fit to follow those modes. The fit is the same ``run_tuning`` on frequency residuals;
+# only the spectrum it reads is ``registered_ritz_estimation.BranchTracker``'s, in which a place holds the frequency of
+# the branch, wherever its rank has moved. Every calculation of one result reads that same spectrum: the fit, the
+# HOLDOUT predictions, every competing minimum and every refit. Nothing falls back to frequency ranks: a review that is
+# not the review of the present file, document, statements, plate and degree is refused.
+
+
+def is_tracked(block: Optional[Mapping]) -> bool:
+    return bool(block) and (block.get("correspondence") or {}).get("kind") == rre.SHAPE_REVIEWED
+
+
+def tracked_request(pset: PlateModalSet, mapping: Optional[PointMapping], statement: Optional[MappingStatement],
+                    plate: rre.Plate, request: rft.TuningRequest, review: Optional[Mapping]) -> tuple:
+    """(the request with the branch tracker, the set at its documented positions, the frame, the plate inputs). Every
+    refusal is raised here, before anything is fitted: an invalid request, a missing or unusable mapping, and a review
+    that is missing or was made for another file, document, statement, plate or basis degree."""
+    inputs = check_request(pset, plate, request)
+    if review is None:
+        raise rre.EstimationRefused(rre.REVIEW_STALE, "There is no shape review to follow. Review the shapes and fix the "
+                                                      "correspondence again; a tracked fit never becomes a rank-only fit "
+                                                      "by itself.")
+    rset, frame, _facts = _mapped(pset, mapping, statement, plate)
+    if review.get("schema") != SHAPE_SCHEMA or not rre.review_is_current(review, rset, plate, request.degree):
+        raise rre.EstimationRefused(rre.REVIEW_STALE, "The shape review was made for other inputs (the modal file, the "
+                                                      "point-coordinate document, a statement about it, the plate or the "
+                                                      "basis degree changed). Review the shapes and fix the correspondence "
+                                                      "again; a tracked fit never becomes a rank-only fit by itself.")
+    included = [o for o in request.observations if o.role in (rft.FIT, rft.HOLDOUT)]
+    top = max(o.surrogate_rank for o in included)
+    if top > len(review["ranks"]):
+        raise rre.EstimationRefused(rre.INVALID_INPUT, f"Rank {top} is above the {len(review['ranks'])} reviewed Ritz ranks.")
+    tracker = rre.BranchTracker(inputs, plate.reference, top, request.degree,
+                                [o.surrogate_rank for o in included if o.role == rft.FIT])
+    return replace(request, tracked_spectrum=tracker), rset, frame, inputs
+
+
+def _branches_at(rset, frame, tracker, moduli: Sequence[float], observations) -> tuple:
+    """(the branch report, the record-against-Ritz table) at ``moduli``: the fixed branches followed from the reference,
+    and the MAC of each record with the Ritz mode its branch has become (the registered route's own functions)."""
+    report, solution, compared = rre.branch_report(tracker, moduli, observations)
+    shapes = rre._ritz_shapes(solution, rre.observation_set(rset, frame))
+    hz = [float(v) for v in solution.frequencies_hz]
+    table = rre.correspondence_table(rre._mac_table(rset, shapes, tracker.count), hz, rre._close_groups(hz),
+                                     [[int(i) + 1 for i in cluster] for cluster in solution.clusters], rset, observations,
+                                     compared)
+    rre._group_subspaces(table, rset, shapes)
+    return report, table
+
+
+def tracked_minima_report(result: rft.TuningResult, request: rft.TuningRequest, rset, frame) -> tuple:
+    """(every minimum the starts reached with what the fixed branches did there, the branch report and table of the
+    lowest one). For each minimum: its values, its FIT RMS, the RMS of its HOLDOUT predictions READ FROM THE SAME
+    BRANCHES, whether every FIT branch was followed to it, and the MAC of the records with their branches there.
+    Nothing is chosen from the list."""
+    tracker = request.tracked_spectrum
+    fit_count = len(request.fit_rows())
+    holdout = [o for o in request.observations if o.role == rft.HOLDOUT]
+    rows, first = [], None
+    for number, minimum in enumerate(result.minima, start=1):
+        moduli = _minimum_moduli(result, minimum)
+        values = (moduli["E1"], moduli["E2"], moduli["G12"])
+        row = {"minimum": number, "E1": moduli["E1"], "E2": moduli["E2"], "G12": moduli["G12"],
+               "cost": float(minimum["cost"]), "fit_rms_ln": _fit_rms(minimum["cost"], fit_count), "holdout_rms_ln": None,
+               "branch_verdict": None, "not_tracked": [], "lowest_fit_mac": None, "contradicting": [], "uncertain": []}
+        try:
+            if holdout:
+                hz = tracker(None, *values)
+                row["holdout_rms_ln"] = float(np.sqrt(np.mean(np.square(rft._residuals(hz, holdout)))))
+            report, table = _branches_at(rset, frame, tracker, values, request.observations)
+            fit_mac = [r["mac"] for r in table["rows"] if r["role"] == rft.FIT and r["mac"] is not None]
+            row.update(branch_verdict=report["verdict"],
+                       not_tracked=[[r["record"], r["role"], r["status"]] for r in report["rows"] if r["status"] != rre.TRACKED],
+                       lowest_fit_mac=min(fit_mac) if fit_mac else None,
+                       contradicting=list(table["contradicting"]), uncertain=list(table["uncertain"]))
+            if number == 1:
+                first = (report, table)
+        except (PlateForwardRefusal, rft.TuningRefused) as refusal:
+            row["branch_verdict"] = f"NOT_EVALUATED: {refusal}"
+        rows.append(row)
+    if first is None:
+        raise rre.EstimationRefused(rre.MODEL_REFUSED, "The fixed branches could not be evaluated at the fitted values.")
+    return rows, first
+
+
+def mac_change_rows(reference: Mapping, fitted: Mapping, branch: Mapping) -> list:
+    """Every record: the MAC with its fixed Ritz mode at the reference constants and with the same branch at the fitted
+    values, and what became of the branch. A table for the reader; it decides nothing."""
+    after = {row["record"]: row for row in fitted["rows"]}
+    followed = {row["record"]: row for row in branch["rows"]}
+    rows = []
+    for before in reference["rows"]:
+        record = before["record"]
+        later, path = after.get(record, {}), followed.get(record, {})
+        rows.append({"record": record, "hz": before["hz"], "role": before["role"], "reference_rank": before["rank"],
+                     "reference_hz": before["ritz_hz"], "reference_mac": before["mac"],
+                     "reference_verdict": before["verdict"], "fitted_rank": later.get("compared_rank"),
+                     "fitted_hz": later.get("ritz_hz"), "fitted_mac": later.get("mac"),
+                     "fitted_best_rank": later.get("best_rank"), "fitted_best_mac": later.get("best_mac"),
+                     "fitted_verdict": later.get("verdict", rre.NOT_COMPARED), "branch": path.get("status"),
+                     "branch_note": path.get("note", "")})
+    return rows
+
+
+def tracked_identities_report(result: rft.TuningResult, request: rft.TuningRequest, block: Mapping) -> dict:
+    """What stays open in a tracked result, in the form of the frequency-only route's report: for every record the
+    branch it was fixed to and what the shapes say there, and every reason for doubt. No identity is established."""
+    mapping = block["shape_review"]["mapping"]
+    changes = {row["record"]: row for row in block["mac_change"]}
+    rows = []
+    for o in sorted(request.observations, key=lambda item: item.record):
+        if o.role == rft.EXCLUDED:
+            rows.append({"record": o.record, "hz": o.hz, "role": o.role, "rank": None, "ritz_hz": None, "nearest_rank": None,
+                         "nearest_hz": None, "close_group": None, "status": "EXCLUDED_BY_THE_USER",
+                         "note": "not used; no other record takes its place"})
+            continue
+        c = changes[o.record]
+        notes = [f"MAC {c['reference_mac']:.3f} with Ritz mode {c['reference_rank']} at the reference"
+                 if c["reference_mac"] is not None else "not compared at the reference",
+                 (f"MAC {c['fitted_mac']:.3f} with that branch at the fitted values (rank {c['fitted_rank']} there)"
+                  if c["fitted_mac"] is not None else "not compared at the fitted values"),
+                 f"branch {c['branch']}" + (f": {c['branch_note']}" if c["branch_note"] else "")]
+        if c["fitted_best_rank"] not in (None, c["fitted_rank"]):
+            notes.append(f"most alike at the fitted values is Ritz mode {c['fitted_best_rank']} "
+                         f"(MAC {c['fitted_best_mac']:.3f}), not its branch")
+        rows.append({"record": o.record, "hz": o.hz, "role": o.role, "rank": o.surrogate_rank, "ritz_hz": c["fitted_hz"],
+                     "nearest_rank": c["fitted_best_rank"], "nearest_hz": None, "close_group": None, "status": BRANCH_FIXED,
+                     "note": "; ".join(notes)})
+    ambiguity = []
+    if mapping["conditional"]:
+        ambiguity.append("CONDITIONAL: the point coordinates are carried over from another session and are not verified "
+                         f"(it rests on: {mapping.get('carryover_basis', '')}). Every MAC and every reviewed branch is "
+                         "conditional on that carryover.")
+    not_tracked = [row for row in block["branch"]["rows"] if row["status"] != rre.TRACKED]
+    if not_tracked:
+        ambiguity.append("Branch(es) not followed to the fitted values: " + "; ".join(
+            f"record {row['record']} ({row['role']}): {row['status']}" + (f", {row['note']}" if row["note"] else "")
+            for row in not_tracked) + ".")
+    for key, text in (("reference", "at the reference constants"), ("fitted", "at the fitted values")):
+        table = block["correspondence"][key]
+        if table["contradicting"]:
+            ambiguity.append("FIT record(s) " + ", ".join(map(str, table["contradicting"])) + f" do not resemble their fixed "
+                             f"Ritz mode most {text}.")
+        if table["uncertain"]:
+            ambiguity.append("FIT record(s) " + ", ".join(map(str, table["uncertain"])) + f" lie among close Ritz modes "
+                             f"{text}: which of them a record is cannot be told there.")
+        if table["holdout_not_agreeing"]:
+            ambiguity.append("HOLDOUT record(s) " + ", ".join(map(str, table["holdout_not_agreeing"])) + " do not agree by "
+                             f"shape {text}.")
+    others = len(result.minima) - (2 if result.status == rft.MIRROR else 1)
+    if result.status == rft.MIRROR:
+        ambiguity.append("Two minima with the moduli along x and y exchanged fit the frequencies almost equally under the "
+                         "same fixed branches. Both are shown; neither is chosen.")
+    if others > 0:
+        ambiguity.append(f"{others} further minimum/minima were reached from the starts under the same fixed branches: the "
+                         "fit is not unique in the search range. The rows here describe the lowest minimum only; it is not "
+                         "chosen as the answer.")
+    lowest = min(request.observations, key=lambda o: (o.hz, o.record))
+    if lowest.role == rft.EXCLUDED:
+        ambiguity.append(f"The lowest measured record {lowest.record} ({lowest.hz:.4f} Hz) is EXCLUDED by the user; it "
+                         "was not discarded by the program.")
+    return {"rows": rows, "ritz_hz": [], "close_groups": block["branch"].get("close_groups_at_fitted_values", []),
+            "degenerate_groups": [], "ambiguity": ambiguity, "lowest_measured_record": lowest.record,
+            "lowest_measured_role": lowest.role,
+            "unresolved_records": [row["record"] for row in rows if row["status"] == BRANCH_FIXED],
+            "statement": ("NO MODE IDENTITY IS ESTABLISHED. Each included record is compared with the Ritz branch the user "
+                          "fixed after a shape review on a point mapping that is "
+                          + ("a CONDITIONAL carryover from another session" if mapping["conditional"] else
+                             "declared by the user") + " and not verified. " + NOT_AN_IDENTITY
+                          + (" Reasons for doubt: " + " ".join(ambiguity) if ambiguity else
+                             " No further reason for doubt was found by the checks made here; that verifies nothing."))}
+
+
+def tracked_presentation(status: str, quality: Mapping, block: Mapping, minima_count: int = 1) -> dict:
+    """How a tracked result may be presented, from its saved facts: never a supported or verified estimate.
+    ``numerically_consistent``: one estimate, every FIT branch followed, no FIT record contradicting or uncertain by
+    shape, the FIT residuals within the diagnostic level and no HOLDOUT record disagreeing (existing levels only)."""
+    if status not in SHOWN_STATUSES:
+        return {"verdict": NO_ESTIMATE, "reasons": [f"The optimizer status {status} gives no estimate."],
+                "numerically_consistent": False}
+    mapping = (block.get("shape_review") or {}).get("mapping") or {}
+    base = [("The point mapping is a CONDITIONAL carryover of coordinates from another session, not verified (it rests on: "
+             f"{mapping.get('carryover_basis', '')})." if mapping.get("conditional", True) else
+             "The point mapping is declared by the user and not verified by the program.") + " " + NOT_AN_IDENTITY]
+    reasons = []
+    if status == rft.STARTS_DISAGREE:
+        reasons.append(f"The starts ended at {minima_count} different minima under the same fixed branches: there is no "
+                       "single estimate. Every minimum is listed with its residuals and what the branches did there; none "
+                       "is chosen.")
+    branch, correspondence = block.get("branch") or {}, block.get("correspondence") or {}
+    if branch.get("verdict") != rre.BRANCHES_TRACKED:
+        reasons.append(branch.get("statement") or "The fixed branches were not followed to the fitted values.")
+    unfollowed = [row for row in branch.get("rows") or () if row["role"] == rft.HOLDOUT and row["status"] != rre.TRACKED]
+    if unfollowed:
+        reasons.append("HOLDOUT record(s) " + ", ".join(f"{row['record']} ({row['status']})" for row in unfollowed)
+                       + " are predicted on a branch that could not be followed from the reviewed reference to the fitted "
+                         "values: their prediction check is not established.")
+    for key, text in (("reference", "at the reviewed reference constants"), ("fitted", "at the fitted values")):
+        table = correspondence.get(key) or {}
+        if table.get("contradicting"):
+            reasons.append("FIT record(s) " + ", ".join(map(str, table["contradicting"])) + " do not resemble their fixed "
+                           f"Ritz mode most {text}.")
+        if table.get("uncertain"):
+            reasons.append("FIT record(s) " + ", ".join(map(str, table["uncertain"])) + " lie in a group of close Ritz "
+                           f"modes {text}, where an individual shape decides nothing (group agreement is not an identity).")
+    if quality.get("verdict") != rft.FIT_WITHIN:
+        reasons.append(f"Spectral fit quality {quality.get('verdict')} at the lowest minimum: the model and the fixed "
+                       "correspondence do not reproduce the FIT frequencies.")
+    if quality.get("holdout_verdict") == rft.HOLDOUT_DISAGREES:
+        reasons.append("HOLDOUT record(s) " + ", ".join(map(str, quality.get("holdout_records_off", []))) + " are not "
+                       "predicted on their fixed branches.")
+    if quality.get("holdout_verdict") == rft.NO_HOLDOUT:
+        reasons.append("There is no HOLDOUT record: nothing outside the fit was predicted.")
+    return {"verdict": COMPETING_TRACKED if status == rft.STARTS_DISAGREE else SHAPE_TRACKED, "reasons": base + reasons,
+            "numerically_consistent": not reasons}
+
+
 # ---------------------------------------------------------------------------------------------- what stays unresolved
 
 
@@ -779,8 +1023,14 @@ def constants_report(result: rft.TuningResult, plate: rre.Plate, presentation: M
     thickness range (exact: with the measured mass held, D does not depend on the thickness and E goes as h^-3)."""
     conditions = (f"thickness {plate.thickness_mm:g} mm, mass {plate.mass_g:g} g, {plate.length_mm:g} x {plate.width_mm:g} "
                   f"mm, nu12 {plate.nu12:g}, the fixed frequency-rank hypothesis and the Kirchhoff-Ritz model")
+    tracked = presentation["verdict"] in (SHAPE_TRACKED, COMPETING_TRACKED)
     reasons = ["Plate-edge axes only: no material axis 1 is named, because this route holds no independent evidence of "
-               "the material axes.", "Frequency-only diagnostic hypothesis: no mode identity is established."]
+               "the material axes.",
+               ("Shape-tracked diagnostic hypothesis on a point mapping that is not verified: no mode identity is "
+                "established." if tracked else "Frequency-only diagnostic hypothesis: no mode identity is established.")]
+    if tracked:
+        conditions = conditions.replace("the fixed frequency-rank hypothesis", "the declared point mapping, the "
+                                        "correspondence fixed after the shape review")
     if presentation["verdict"] == NO_ESTIMATE:
         return {"kind": WITHHELD, "rows": [], "thickness_rows": [], "thickness_range_mm": None, "thickness_note": "",
                 "reasons": list(presentation["reasons"]), "conditions": conditions, "axis_evidence": ""}
@@ -820,8 +1070,11 @@ def constants_report(result: rft.TuningResult, plate: rre.Plate, presentation: M
             "reasons": reasons, "conditions": conditions, "axis_evidence": ""}
 
 
-def quantity_table(pset: PlateModalSet, plate: rre.Plate, parameter_names: Sequence[str]) -> list:
+def quantity_table(pset: PlateModalSet, plate: rre.Plate, parameter_names: Sequence[str],
+                   review: Optional[Mapping] = None) -> list:
+    """``review``: the shape review whose branches a tracked fit followed; None for the frequency-only fit."""
     source = pset.source
+    mapping = None if review is None else review["mapping"]
     categories = dict(zip(rre.INPUT_NAMES, plate.categories))
     where = str(plate.inputs_source).strip()
     surface = plate.mass_g * 1.0e-3 / (plate.length_mm * plate.width_mm * 1.0e-6)
@@ -831,8 +1084,11 @@ def quantity_table(pset: PlateModalSet, plate: rre.Plate, parameter_names: Seque
         {"quantity": f"Natural frequencies ({len(pset.records)} curve-fitted records)", "category": rre.MEASURED,
          "source": f"{source.get('experimental_file', '')}, SHA-256 {str(source.get('experimental_sha256', ''))[:12]}…, "
                    f"modal set {source.get('modal_set_title', '')}"},
-        {"quantity": "Measured mode shapes and point positions", "category": "NOT USED",
-         "source": "no physical point mapping is established in this route; no shape is compared"},
+        ({"quantity": "Measured mode shapes and point positions", "category": "NOT USED",
+          "source": "no physical point mapping is established in this route; no shape is compared"} if mapping is None else
+         {"quantity": f"Measured mode shapes ({mapping['dof_count']} DOFs at {mapping['point_count']} points, component "
+                      f"{mapping['component']})", "category": rre.MEASURED + ", REVIEWED, NOT FITTED",
+          "source": "compared with Ritz shapes to review and follow the fixed correspondence; no part of the objective"}),
         {"quantity": f"Length a {plate.length_mm:g} mm", "category": categories["length"], "source": where},
         {"quantity": f"Width b {plate.width_mm:g} mm", "category": categories["width"], "source": where},
         {"quantity": f"Thickness {plate.thickness_mm:g} mm", "category": categories["thickness"], "source": where},
@@ -842,13 +1098,23 @@ def quantity_table(pset: PlateModalSet, plate: rre.Plate, parameter_names: Seque
         {"quantity": "Comparison reference " + ", ".join(f"{n} {v:g}" for n, v in zip(("Ex", "Ey", "Gxy"), plate.reference))
                      + " MPa", "category": "NEUTRAL, NOT A STATEMENT" if neutral else rre.DECLARED,
          "source": "for the 'before' column only; it sets neither the start nor the bounds of the fit"},
-        {"quantity": "Record -> Ritz rank correspondence", "category": "HYPOTHESIS FIXED BY THE USER BEFORE THE FIT",
-         "source": "frequency rank only: unverified"},
+        ({"quantity": "Record -> Ritz rank correspondence", "category": "HYPOTHESIS FIXED BY THE USER BEFORE THE FIT",
+          "source": "frequency rank only: unverified"} if mapping is None else
+         {"quantity": "Record -> Ritz branch correspondence", "category": "FIXED BY THE USER AFTER THE SHAPE REVIEW",
+          "source": "the Ritz mode of the fixed rank at the reference constants, followed by Ritz shape during the fit; "
+                    "not an established identity"}),
         {"quantity": "Support", "category": rre.DECLARED, "source": "free on all edges; "
                                                                    + (str(plate.suspension).strip() or "no suspension note")},
-        {"quantity": f"D11, D22, D66; {fitted}", "category": "FREQUENCY-ONLY DIAGNOSTIC HYPOTHESIS",
+        {"quantity": f"D11, D22, D66; {fitted}", "category": ("FREQUENCY-ONLY DIAGNOSTIC HYPOTHESIS" if mapping is None else
+                                                               "SHAPE-TRACKED DIAGNOSTIC HYPOTHESIS"),
          "source": "this fit (Kirchhoff-Ritz model)"},
-    ]
+    ] + ([] if mapping is None else [
+        {"quantity": "Point positions on the plate",
+         "category": ("CONDITIONAL CARRYOVER FROM ANOTHER SESSION, NOT VERIFIED" if mapping["conditional"] else
+                      "DECLARED BY THE USER, NOT VERIFIED"),
+         "source": f"{mapping['document'].get('file', '')}, SHA-256 {str(mapping['document'].get('sha256', ''))[:12]}…; "
+                   f"evidence stated: {mapping.get('evidence', '')}"
+                   + (f"; carryover rests on: {mapping.get('carryover_basis', '')}" if mapping["conditional"] else "")}])
 
 
 def statements(result: rft.TuningResult, block: Mapping) -> list:
@@ -869,10 +1135,13 @@ def statements(result: rft.TuningResult, block: Mapping) -> list:
         ["4. HOLDOUT predictive residuals", quality.get("holdout_verdict", rft.NO_HOLDOUT),
          f"RMS {rms(quality.get('holdout_rms_ln'))} (ln f) over {quality.get('holdout_count', 0)} HOLDOUT record(s); they "
          "took no part in the fit"],
-        ["5. Modal correspondence and ambiguity", rre.RANK_HYPOTHESIS,
-         identities.get("statement") or block["correspondence"]["statement"]],
+        (["5. Modal correspondence, branches and ambiguity", f"{rre.SHAPE_REVIEWED}; {block['branch']['verdict']}",
+          block["branch"].get("statement", "") + " " + (identities.get("statement") or TRACKED_STATEMENT)]
+         if is_tracked(block) else
+         ["5. Modal correspondence and ambiguity", rre.RANK_HYPOTHESIS,
+          identities.get("statement") or block["correspondence"]["statement"]]),
         ["6. Model assumptions", "DECLARED, NOT VERIFIED", " ".join(block.get("assumptions") or ASSUMPTIONS)],
-        ["7. Physical validity", rft.NOT_ESTABLISHED, VALIDITY_TEXT],
+        ["7. Physical validity", rft.NOT_ESTABLISHED, TRACKED_VALIDITY if is_tracked(block) else VALIDITY_TEXT],
     ]
 
 
@@ -888,7 +1157,8 @@ def complete(block: dict, result: rft.TuningResult) -> dict:
         row.update(_minimum_moduli(result, minimum))  # the result's own values; only the HOLDOUT RMS is a saved fact
         row.update(minimum=number, cost=float(minimum["cost"]),
                    fit_rms_ln=_fit_rms(minimum["cost"], quality.get("fit_count", 0)))
-    block["presentation"] = presentation_of(result.status, quality, len(minima))
+    block["presentation"] = (tracked_presentation(result.status, quality, block, len(minima)) if is_tracked(block) else
+                             presentation_of(result.status, quality, len(minima)))
     block["stiffness"] = rre._plain(stiffness_report(result, plate, minima))
     block["constants"] = rre._plain(constants_report(result, plate, block["presentation"], block.get("thickness_range_mm"),
                                                      minima))
@@ -907,30 +1177,28 @@ def thickness_range_of(plate: rre.Plate, ranges: Optional[Mapping[str, Sequence[
 
 
 def run_estimation(pset: PlateModalSet, plate: rre.Plate, request: rft.TuningRequest, cancel=None, progress=None,
-                   ranges: Optional[Mapping[str, Sequence[float]]] = None, review: Optional[Mapping] = None) -> tuple:
+                   ranges: Optional[Mapping[str, Sequence[float]]] = None, review: Optional[Mapping] = None,
+                   tracking: Optional[tuple] = None) -> tuple:
     """(result, block). ``request`` holds the FIXED rank hypothesis and roles; ``ranges``: the stated input ranges, of
     which only the thickness is used here (for the conditional moduli). Refused before anything is solved: an
     inadmissible plate, an invalid correspondence, too few FIT records, an invalid thickness range.
 
     ``review`` (PLATE-DIRECT-SHAPE-REVIEW-01): a current shape review of the same plate, kept beside the result as a
-    diagnostic. It takes no part in the fit, which stays a frequency-only fit under the fixed rank hypothesis."""
+    diagnostic. Without ``tracking`` it takes no part in the fit, which stays a frequency-only fit under the fixed rank
+    hypothesis.
+
+    ``tracking`` (PLATE-DIRECT-TRACKED-FIT-01): (point mapping, statement). The fit then follows the Ritz branches that
+    the fixed ranks had at the reference constants of ``review``, which must be the current review of exactly these
+    inputs: a missing or stale review is refused, and nothing falls back to the rank-only fit."""
+    if tracking is not None:
+        return _run_tracked(pset, plate, request, cancel, progress, ranges, review, tracking)
     inputs = check_request(pset, plate, request)
     thickness_range = thickness_range_of(plate, ranges)
     names = rft.PARAMETERIZATIONS[request.parameterization]
     request = replace(request, tracked_spectrum=None)
-    try:
-        result = rft.run_tuning(inputs, request, (), cancel, progress,
-                                "not used: there is no FE model; measured frequencies are compared with the Ritz model only")
-    except PlateForwardRefusal as refusal:
-        raise rre.EstimationRefused(rre.MODEL_REFUSED, f"The Ritz model refused a value during the fit: {refusal.reason}") from refusal
-    except rft.TuningRefused as refusal:
-        if "nu12*nu21" not in str(refusal):
-            raise
-        limit = f"below about {1.0 / abs(plate.nu12):.3g}" if plate.nu12 else "smaller"
-        raise rre.EstimationRefused(rre.MODEL_REFUSED, (
-            "The search reached values that are not admissible with the fixed nu12 (1 - nu12^2 Ey / Ex must stay "
-            f"positive). Nothing was estimated. Use a smaller search range factor (for nu12 = {plate.nu12:g}: {limit}) "
-            "or the form with one in-plane modulus.")) from refusal
+    result = _wrap_fit(lambda: rft.run_tuning(
+        inputs, request, (), cancel, progress,
+        "not used: there is no FE model; measured frequencies are compared with the Ritz model only"), plate)
     if result.status == rft.CANCELLED:
         return result, None
     statistical = {n: math.exp(v) - 1.0 for n, v in (result.log_sd or {}).items()}
@@ -957,12 +1225,80 @@ def run_estimation(pset: PlateModalSet, plate: rre.Plate, request: rft.TuningReq
     return result, complete(block, result)
 
 
+def _wrap_fit(call, plate: rre.Plate):
+    """The fit with the route's wording of the two refusals a search can end in."""
+    try:
+        return call()
+    except PlateForwardRefusal as refusal:
+        raise rre.EstimationRefused(rre.MODEL_REFUSED, f"The Ritz model refused a value during the fit: {refusal.reason}") from refusal
+    except rft.TuningRefused as refusal:
+        if "nu12*nu21" not in str(refusal):
+            raise
+        limit = f"below about {1.0 / abs(plate.nu12):.3g}" if plate.nu12 else "smaller"
+        raise rre.EstimationRefused(rre.MODEL_REFUSED, (
+            "The search reached values that are not admissible with the fixed nu12 (1 - nu12^2 Ey / Ex must stay "
+            f"positive). Nothing was estimated. Use a smaller search range factor (for nu12 = {plate.nu12:g}: {limit}) "
+            "or the form with one in-plane modulus.")) from refusal
+
+
+def _run_tracked(pset: PlateModalSet, plate: rre.Plate, request: rft.TuningRequest, cancel, progress, ranges, review,
+                 tracking: tuple) -> tuple:
+    """The tracked fit of ``run_estimation``. One tracker serves the fit, the HOLDOUT predictions, every minimum and the
+    branch report, so that all of them read the same correspondence."""
+    mapping, statement = tracking
+    request, rset, frame, inputs = tracked_request(pset, mapping, statement, plate, request, review)
+    thickness_range = thickness_range_of(plate, ranges)
+    names = rft.PARAMETERIZATIONS[request.parameterization]
+    result = _wrap_fit(lambda: rft.run_tuning(
+        inputs, request, (), cancel, progress,
+        "not used: there is no FE model; measured frequencies are compared with the Ritz model only"), plate)
+    if result.status == rft.CANCELLED:
+        return result, None
+    reference = rre.review_correspondence(review, rset, plate, request.observations, frame=frame)
+    minima, (branch, fitted) = tracked_minima_report(result, request, rset, frame)
+    statistical = {n: math.exp(v) - 1.0 for n, v in (result.log_sd or {}).items()}
+    result = replace(
+        result, quantities=quantity_table(pset, plate, names, review), assumptions=TRACKED_ASSUMPTIONS,
+        warnings=[w for w in result.warnings if not w.startswith("FE classification unavailable")],
+        accuracy_statement=("Frequency errors are not parameter errors. The statistical SD is conditional on the model, the "
+                            "declared point mapping, the fixed correspondence and the entered inputs; it leaves out the "
+                            "thickness, mass and dimension uncertainty, the support, the point positions and any wrong "
+                            "correspondence."
+                            + (" Statistical SD: " + ", ".join(f"{n} ±{v:.1%}" for n, v in statistical.items())
+                               if statistical else "")))
+    block = {"schema": SCHEMA, "label": LABEL_TRACKED, "source": pset.source, "registration": {},
+             "set_identity": pset.identity, "plate": rre.plate_document(plate),
+             "records": [[record, hz] for record, hz in pset.records], "fe_pairs": [], "frame": review["frame"],
+             "review": None, "thickness_range_mm": thickness_range, "shape_review": review_document(review),
+             "correspondence": {"kind": rre.SHAPE_REVIEWED, "reference": reference, "fitted": fitted,
+                                "statement": TRACKED_STATEMENT},
+             "branch": branch, "minima": minima, "assumptions": list(TRACKED_ASSUMPTIONS), "validity": TRACKED_VALIDITY}
+    block = rre._plain(block)
+    block["mac_change"] = rre._plain(mac_change_rows(block["correspondence"]["reference"],
+                                                     block["correspondence"]["fitted"], block["branch"]))
+    block["identities"] = rre._plain(tracked_identities_report(result, request, block))
+    return result, complete(block, result)
+
+
 def run_uncertainty(pset: PlateModalSet, plate: rre.Plate, request: rft.TuningRequest, result: rft.TuningResult,
-                    ranges: Mapping[str, Sequence[float]], cancel=None, progress=None) -> Optional[dict]:
+                    ranges: Mapping[str, Sequence[float]], cancel=None, progress=None,
+                    tracking: Optional[tuple] = None) -> Optional[dict]:
     """The uncertainty service's sensitivities and one-input ranges, every refit by this route's own fit. Like that
-    service it needs ONE estimate: a result with competing minima is refused there."""
-    return rru.run_uncertainty(pset, plate, request, None, result, ranges, cancel, progress,
-                               estimate=lambda changed, same, c, p: run_estimation(pset, changed, same, c, p))
+    service it needs ONE estimate: a result with competing minima is refused there.
+
+    ``tracking``: (point mapping, statement) of a tracked result. Every refit is then a tracked fit too: the shapes are
+    reviewed again for the changed plate and the same fixed ranks are followed from there. A refit whose review or
+    tracking is refused is reported as not done with its reason; it is never replaced by a rank-only refit."""
+    if tracking is None:
+        return rru.run_uncertainty(pset, plate, request, None, result, ranges, cancel, progress,
+                                   estimate=lambda changed, same, c, p: run_estimation(pset, changed, same, c, p))
+    mapping, statement = tracking
+
+    def refit(changed, same, c, p):
+        review = shape_review(pset, mapping, statement, changed, same.degree)
+        return run_estimation(pset, changed, same, c, p, review=review, tracking=tracking)
+
+    return rru.run_uncertainty(pset, plate, request, None, result, ranges, cancel, progress, estimate=refit)
 
 
 def export_document(result: rft.TuningResult, block: Mapping, stability: Optional[Mapping] = None) -> dict:
@@ -973,9 +1309,13 @@ def export_document(result: rft.TuningResult, block: Mapping, stability: Optiona
                "unv_sha256": source.get("experimental_sha256", ""), "modal_set": source.get("modal_set_title", "")}
     document = rft.export_document(result, rre.plate_inputs(plate), sources, stability)
     document[EXPORT_KEY] = dict(block)
-    document["statement"] = ("Frequency-only diagnostic hypothesis of a standalone Kirchhoff-Ritz plate: no FE model, no "
-                             "physical point mapping, no mode identity. Not a verified estimate, not a material property, "
-                             "not a production identification. " + LABEL)
+    document["statement"] = (("Shape-tracked diagnostic hypothesis of a standalone Kirchhoff-Ritz plate: no FE model; the "
+                              "fit followed Ritz branches fixed by the user after a shape review on a declared point "
+                              "mapping that is not verified; no mode identity. Not a verified estimate, not a material "
+                              "property, not a production identification. " + LABEL_TRACKED) if is_tracked(block) else
+                             ("Frequency-only diagnostic hypothesis of a standalone Kirchhoff-Ritz plate: no FE model, no "
+                              "physical point mapping, no mode identity. Not a verified estimate, not a material property, "
+                              "not a production identification. " + LABEL))
     return document
 
 
@@ -989,16 +1329,19 @@ def block_from_export(document: Mapping, result: rft.TuningResult) -> Optional[d
     block = document.get(EXPORT_KEY)
     if block is None:
         return None
-    if not isinstance(block, dict) or block.get("schema") != SCHEMA or block.get("label") != LABEL:
+    if not isinstance(block, dict) or block.get("schema") != SCHEMA or block.get("label") not in (LABEL, LABEL_TRACKED):
         raise rft.TuningRefused("The export holds a standalone-plate part of another version; it is not opened.")
     missing = [key for key in _BLOCK_KEYS if key not in block]
     if missing:
         raise rft.TuningRefused(f"The standalone-plate part is incomplete: {', '.join(missing)} missing.")
     block = rft.restore_record_keys(dict(block))
     try:
-        if block["correspondence"]["kind"] != rre.RANK_HYPOTHESIS:
+        kind = block["correspondence"]["kind"]
+        if kind not in (rre.RANK_HYPOTHESIS, rre.SHAPE_REVIEWED):
             raise rft.TuningRefused("The standalone-plate part names a correspondence this route cannot have.")
-        block["correspondence"]["statement"] = CORRESPONDENCE_STATEMENT
+        if (block["label"] == LABEL_TRACKED) != (kind == rre.SHAPE_REVIEWED):
+            raise rft.TuningRefused("The standalone-plate part carries the label of another kind of fit; it is not opened.")
+        block["correspondence"]["statement"] = TRACKED_STATEMENT if kind == rre.SHAPE_REVIEWED else CORRESPONDENCE_STATEMENT
         plate = rre.plate_from_document(block["plate"])
         problems = plate_problems(plate)
         if problems:
@@ -1010,6 +1353,22 @@ def block_from_export(document: Mapping, result: rft.TuningResult) -> Optional[d
         block["identities"]["ambiguity"], block["identities"]["statement"]
         if block.get("shape_review") is not None:
             block["shape_review"] = review_from_document(block["shape_review"])
+        if kind == rre.SHAPE_REVIEWED:  # a tracked result is shown only with every fact its presentation rests on
+            if block.get("shape_review") is None:
+                raise rft.TuningRefused("The tracked standalone-plate part has no shape review; it is not opened.")
+            for key in ("reference", "fitted"):
+                table = block["correspondence"][key]
+                table["rows"], table["groups"], table["contradicting"], table["uncertain"], table["holdout_not_agreeing"]
+            if block["branch"]["verdict"] not in (rre.BRANCHES_TRACKED, rre.BRANCH_NOT_IDENTIFIABLE):
+                raise rft.TuningRefused("The tracked standalone-plate part does not say what became of its branches.")
+            for row in block["branch"]["rows"]:
+                row["record"], row["status"], row["reference_rank"], row["fitted_rank"], row["mac_to_reference"]
+            failed = [row for row in block["branch"]["rows"] if row["status"] != rre.TRACKED and row["role"] == rft.FIT]
+            if bool(failed) != (block["branch"]["verdict"] == rre.BRANCH_NOT_IDENTIFIABLE):
+                raise rft.TuningRefused("The branch verdict of the tracked part contradicts its own rows.")
+            block["mac_change"] = rre._plain(mac_change_rows(block["correspondence"]["reference"],
+                                                             block["correspondence"]["fitted"], block["branch"]))
+            block["assumptions"], block["validity"] = list(TRACKED_ASSUMPTIONS), TRACKED_VALIDITY
         complete(block, result)
     except rft.TuningRefused:
         raise
@@ -1018,9 +1377,10 @@ def block_from_export(document: Mapping, result: rft.TuningResult) -> Optional[d
     return block
 
 
-__all__ = ["ASSUMPTIONS", "COMPETING", "EXPORT_KEY", "FRAME_TEXT", "FREQUENCY_ONLY", "INPUT_CATEGORIES", "LABEL",
+__all__ = ["ASSUMPTIONS", "BRANCH_FIXED", "COMPETING", "COMPETING_TRACKED", "LABEL_TRACKED", "SHAPE_TRACKED",
+           "TRACKED_STATEMENT", "is_tracked", "mac_change_rows", "tracked_request", "EXPORT_KEY", "FRAME_TEXT", "FREQUENCY_ONLY", "INPUT_CATEGORIES", "LABEL",
            "MAPPING_CONDITIONAL", "MAPPING_DECLARED", "MAPPING_REQUIRED", "MappingStatement", "NEUTRAL_REFERENCE",
-           "NO_ESTIMATE", "NO_MAPPING", "PLATE_AXIS_VALUES", "PlateModalSet", "PlateShapes", "PointMapping", "SCHEMA",
+           "NO_ESTIMATE", "NO_MAPPING", "NOT_AN_IDENTITY", "PLATE_AXIS_VALUES", "PlateModalSet", "PlateShapes", "PointMapping", "SCHEMA",
            "SHAPE_LABEL", "SHAPE_SCHEMA", "SHOWN_STATUSES", "UNRESOLVED", "WITHHELD", "block_from_export", "check_request", "check_review",
            "complete", "constants_report", "export_document", "identities_report", "minima_report", "modal_set",
            "plate_problems", "plate_shapes", "point_coordinates", "presentation_of", "quantity_table", "review_correspondence",

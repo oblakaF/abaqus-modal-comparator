@@ -273,6 +273,7 @@ class ResearchTuningPanel(QWidget):
         self.review_table: Optional[dict] = None
         self.block: Optional[dict] = None  # the registered-estimation part of the shown result
         self._review_plate = self._run_plate = self._run_review = None
+        self._run_tracking = None  # PLATE-DIRECT-TRACKED-FIT-01: (point mapping, statement) of a tracked standalone fit
         self._fixed_signature = None
         self.setObjectName("researchTuning")
         self._ask_path = ask_path or self._dialog_path
@@ -972,6 +973,13 @@ class ResearchTuningPanel(QWidget):
         self.shape_export_note.setObjectName("tuningShapeExportNote")
         self.shape_export_note.setVisible(False)
         form.addWidget(self.shape_export_note)
+        self.track_check = QCheckBox(rm.TRACK_CHECK)  # PLATE-DIRECT-TRACKED-FIT-01; never ticked by the program
+        self.track_check.setObjectName("tuningTrackBranches")
+        self.track_check.toggled.connect(lambda _on: self._track_toggled())
+        self.track_note = _label(rm.TRACK_TEXT, "hint")
+        for widget in (self.track_check, self.track_note):
+            self._standalone_only.append(widget)
+            form.addWidget(widget)
         self.reg_fixed = QCheckBox(rm.FIX_CHECK)
         self.reg_fixed.setObjectName("regFixed")
         self.reg_fixed.toggled.connect(lambda on: self._fix_toggled(on))
@@ -1150,6 +1158,11 @@ class ResearchTuningPanel(QWidget):
         self.constants_note = _label("", "warnings")
         self.constants_note.setObjectName("tuningConstantsNote")
         self.registered_result_boxes["reg_constants"].addWidget(self.constants_note)
+        self.mac_change_title = _label(rm.MAC_CHANGE_TITLE, "sectionTitle")  # PLATE-DIRECT-TRACKED-FIT-01
+        self.mac_change_title.setVisible(False)
+        inner.addWidget(self.mac_change_title)
+        self.registered_result_boxes["plate_mac_change"] = QVBoxLayout()
+        inner.addLayout(self.registered_result_boxes["plate_mac_change"])
         for key, title in (("reg_branch", "Fixed branches: from the reviewed reference to the fitted values"),
                            ("reg_fitted", "The fixed correspondence against the Ritz shapes at the fitted values"),
                            ("reg_fitted_groups", "Close Ritz modes at the fitted values"),
@@ -1161,6 +1174,7 @@ class ResearchTuningPanel(QWidget):
             box = QVBoxLayout()
             inner.addLayout(box)
             self.registered_result_boxes[key] = box
+        self.result_frame_title = caption
         self.branch_statement = _label("", "hint")
         self.branch_statement.setObjectName("tuningBranchStatement")
         self.registered_result_boxes["reg_branch"].addWidget(self.branch_statement)
@@ -1361,8 +1375,20 @@ class ResearchTuningPanel(QWidget):
         return True
 
     def _correspondence_signature(self) -> tuple:
-        return (tuple(sorted(self.roles().items())), self.declared.text().strip(),  # a standalone review fixes nothing
-                None if self.review is None or self.standalone else (self.review["set_identity"], self.review["plate_identity"]))
+        tracked = self.tracked_chosen()  # a standalone review fixes nothing unless its branches are to be followed
+        return (tuple(sorted(self.roles().items())), self.declared.text().strip(), tracked,
+                None if self.review is None or (self.standalone and not tracked)
+                else (self.review["set_identity"], self.review["plate_identity"]))
+
+    def tracked_chosen(self) -> bool:
+        return bool(self.standalone and self.reg_fields and self.track_check.isChecked())
+
+    def _track_toggled(self) -> None:
+        """Following the branches was chosen or withdrawn: what was fixed before meant something else, so the fixing
+        goes and a live result of the other kind of fit is cleared."""
+        self._unfix()
+        self._stale_registered_result()
+        self._refresh()
 
     def _fix_toggled(self, on: bool) -> None:
         self._fixed_signature = self._correspondence_signature() if on else None
@@ -1391,6 +1417,12 @@ class ResearchTuningPanel(QWidget):
             for widget in (*self._shape_view, self.shape_limits, self.shape_export_button, self.shape_export_note):
                 widget.setVisible(False)
             self.shape_plot.clear()
+        if self.reg_fields and self.track_check.isChecked():  # the choice rested on the review that is gone
+            self.track_check.blockSignals(True)
+            self.track_check.setChecked(False)
+            self.track_check.blockSignals(False)
+            unfix = True
+            self._stale_registered_result()
         if unfix:
             self._unfix()
 
@@ -1703,12 +1735,20 @@ class ResearchTuningPanel(QWidget):
             if not 4 <= request.degree <= 24:
                 raise ValueError("The Ritz basis degree must be between 4 and 24.")
             ranges = {}
+            tracking = None
             if self.standalone:
-                review = self.current_review(plate)  # a diagnostic beside the result; the fit never reads it
+                review = self.current_review(plate)  # untracked: a diagnostic beside the result, never read by the fit
                 ranges, range_problems = self._ranges()
                 if range_problems:
                     raise ValueError("Ranges not usable: " + " ".join(range_problems))
-                spe.check_request(self.registered, plate, request)  # every refusal, before anything starts
+                if self.tracked_chosen():  # PLATE-DIRECT-TRACKED-FIT-01: never a silent rank-only fit instead
+                    if review is None:
+                        self._say(rm.TRACK_NEEDS_REVIEW)
+                        return False
+                    tracking = (self.mapping, self.mapping_statement())
+                    spe.tracked_request(self.registered, tracking[0], tracking[1], plate, request, review)
+                else:
+                    spe.check_request(self.registered, plate, request)  # every refusal, before anything starts
             else:
                 review = self.review if rre.review_is_current(self.review, self.registered, plate, request.degree) else None
                 rre.tracked_request(self.registered, plate, request, review)  # every refusal, before anything starts
@@ -1723,7 +1763,8 @@ class ResearchTuningPanel(QWidget):
             self._say("Not started: the record -> Ritz rank correspondence is not fixed. Review it and tick the fixing "
                       "statement; a fit never starts on a correspondence nobody fixed.")
             return False
-        text = (rm.standalone_confirmation_text(self.registered, plate, request, ranges, review) if self.standalone else
+        text = (rm.standalone_confirmation_text(self.registered, plate, request, ranges, review, tracking is not None,
+                                                self.review_table) if self.standalone else
                 rm.confirmation_text(self.registered, plate, request, review is not None, self.review_table))
         if not self._ask_confirm("Run one research fit", text):
             self._say("")
@@ -1733,11 +1774,11 @@ class ResearchTuningPanel(QWidget):
         self._clear_result()
         self.request = request
         source, rset = self.registered_data, self.registered
-        self._run_plate, self._run_review = plate, review
+        self._run_plate, self._run_review, self._run_tracking = plate, review, tracking
         self.state.setText("Checking the source files and fitting...")
         if self.standalone:
             return self._start("registered_fit", lambda cancel, solved: rm.run_standalone(rset, plate, request, ranges,
-                                                                                           cancel, solved, review))
+                                                                                           cancel, solved, review, tracking))
         return self._start("registered_fit", lambda cancel, solved: rm.run_registered(source, rset, plate, request, review,
                                                                                        cancel, solved))
 
@@ -1748,13 +1789,19 @@ class ResearchTuningPanel(QWidget):
         verdict = block["presentation"]["verdict"]
         standalone = rm.is_standalone(block)
         self.presentation.setText(rm.presentation_text(block) + " | " + (block["label"] if standalone else rre.LABEL))
+        tracked = spe.is_tracked(block) and standalone
         for widget in self._registered_titles:
-            widget.setVisible(not standalone)
+            widget.setVisible(not standalone or tracked)  # a tracked standalone fit has branches and shape tables too
         for widget in self._standalone_titles:
             widget.setVisible(standalone)
-        self._table("plate_minima", self.registered_result_boxes["plate_minima"], rm.COMPETING_HEADERS,
+        self.mac_change_title.setVisible(tracked)
+        self.result_frame_title.setText("How the measurement points were placed on the plate (declared, not verified)"
+                                        if tracked else "How the Ritz rectangle was tied to the registered frame")
+        self._table("plate_mac_change", self.registered_result_boxes["plate_mac_change"], rm.MAC_CHANGE_HEADERS,
+                    rm.mac_change_rows(block) if tracked else (), 10)
+        self._table("plate_minima", self.registered_result_boxes["plate_minima"], rm.competing_headers(block),
                     rm.competing_rows(block) if standalone else (), 0)
-        self._table("plate_identities", self.registered_result_boxes["plate_identities"], rm.IDENTITY_HEADERS,
+        self._table("plate_identities", self.registered_result_boxes["plate_identities"], rm.identity_headers(block),
                     rm.identity_rows(block) if standalone else (), 7)
         self.identity_statement.setText(rm.ambiguity_text(block) if standalone else "")
         self.presentation.setProperty("state", "chosen" if verdict == rre.SUPPORTED_ESTIMATE else "blocked")
@@ -1829,8 +1876,12 @@ class ResearchTuningPanel(QWidget):
         request, result = self.request, self.result
         self.state.setText("Assessing the inputs: the same fit is repeated with one input changed at a time...")
         if self.standalone:
+            tracking = self._run_tracking if spe.is_tracked(self.block) else None
+            if spe.is_tracked(self.block) and tracking is None:
+                self._say("Not assessed: the tracked result has no live point mapping; nothing is refitted by rank instead.")
+                return False
             return self._start("uncertainty", lambda cancel, solved: rm.run_standalone_uncertainty(
-                rset, plate, request, result, ranges, cancel, solved))
+                rset, plate, request, result, ranges, cancel, solved, tracking))
         return self._start("uncertainty", lambda cancel, solved: rm.run_uncertainty(source, rset, plate, request, review,
                                                                                    result, ranges, cancel, solved))
 
@@ -1847,7 +1898,7 @@ class ResearchTuningPanel(QWidget):
             for key in ("reg_unc_inputs", "reg_unc_sensitivity", "reg_unc_ranges"):
                 self._table(key, None, (), (), 0)
         competing = (uncertainty is None and rm.is_standalone(self.block)
-                     and self.block["presentation"]["verdict"] == spe.COMPETING)
+                     and self.block["presentation"]["verdict"] in (spe.COMPETING, spe.COMPETING_TRACKED))
         self.uncertainty_note.setText(rm.STANDALONE_UNCERTAINTY_COMPETING if competing else rm.uncertainty_text(uncertainty))
         self._show_summary()
 
@@ -2697,7 +2748,16 @@ class ResearchTuningPanel(QWidget):
         self.state.setText("Stability check...")
         if self.registered is not None:  # ABM-AUD-5: the refits follow the same fixed branches as the fit
             try:
-                request = rre.tracked_request(self.registered, self._run_plate, request, self._run_review)
+                if self.standalone and spe.is_tracked(self.block):
+                    if self._run_tracking is None:
+                        raise rft.TuningRefused("the tracked result has no live point mapping; nothing is refitted by "
+                                                "rank instead.")
+                    request = spe.tracked_request(self.registered, self._run_tracking[0], self._run_tracking[1],
+                                                  self._run_plate, request, self._run_review)[0]
+                elif self.standalone:  # the frequency-only fit: a review kept beside it takes no part
+                    spe.check_request(self.registered, self._run_plate, request)
+                else:
+                    request = rre.tracked_request(self.registered, self._run_plate, request, self._run_review)
             except rft.TuningRefused as error:
                 self._say(f"Not started: {error}")
                 return False
@@ -2942,6 +3002,8 @@ class ResearchTuningPanel(QWidget):
             self.points_clear_button.setEnabled(not running and self.mapping is not None)
             self.map_fields["carryover"][1].setEnabled(not self.map_checks["session"][0].isChecked())
             self.shape_export_button.setEnabled(not running and self.standalone and self.review is not None)
+            self.track_check.setEnabled(not running and self.standalone and (self.review is not None
+                                                                              or self.track_check.isChecked()))
         self.run_button.setText("Run research fit..." if self.registered is not None else "Run tuning")
         live = self.result is not None and self.result.status != rft.CANCELLED and self.saved_path is None
         self.stability_button.setEnabled(not running and live)

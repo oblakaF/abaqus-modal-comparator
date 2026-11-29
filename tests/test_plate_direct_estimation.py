@@ -380,7 +380,9 @@ class SavedResultTests(_Solved):
                              (lambda part: part.update(label="VERIFIED"), "another version"),
                              (lambda part: part.pop("identities"), "incomplete"),
                              (lambda part: part.update(minima=[]), "does not list the minima"),
-                             (lambda part: part["correspondence"].update(kind=rre.SHAPE_REVIEWED), "cannot have"),
+                             # PLATE-DIRECT-TRACKED-FIT-01: a tracked fit exists now, but not under this label
+                             (lambda part: part["correspondence"].update(kind=rre.SHAPE_REVIEWED), "another kind of fit"),
+                             (lambda part: part["correspondence"].update(kind="FE_PAIRED"), "cannot have"),
                              (lambda part: part["plate"].update(thickness_mm=-2.0), "not admissible"),
                              (lambda part: part.update(thickness_range_mm=[3.0, 4.0]), "does not hold the entered value"),
                              (lambda part: part["identities"].update(rows=[{}]), "damaged")):
