@@ -386,7 +386,8 @@ class SeparationTests(unittest.TestCase):
                          "research_tuning_model.py": {"modal_data_viewer", "registered_ritz_estimation", "registered_ritz_uncertainty",
                                                       "research_frequency_tuning", "sandwich_trial_candidates",
                                                       "solid_c3d8i_forward", "solid_c3d8i_model", "solid_forward_runner",
-                                                      "standalone_plate_estimation"},  # PLATE-DIRECT-ESTIMATION-01
+                                                      "standalone_plate_estimation",  # PLATE-DIRECT-ESTIMATION-01
+                                                      "beam_analytical_estimation"},  # CANTILEVER-BEAM-ESTIMATION-01
                          "research_tuning_panel.py": {"registered_ritz_estimation", "research_frequency_stability", "research_frequency_tuning",
                                                       "sandwich_trial_candidates", "solid_forward_runner",
                                                       "standalone_plate_estimation"}}

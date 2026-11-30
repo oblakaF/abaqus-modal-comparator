@@ -268,6 +268,8 @@ class ResearchTuningPanel(QWidget):
         self._review_key = None
         self.shape_plot_data = b""
         self._ask_points = self._dialog_points
+        self._ask_save_beam = self._dialog_save_beam  # CANTILEVER-BEAM-ESTIMATION-01; replaced in tests
+        self._ask_open_beam = self._dialog_open_beam
         self._ask_save_review = self._dialog_save_review
         self.review: Optional[dict] = None  # the shape review of the entered plate, when it is current
         self.review_table: Optional[dict] = None
@@ -316,6 +318,7 @@ class ResearchTuningPanel(QWidget):
         layout.addWidget(self._build_files())
         layout.addWidget(self._build_registered())
         layout.addWidget(self._build_standalone())
+        layout.addWidget(self._build_beam())
         layout.addWidget(self._build_solid())
         layout.addWidget(self._build_sandwich())
         layout.addWidget(self._build_setup())
@@ -370,6 +373,349 @@ class ResearchTuningPanel(QWidget):
         row.addStretch(1)
         inner.addLayout(row)
         return card
+
+    # ------------------------------------------------------------------ CANTILEVER-BEAM-ESTIMATION-01: the beam route
+
+    def _build_beam(self) -> QFrame:
+        """The cantilever beam route: one modal file, an entered beam, explicit assignments and, optionally, the
+        documented measurement for a shape check. Analytical and instant; it shares nothing with the plate routes
+        but the file reader. Nothing in the form is filled or ticked by the program."""
+        card, inner = _card()
+        inner.addWidget(_label(rm.BEAM_TITLE, "sectionTitle"))
+        inner.addWidget(_label(rm.BEAM_INTRO, "hint"))
+        self.beam: Optional[rm.BeamData] = None
+        self.beam_block: Optional[dict] = None
+        self.beam_saved_path: Optional[str] = None
+        self.beam_path = ""
+        self.beam_file_field = QLineEdit()
+        self.beam_file_field.setObjectName("beamFile")
+        self.beam_file_field.setAccessibleName("Cantilever beam: modal file")
+        self.beam_file_field.setReadOnly(True)
+        self.beam_file_field.setPlaceholderText("not chosen")
+        self.beam_file_field.setMinimumWidth(80)
+        inner.addWidget(self.beam_file_field)
+        row = _WrapRow()  # two wide buttons: the second goes below the first on a narrow page
+        self.beam_choose_button = QPushButton(rm.BEAM_CHOOSE)
+        self.beam_choose_button.setObjectName("beamChooseFile")
+        self.beam_choose_button.clicked.connect(lambda: self.choose_beam_file())
+        row.addWidget(self.beam_choose_button)
+        self.beam_open_button = QPushButton("Open beam result...")
+        self.beam_open_button.setObjectName("beamOpen")
+        self.beam_open_button.clicked.connect(lambda: self.open_beam_result())
+        row.addWidget(self.beam_open_button)
+        inner.addLayout(row)
+        self.beam_state = _label(rm.BEAM_NONE, "hint")
+        self.beam_state.setObjectName("beamState")
+        inner.addWidget(self.beam_state)
+        self.beam_boxes = {"beam_identity": QVBoxLayout()}
+        inner.addLayout(self.beam_boxes["beam_identity"])
+        self.beam_form = QWidget()
+        form = QVBoxLayout(self.beam_form)
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setSpacing(8)
+        form.addWidget(_label("Entered beam (no material property is entered)", "sectionTitle"))
+        form.addWidget(_label(rm.BEAM_INPUT_NOTE, "hint"))
+        grid = QGridLayout()
+        grid.setColumnMinimumWidth(0, 150)
+        grid.setColumnStretch(3, 1)
+        self.beam_fields, self.beam_categories = {}, {}
+        for line, (key, caption) in enumerate(rm.BEAM_FIELDS):
+            grid.addWidget(_label(caption), line, 0)
+            field = QLineEdit()
+            field.setObjectName(f"beam_{key}")
+            field.setAccessibleName(caption)
+            field.setMinimumWidth(70)
+            field.setMaximumWidth(160)
+            field.setPlaceholderText("" if key == "free_length" else "not entered")
+            field.textChanged.connect(lambda _t: self._beam_changed())
+            grid.addWidget(field, line, 1)
+            choice = _Choice(f"beamCategory_{key}", rm.BEAM_CATEGORY_CHOICES, caption)
+            choice.changed.connect(self._beam_changed)
+            grid.addWidget(choice, line, 2)
+            self.beam_fields[key], self.beam_categories[key] = field, choice
+
+        def line_edit(key: str, caption: str, layout=form, placeholder: str = "") -> QLineEdit:
+            layout.addWidget(_label(caption))
+            field = QLineEdit()
+            field.setObjectName(f"beam_{key}")
+            field.setAccessibleName(caption)
+            field.setMinimumWidth(80)
+            field.setPlaceholderText(placeholder)
+            field.textChanged.connect(lambda _t: self._beam_changed())
+            layout.addWidget(field)
+            self.beam_fields[key] = field
+            return field
+
+        form.addLayout(grid)
+        line_edit("source", "Source of these values (for example the measurement sheet)")
+        line_edit("note", "Note, optional (clamp, sensor; the model stays an ideal clamp)")
+        line_edit("ranges", rm.BEAM_RANGES_CAPTION, placeholder="not stated")
+        form.addWidget(_label("Correspondence (every record: its bending mode and role)", "sectionTitle"))
+        form.addWidget(_label(rm.BEAM_ASSIGN_NOTE, "hint"))
+        line_edit("assignments", rm.BEAM_ASSIGN_CAPTION)
+        form.addWidget(_label(rm.BEAM_MEASUREMENT_TITLE, "sectionTitle"))
+        form.addWidget(_label(rm.BEAM_MEASUREMENT_NOTE, "hint"))
+        self.beam_kind = _Choice("beamKind", rm.BEAM_KIND_CHOICES, "How the shapes were measured")
+        self.beam_kind.changed.connect(self._beam_changed)
+        form.addWidget(self.beam_kind)
+        form.addWidget(_label(rm.BEAM_KIND_NOTE, "hint"))
+        line_edit("positions", rm.BEAM_POSITIONS_CAPTION, placeholder="not given")
+        form.addWidget(_label(rm.BEAM_TAKE_NOTE, "hint"))
+        take = _WrapRow()  # several small controls: they go to the next line on a narrow page instead of widening it
+        self.beam_axis = _Choice("beamAxis", (("x", "x"), ("y", "y"), ("z", "z")), "File axis along the beam")
+        self.beam_axis.setMaximumWidth(150)
+        take.addWidget(QLabel("Axis"))
+        take.addWidget(self.beam_axis)
+        for key, caption, width in (("clamp_coordinate", "Clamp coordinate (file units)", 110), ("factor", "Factor to mm", 80)):
+            take.addWidget(QLabel(caption))
+            field = QLineEdit()
+            field.setObjectName(f"beam_{key}")
+            field.setAccessibleName(caption)
+            field.setMaximumWidth(width)
+            take.addWidget(field)
+            self.beam_fields[key] = field
+        self.beam_take_button = QPushButton("Take positions from the file")
+        self.beam_take_button.setObjectName("beamTakePositions")
+        self.beam_take_button.clicked.connect(lambda: self.take_beam_positions())
+        take.addWidget(self.beam_take_button)
+        form.addLayout(take)
+        line_edit("signs", rm.BEAM_SIGNS_CAPTION, placeholder="not given")
+        self.beam_applied = _Choice("beamSignsApplied", rm.BEAM_APPLIED_CHOICES, "Directions and the file's values")
+        self.beam_applied.changed.connect(self._beam_changed)
+        form.addWidget(self.beam_applied)
+        form.addWidget(_label(rm.BEAM_APPLIED_NOTE, "hint"))
+        self.beam_transverse = QCheckBox(rm.BEAM_TRANSVERSE_CHECK)
+        self.beam_transverse.setObjectName("beamTransverse")
+        self.beam_reciprocity = QCheckBox(rm.BEAM_RECIPROCITY_CHECK)
+        self.beam_reciprocity.setObjectName("beamReciprocity")
+        for check in (self.beam_transverse, self.beam_reciprocity):
+            check.toggled.connect(lambda _on: self._beam_changed())
+            form.addWidget(check)
+        line_edit("fixed", rm.BEAM_FIXED_CAPTION, placeholder="not given")
+        line_edit("evidence", rm.BEAM_EVIDENCE_CAPTION)
+        self.beam_check = _label("", "warnings")
+        self.beam_check.setObjectName("beamCheck")
+        self.beam_check.setVisible(False)
+        form.addWidget(self.beam_check)
+        row = _WrapRow()
+        self.beam_run_button = QPushButton("Estimate (analytical)")
+        self.beam_run_button.setObjectName("beamRun")
+        self.beam_run_button.setMinimumHeight(32)
+        self.beam_run_button.clicked.connect(lambda: self.run_beam())
+        row.addWidget(self.beam_run_button)
+        self.beam_export_button = QPushButton("Export beam result...")
+        self.beam_export_button.setObjectName("beamExport")
+        self.beam_export_button.clicked.connect(lambda: self.export_beam())
+        row.addWidget(self.beam_export_button)
+        form.addLayout(row)
+        self.beam_form.setVisible(False)
+        inner.addWidget(self.beam_form)
+        self.beam_message = _label("", "error")
+        self.beam_message.setObjectName("beamMessage")
+        self.beam_message.setVisible(False)
+        inner.addWidget(self.beam_message)
+        self.beam_presentation = _label("", "badge")
+        self.beam_presentation.setObjectName("beamPresentation")
+        self.beam_presentation.setProperty("state", "blocked")
+        self.beam_presentation.setVisible(False)
+        inner.addWidget(self.beam_presentation)
+        self.beam_titles = {}
+        for key, title in (("beam_quantities", "Quantities (each only from what was entered)"),
+                           ("beam_frequencies", "Frequencies: FIT and HOLDOUT against the analytical beam"),
+                           ("beam_mac", "Shape check: MAC of the records with the analytical bending shapes (not an identity)"),
+                           ("beam_shapes", "Shape check by record"),
+                           ("beam_sensitivity", "Sensitivity to the entered inputs (exact exponents)"),
+                           ("beam_ranges", "Values at the ends of the stated ranges (one input at a time; not a confidence "
+                                           "interval)"),
+                           ("beam_statements", "Separate statements (none implies another)")):
+            caption = _label(title, "sectionTitle")
+            caption.setVisible(False)
+            inner.addWidget(caption)
+            self.beam_titles[key] = caption
+            self.beam_boxes[key] = QVBoxLayout()
+            inner.addLayout(self.beam_boxes[key])
+        self.beam_notes = _label("", "hint")
+        self.beam_notes.setObjectName("beamNotes")
+        self.beam_notes.setVisible(False)
+        inner.addWidget(self.beam_notes)
+        self.beam_export_note = _label("", "hint")
+        self.beam_export_note.setObjectName("beamExportNote")
+        self.beam_export_note.setVisible(False)
+        inner.addWidget(self.beam_export_note)
+        return card
+
+    def _beam_say(self, text: str) -> None:
+        self.beam_message.setText(text)
+        self.beam_message.setVisible(bool(text))
+
+    def _clear_beam_result(self) -> None:
+        self.beam_block, self.beam_saved_path = None, None
+        for key, caption in self.beam_titles.items():
+            self._table(key, None, (), (), 0)
+            caption.setVisible(False)
+        for widget in (self.beam_presentation, self.beam_notes, self.beam_export_note):
+            widget.setVisible(False)
+
+    def _beam_changed(self) -> None:
+        """An entry of the beam form was edited: a result of other entries is cleared at once."""
+        if self.beam_block is not None and self.beam_saved_path is None:
+            self._clear_beam_result()
+            self.beam_state.setText("The entries changed: the result shown before was cleared. Estimate again.")
+        self._refresh()
+
+    def choose_beam_file(self, path: Optional[str] = None) -> bool:
+        """Choose the modal file of the beam and read its curve-fitted records in the background."""
+        if self._active not in QUIET_JOBS:
+            return False
+        path = path if path is not None else self._ask_path("unv", str(Path(self.beam_path).parent) if self.beam_path else "")
+        if not path:
+            return False
+        if self._active in ("check", "solid_check"):
+            self._token += 1
+            self._active, self._cancel = None, None
+        self._clear_beam_result()
+        self._beam_say("")
+        self.beam, self.beam_path = None, str(path)
+        self._table("beam_identity", None, (), (), 0)
+        self.beam_form.setVisible(False)
+        self.beam_file_field.setText(str(path))
+        self.beam_file_field.setToolTip(str(path))
+        self.beam_state.setText("Reading the curve-fitted records...")
+        return self._start("beam_read", lambda cancel, _s: rm.read_beam(path, cancel))
+
+    def _use_beam(self, data: rm.BeamData) -> None:
+        self.beam = data
+        self._table("beam_identity", self.beam_boxes["beam_identity"], ("Cantilever beam: modal set", "Value"),
+                    rm.beam_identity_rows(data), 1)
+        self.beam_form.setVisible(True)
+        self.beam_state.setText(f"Modal file read: {len(data.pset.records)} curve-fitted records. Enter the beam and assign "
+                                "every record a bending mode and a role.")
+
+    def set_beam(self, **values) -> None:
+        """Enter the beam form (for tests and scripted use): the text fields by name, ``categories`` {input: category},
+        ``kind``, ``applied``, ``axis``, ``transverse`` and ``reciprocity``."""
+        for key, value in values.items():
+            if key == "categories":
+                for name, category in value.items():
+                    self.beam_categories[name].set_value(category)
+            elif key in ("kind", "applied", "axis"):
+                {"kind": self.beam_kind, "applied": self.beam_applied, "axis": self.beam_axis}[key].set_value(value)
+            elif key in ("transverse", "reciprocity"):
+                {"transverse": self.beam_transverse, "reciprocity": self.beam_reciprocity}[key].setChecked(bool(value))
+            else:
+                self.beam_fields[key].setText(str(value))
+
+    def take_beam_positions(self) -> bool:
+        """Write the positions from the file coordinates, with the axis, clamp coordinate and factor the user states."""
+        if self.beam is None:
+            return False
+        try:
+            text = rm.beam_positions_from_file(self.beam, self.beam_axis.value(), self.beam_fields["clamp_coordinate"].text(),
+                                               self.beam_fields["factor"].text())
+        except ValueError as error:
+            self._beam_say(f"Not taken: {error}")
+            return False
+        self._beam_say("")
+        self.beam_fields["positions"].setText(text)
+        return True
+
+    def _beam_request(self) -> tuple:
+        """(beam, declared, measurement, ranges) of what is entered now. Raises ValueError with what is wrong."""
+        texts = {key: field.text() for key, field in self.beam_fields.items()}
+        beam, problems = rm.parse_beam(texts, {key: choice.value() for key, choice in self.beam_categories.items()})
+        if problems:
+            raise ValueError(" ".join(problems))
+        declared = rm.parse_beam_assignments(texts["assignments"])
+        if not declared:
+            raise ValueError("No record is assigned: give every record a bending mode and a role.")
+        measurement = rm.beam_measurement(self.beam_kind.value(), texts["positions"], texts["signs"],
+                                          self.beam_applied.value(), self.beam_transverse.isChecked(),
+                                          self.beam_reciprocity.isChecked(), texts["fixed"], texts["evidence"])
+        return beam, declared, measurement, rm.parse_beam_ranges(texts["ranges"])
+
+    def run_beam(self) -> bool:
+        """The analytical estimate of what is entered. Closed form: it is made at once, and every refusal is said."""
+        if self.beam is None or self._active not in QUIET_JOBS:
+            return False
+        self._clear_beam_result()
+        try:
+            beam, declared, measurement, ranges = self._beam_request()
+            block = rm.run_beam(self.beam, beam, declared, measurement, ranges)
+        except (ValueError, rm.ReadFailed, rft.TuningRefused) as error:
+            self._beam_say(f"Not estimated: {error}")
+            self.beam_state.setText("Not estimated.")
+            return False
+        self._beam_say("")
+        self._show_beam(block)
+        self.beam_state.setText("Estimated analytically from " + str(block["estimate"]["fit_count"]) + " FIT record(s)"
+                                + ("; shapes compared at the documented points." if block.get("shapes") else
+                                   "; no shape was compared."))
+        self._refresh()
+        return True
+
+    def _show_beam(self, block: dict) -> None:
+        self.beam_block = block
+        self.beam_presentation.setText(rm.beam_presentation_text(block))
+        self.beam_presentation.setVisible(True)
+        tables = {"beam_quantities": (rm.BEAM_QUANTITY_HEADERS, rm.beam_quantity_rows(block), 3),
+                  "beam_frequencies": (rm.BEAM_FREQUENCY_HEADERS, rm.beam_frequency_rows(block), 5),
+                  "beam_sensitivity": (rm.BEAM_SENSITIVITY_HEADERS, rm.beam_sensitivity_rows(block), 2),
+                  "beam_ranges": (rm.BEAM_RANGE_HEADERS, rm.beam_range_rows(block), 1),
+                  "beam_statements": (("Statement", "Verdict", "Basis"), tuple(tuple(r) for r in block["statements"]), 2)}
+        if block.get("shapes"):
+            tables["beam_mac"] = (rm.beam_mac_headers(block), rm.beam_mac_rows(block), 0)
+            tables["beam_shapes"] = (rm.BEAM_SHAPE_HEADERS, rm.beam_shape_rows(block), 6)
+        for key, caption in self.beam_titles.items():
+            headers, rows, stretch = tables.get(key, ((), (), 0))
+            caption.setVisible(bool(rows))
+            self._table(key, self.beam_boxes[key], headers, rows, stretch)
+        self.beam_notes.setText(rm.beam_notes_text(block))
+        self.beam_notes.setVisible(True)
+
+    def export_beam(self, path: Optional[str] = None) -> bool:
+        if self.beam_block is None or self.beam_saved_path is not None or self._active not in QUIET_JOBS:
+            return False
+        path = path if path is not None else self._ask_save_beam("cantilever_beam_estimate.json")
+        if not path:
+            return False
+        try:
+            written, text = rm.write_beam(self.beam_block, path)
+        except Exception as error:  # noqa: BLE001  (a message, never a silent failure of an export)
+            self._beam_say(f"Not exported: {type(error).__name__}: {error}")
+            return False
+        self.beam_export_note.setText(f"Exported: {written} and {text.name}")
+        self.beam_export_note.setVisible(True)
+        return True
+
+    def open_beam_result(self, path: Optional[str] = None) -> bool:
+        """Show a saved beam estimation. Only that file is read, and every number is recomputed from its saved inputs."""
+        if self._active not in QUIET_JOBS:
+            return False
+        path = path if path is not None else self._ask_open_beam(str(Path(self.beam_saved_path).parent)
+                                                                 if self.beam_saved_path else "")
+        if not path:
+            return False
+        try:
+            block = rm.open_beam(path)
+        except rft.TuningRefused as error:
+            self._beam_say(f"Not opened: {error}")
+            return False
+        self._beam_say("")
+        self._clear_beam_result()
+        self._show_beam(block)
+        self.beam_saved_path = str(path)
+        self.beam_state.setText(f"Saved beam result opened: {Path(path).name}. Every number was recomputed from the saved "
+                                "inputs; the modal file was not re-read.")
+        self._refresh()
+        return True
+
+    def _dialog_save_beam(self, start: str) -> str:
+        path, _f = QFileDialog.getSaveFileName(self, "Export beam result", start, rm.BEAM_FILTER)
+        return path
+
+    def _dialog_open_beam(self, start: str) -> str:
+        path, _f = QFileDialog.getOpenFileName(self, "Open beam result", start, rm.BEAM_FILTER)
+        return path
 
     def _build_solid(self) -> QFrame:
         """ABM-SOLID-5: the separate solid mode, shown only for an INP the solid importer reads."""
@@ -2223,6 +2569,14 @@ class ResearchTuningPanel(QWidget):
             self._sandwich_done(value)
             self._refresh()
             return
+        if kind == "beam_read":  # CANTILEVER-BEAM-ESTIMATION-01
+            if isinstance(value, Exception):
+                self.beam_state.setText(f"Not read: {value}")
+                self._beam_say(f"The beam's modal file was not read: {value}")
+            else:
+                self._use_beam(value)
+            self._refresh()
+            return
         if kind == "plate_read":  # PLATE-DIRECT-ESTIMATION-01
             if isinstance(value, Exception):
                 self._leave_standalone(f"Not read: {value}")
@@ -2996,6 +3350,11 @@ class ResearchTuningPanel(QWidget):
         self.summary_button.setVisible(self.block is not None)
         self.use_registered_button.setEnabled(not running)
         self.plate_button.setEnabled(not running)
+        self.beam_choose_button.setEnabled(not running)
+        self.beam_open_button.setEnabled(not running)
+        self.beam_run_button.setEnabled(not running and self.beam is not None)
+        self.beam_export_button.setEnabled(not running and self.beam_block is not None and self.beam_saved_path is None)
+        self.beam_fields["clamp_coordinate"].setEnabled(self.beam is not None)
         self.registered_form.setEnabled(not running)
         if self.reg_fields:
             self.review_button.setEnabled(not running and self.registered is not None)

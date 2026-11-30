@@ -24,6 +24,7 @@ import numpy as np
 from new_gui import analyze_model as am
 from new_gui import preview_model as pm
 from new_gui.workspace_state import EXPERIMENTAL, FE
+from services import beam_analytical_estimation as bae
 from services import modal_data_viewer as viewer
 from services import registered_ritz_estimation as rre
 from services import registered_ritz_uncertainty as rru
@@ -1804,6 +1805,380 @@ def shape_plot(review: dict, record: int, rank: int, width: int = 900, height: i
     out = io.BytesIO()
     figure.savefig(out, format="png", dpi=figure.dpi)
     return out.getvalue()
+
+
+# ================================================================================================ CANTILEVER-BEAM-ESTIMATION-01
+
+BEAM_TITLE = "1d. Cantilever beam (analytical, no FE model): measured modes and an entered beam"
+BEAM_INTRO = ("Estimates the bending stiffness of a clamped-free beam from a curve-fitted modal file with the analytical "
+              "Euler-Bernoulli solution. The frequencies of the bending modes you assign give EI per unit mass of length; "
+              "density, EI and Young's modulus follow only from the mass and geometry you enter. No material property is "
+              "entered or assumed, and no Abaqus, INP or ODB is needed. Research only: a conditional estimate of an ideal "
+              "clamped beam, not a material property.")
+BEAM_NONE = "No modal file chosen. Choose a .unv / .uff file with curve-fitted modes (FRF records are not modes)."
+BEAM_CHOOSE = "Choose beam modal file (.unv / .uff)..."
+BEAM_FIELDS = (("free_length", "Free length L (mm)"), ("clamped_length", "Clamped length (mm)"), ("width", "Width b (mm)"),
+               ("thickness", "Thickness h (mm)"), ("mass", "Total mass (g)"))
+BEAM_CATEGORY_CHOICES = ((bae.MEASURED, "Measured"), (bae.DECLARED, "Declared"))
+BEAM_INPUT_NOTE = ("Only the free length is needed for EI / mu. Leave a value empty when it is not known: every quantity "
+                   "that needs it is then NOT_AVAILABLE; nothing is filled in. The mass is the mass of the whole beam, "
+                   "free and clamped part. For each entered value say whether it is measured or a declared assumption.")
+BEAM_ASSIGN_CAPTION = "Assignments, record:bending mode:role (for example 1:1:FIT, 2:2:FIT, 3:3:HOLDOUT, 4:EXCLUDED)"
+BEAM_ASSIGN_NOTE = ("Every record of the file must be named. The program assigns nothing: no record is matched to a mode by "
+                    "frequency, and none is left out unless you mark it EXCLUDED (for example a torsion mode).")
+BEAM_MEASUREMENT_TITLE = "Measurement of the shapes (optional: needed only to compare mode shapes by MAC)"
+BEAM_MEASUREMENT_NOTE = ("For a roving hammer with one fixed laser response the shape is known at the hammer points, by "
+                         "reciprocity. Give the distance of every point from the clamp along the beam and the direction of "
+                         "the hit at every point. Nothing is taken from the file unless you press the button, and no "
+                         "direction or position is assumed.")
+BEAM_KIND_CHOICES = ((bae.ROVING_EXCITATION, "Roving hammer"), (bae.ROVING_RESPONSE, "Roving response"))  # short: a narrow page
+BEAM_POSITIONS_CAPTION = "Positions, point:distance from the clamp in mm (for example 4:185, 5:170)"
+BEAM_SIGNS_CAPTION = "Directions, point:+ or point:- (for example 4:+, 5:-)"
+BEAM_APPLIED_CHOICES = (("applied", "Already in the file"), ("raw", "Apply to the file"))
+BEAM_KIND_NOTE = ("Roving hammer: the excitation moves and one response is fixed (the shape is at the hammer points, by "
+                  "reciprocity). Roving response: the response moves and one excitation is fixed.")
+BEAM_APPLIED_NOTE = ("Directions and the file's values: 'Already in the file' when the shape values of the file already "
+                     "carry the directions of the points; 'Apply to the file' when they still have to be given them.")
+BEAM_TRANSVERSE_CHECK = "The measured component is the transverse bending motion"
+BEAM_RECIPROCITY_CHECK = "Reciprocity is assumed (roving excitation)"
+BEAM_EVIDENCE_CAPTION = "Where the positions and directions come from"
+BEAM_FIXED_CAPTION = "Fixed point: distance from the clamp in mm (optional)"
+BEAM_TAKE_NOTE = ("Take the positions from the file: distance from the clamp = |file coordinate - clamp coordinate| x "
+                  "factor. You state the axis, the file coordinate of the clamp line and the factor to mm; the result is "
+                  "written into the positions field for you to check.")
+BEAM_RANGES_CAPTION = "Ranges, input:low:high (for example free_length:199:201, thickness:0.74:0.79); optional"
+BEAM_QUANTITY_TEXT = {"EI_per_mu": "EI / mu (bending stiffness per unit mass of length)",
+                      "E_per_rho": "E / rho (specific modulus)", "mu": "mu (mass per unit length)",
+                      "EI": "EI (bending stiffness)", "E": "E (Young's modulus)", "density": "Density"}
+BEAM_PRESENTATION_TEXT = {
+    bae.CONDITIONAL_ESTIMATE: "CONDITIONAL ANALYTICAL RESEARCH ESTIMATE — of an ideal clamped-free Euler-Bernoulli beam; "
+                              "not a material property.",
+    bae.DIAGNOSTIC_ONLY: "DIAGNOSTIC ONLY — not a supported estimate.",
+}
+BEAM_FILTER = "Cantilever beam estimation (*.json)"
+
+
+@dataclass(frozen=True)
+class BeamData:
+    """The curve-fitted modal set of a beam file with the file's own point coordinates (not positions along the beam)."""
+
+    pset: object  # spe.PlateModalSet: source, records, shapes (point ids, measured component, complex values)
+    coordinates: tuple  # ((point id, (x, y, z) as written in the file), ...) for the measured points
+
+
+def read_beam(unv_path, cancel: threading.Event) -> BeamData:
+    """The first curve-fitted modal set of the file, by the program's own importer (FRF records are refused there),
+    with the coordinates the file gives its measured points. A coordinate is not a position along the beam: that is
+    for the user to state."""
+    title, records, identity, others, modes = read_fitted_records(unv_path, cancel)
+    numbers = {int(record) for record, _hz in records}
+    modes = [mode for mode in modes if int(mode.number) in numbers]
+    try:
+        pset = spe.modal_set(experimental_file=Path(unv_path).name, experimental_path=str(unv_path),
+                             experimental_sha256=str(identity.get("sha256", "")),
+                             experimental_size=int(identity.get("size", 0) or 0), modal_set_title=title, records=records,
+                             other_fitted_sets=others, modes=modes if len(modes) == len(records) else None)
+    except rft.TuningRefused as error:
+        raise ReadFailed(str(error)) from error
+    coordinates = ()
+    if modes:
+        first = modes[0]
+        coordinates = tuple((spe._point_key(node), tuple(float(v) for v in row))
+                            for node, row in zip(first.node_ids, np.asarray(first.coordinates, dtype=float)))
+    return BeamData(pset, coordinates)
+
+
+def beam_identity_rows(data: BeamData) -> tuple:
+    s, shapes = data.pset.source, data.pset.shapes
+    rows = [("Modal file", f"{s.get('experimental_path') or s.get('experimental_file', '')} ({s.get('experimental_size', 0)} bytes)"),
+            ("SHA-256", str(s.get("experimental_sha256", ""))), ("Modal set (curve-fitted)", str(s.get("modal_set_title", ""))),
+            ("Records (as read)", ", ".join(f"{record}: {hz:.4f} Hz" for record, hz in data.pset.records)),
+            ("Mode shapes", (f"read at {len(shapes.point_ids)} points ({', '.join(shapes.point_ids)}), component "
+                             f"{', '.join(sorted(set(shapes.components)))}; complex values kept as read"
+                             if shapes is not None else "not usable: " + (data.pset.shapes_problem or "none in the file"))),
+            ("File coordinates of those points (as written, unit not stated here)",
+             "; ".join(f"{point}: ({x:g}, {y:g}, {z:g})" for point, (x, y, z) in data.coordinates) or "none"),
+            ("FE model, material", "none; no material property is entered or assumed")]
+    return tuple(rows)
+
+
+def parse_beam(texts: dict, categories: dict) -> tuple:
+    """(beam or None, problems). An empty field is a value that is not entered; nothing is completed."""
+    problems, values, stated = [], {}, []
+    for name, caption in BEAM_FIELDS:
+        text = str(texts.get(name, "")).strip()
+        if not text:
+            values[name] = None
+            continue
+        values[name] = _number(text, caption, problems)
+        stated.append((name, categories.get(name, "")))
+    if values["free_length"] is None:
+        problems.append("Free length L (mm) is not entered.")
+    if problems:
+        return None, problems
+    beam = bae.Beam(values["free_length"], values["clamped_length"], values["width"], values["thickness"], values["mass"],
+                    tuple(stated), str(texts.get("source", "")).strip(), str(texts.get("note", "")).strip())
+    problems = bae.beam_problems(beam)
+    return (None if problems else beam), problems
+
+
+def _pairs(text: str, what: str) -> list:
+    items = []
+    for part in (p.strip() for p in str(text).replace(";", ",").split(",")):
+        if part:
+            pieces = [piece.strip() for piece in part.split(":")]
+            if len(pieces) < 2 or not pieces[0]:
+                raise ValueError(f"{what}: '{part}' is not written as point:value.")
+            items.append(pieces)
+    return items
+
+
+def parse_beam_assignments(text: str) -> dict:
+    """"1:1:FIT, 2:2:HOLDOUT, 3:EXCLUDED" -> {1: (1, "FIT"), 2: (2, "HOLDOUT"), 3: (None, "EXCLUDED")}. Raises ValueError."""
+    declared = {}
+    for pieces in _pairs(text, "Assignments"):
+        if not pieces[0].isdigit():
+            raise ValueError(f"Assignments: '{pieces[0]}' is not a record number.")
+        record = int(pieces[0])
+        if record in declared:
+            raise ValueError(f"Assignments: record {record} is given more than once.")
+        if len(pieces) == 2 and pieces[1].upper() == bae.EXCLUDED:
+            declared[record] = (None, bae.EXCLUDED)
+        elif len(pieces) == 3 and pieces[1].isdigit() and pieces[2].upper() in (bae.FIT, bae.HOLDOUT):
+            declared[record] = (int(pieces[1]), pieces[2].upper())
+        else:
+            raise ValueError(f"Assignments: '{':'.join(pieces)}' is not record:mode:FIT, record:mode:HOLDOUT or "
+                             "record:EXCLUDED.")
+    return declared
+
+
+def parse_beam_positions(text: str) -> tuple:
+    out = []
+    for pieces in _pairs(text, "Positions"):
+        try:
+            out.append((spe._point_key(pieces[0]), float(pieces[1].replace(",", "."))))
+        except ValueError:
+            raise ValueError(f"Positions: '{pieces[1]}' is not a number.") from None
+    return tuple(out)
+
+
+def parse_beam_signs(text: str) -> tuple:
+    out = []
+    for pieces in _pairs(text, "Directions"):
+        if pieces[1] not in ("+", "-", "+1", "-1", "1"):
+            raise ValueError(f"Directions: '{pieces[1]}' is not + or -.")
+        out.append((spe._point_key(pieces[0]), -1 if pieces[1].startswith("-") else 1))
+    return tuple(out)
+
+
+def parse_beam_ranges(text: str) -> dict:
+    out = {}
+    for pieces in _pairs(text, "Ranges"):
+        if len(pieces) != 3:
+            raise ValueError(f"Ranges: '{':'.join(pieces)}' is not input:low:high.")
+        try:
+            out[pieces[0]] = (float(pieces[1]), float(pieces[2]))
+        except ValueError:
+            raise ValueError(f"Ranges: '{':'.join(pieces)}' does not hold two numbers.") from None
+    return out
+
+
+def beam_positions_from_file(data: BeamData, axis: str, clamp_coordinate: str, factor_to_mm: str) -> str:
+    """The positions text made from the file coordinates along one axis: |coordinate - clamp coordinate| x factor. An
+    explicit act of the user, who states the axis, the clamp coordinate and the factor. Raises ValueError."""
+    if axis not in ("x", "y", "z"):
+        raise ValueError("Choose the file axis that runs along the beam.")
+    try:
+        clamp, factor = float(str(clamp_coordinate).replace(",", ".")), float(str(factor_to_mm).replace(",", "."))
+    except ValueError:
+        raise ValueError("The clamp coordinate and the factor to mm must be numbers.") from None
+    if not factor > 0.0:
+        raise ValueError("The factor to mm must be positive.")
+    if not data.coordinates:
+        raise ValueError("The file gives no coordinates for its measured points.")
+    index = "xyz".index(axis)
+    return ", ".join(f"{point}:{abs(xyz[index] - clamp) * factor:.6g}" for point, xyz in data.coordinates)
+
+
+def beam_measurement(kind: str, positions_text: str, signs_text: str, applied: str, transverse: bool, reciprocity: bool,
+                     fixed_text: str, evidence: str) -> Optional[bae.Measurement]:
+    """The measurement description, or None when nothing of it was entered (no shape comparison is then asked for).
+    Raises ValueError for text that cannot be read."""
+    entered = any(str(v).strip() for v in (positions_text, signs_text, fixed_text, evidence)) or kind or applied \
+        or transverse or reciprocity
+    if not entered:
+        return None
+    fixed = None
+    if str(fixed_text).strip():
+        try:
+            fixed = float(str(fixed_text).replace(",", "."))
+        except ValueError:
+            raise ValueError("The position of the fixed point is not a number.") from None
+    return bae.Measurement(kind or "", parse_beam_positions(positions_text), parse_beam_signs(signs_text),
+                           {"applied": True, "raw": False}.get(applied), bool(transverse), bool(reciprocity), fixed,
+                           str(evidence).strip())
+
+
+def run_beam(data: BeamData, beam: bae.Beam, declared: dict, measurement: Optional[bae.Measurement],
+             ranges: Optional[dict]) -> dict:
+    """``beam_analytical_estimation.run_estimation`` once the modal file is confirmed to be the file that was read."""
+    _standalone_unchanged(data.pset)
+    shapes = None
+    if measurement is not None:
+        if data.pset.shapes is None:
+            raise ReadFailed("The shapes of this file cannot be compared: " + (data.pset.shapes_problem or "none were read")
+                             + " Remove the measurement description to estimate from frequencies only.")
+        if len(set(data.pset.shapes.components)) != 1:
+            raise ReadFailed("The file measures more than one component; one transverse component is supported.")
+        shapes = (data.pset.shapes.point_ids, data.pset.shapes.values)
+    return bae.run_estimation(data.pset.source, data.pset.records, beam, declared, shapes, measurement, ranges)
+
+
+def _beam_value(quantity: str, item: dict) -> str:
+    if item["value"] is None:
+        return "NOT_AVAILABLE: needs " + ", ".join(item["missing"])
+    value = item["value"]
+    if quantity == "E":
+        return f"{value / 1.0e9:.4f} GPa"
+    if quantity == "density":
+        return f"{value:.1f} kg/m³"
+    if quantity == "mu":
+        return f"{value:.6g} kg/m ({value * 1000.0:.5g} g/m)"
+    return f"{value:.6g} {item['unit']}"
+
+
+def beam_quantity_rows(block: dict) -> tuple:
+    verdict = block["presentation"]["verdict"]
+    return tuple((BEAM_QUANTITY_TEXT[q], _beam_value(q, block["quantities"][q]),
+                  "NOT AVAILABLE" if block["quantities"][q]["value"] is None else (
+                      block["quantities"][q]["status"] + ("" if verdict == bae.CONDITIONAL_ESTIMATE or
+                                                          block["quantities"][q]["status"] == bae.COMPUTED
+                                                          else ", DIAGNOSTIC ONLY")),
+                  block["quantities"][q]["formula"]) for q in bae.QUANTITIES)
+
+
+BEAM_QUANTITY_HEADERS = ("Quantity", "Value", "Category", "How it is obtained")
+BEAM_FREQUENCY_HEADERS = ("EXP record", "Role", "Assigned bending mode", "EXP (Hz)", "Analytical (Hz)", "Error (model / EXP - 1)")
+BEAM_SENSITIVITY_HEADERS = ("Quantity", "Input", "Exponent d ln(quantity) / d ln(input)", "Change for +1 % of the input")
+BEAM_RANGE_HEADERS = ("Input", "End of the stated range", "EI / mu", "EI", "E", "Density", "Change of E")
+BEAM_SHAPE_HEADERS = ("EXP record", "Role", "Assigned mode", "MAC with it", "Most alike analytical mode", "Real share",
+                      "Shape check")
+
+
+def beam_frequency_rows(block: dict) -> tuple:
+    return tuple((str(r["record"]), r["role"], "—" if r["mode"] is None else str(r["mode"]), f"{r['exp_hz']:.4f}",
+                  "—" if r["model_hz"] is None else f"{r['model_hz']:.4f}",
+                  "—" if r["relative"] is None else f"{r['relative']:+.2%}") for r in block["rows"])
+
+
+def beam_sensitivity_rows(block: dict) -> tuple:
+    return tuple((BEAM_QUANTITY_TEXT[r["quantity"]], r["input"].replace("_", " "), f"{r['exponent']:+.3f}",
+                  f"{r['change_for_plus_1_percent']:+.2%}") for r in block["sensitivity"] if r["exponent"] != 0.0)
+
+
+def beam_range_rows(block: dict) -> tuple:
+    def number(value, form) -> str:
+        return "n/a" if value is None else form.format(value)
+
+    return tuple((r["input"].replace("_", " "), f"{r['bound']}: {r['value']:g}", number(r["values"]["EI_per_mu"], "{:.6g}"),
+                  number(r["values"]["EI"], "{:.6g}"), number(None if r["values"]["E"] is None else r["values"]["E"] / 1.0e9,
+                                                             "{:.4f} GPa"),
+                  number(r["values"]["density"], "{:.1f}"), number(r["change"]["E"], "{:+.2%}")) for r in block["range_rows"])
+
+
+def beam_mac_headers(block: dict) -> tuple:
+    hz = block["model_frequencies_hz"]
+    return ("EXP record", "EXP (Hz)") + tuple(f"Bending {n}" + (f"\n{hz[n - 1]:.2f} Hz" if n <= len(hz) else "")
+                                               for n in block["shapes"]["modes"])
+
+
+def beam_mac_rows(block: dict) -> tuple:
+    return tuple((str(record), f"{hz:.4f}") + tuple(f"{value:.3f}" for value in row)
+                 for (record, hz), row in zip(block["records"], block["shapes"]["mac"]))
+
+
+def beam_shape_rows(block: dict) -> tuple:
+    return tuple((str(r["record"]), r["role"] or "—", "—" if r["mode"] is None else str(r["mode"]),
+                  "—" if r["mac"] is None else f"{r['mac']:.3f}", f"mode {r['best_mode']} (MAC {r['best_mac']:.3f})",
+                  f"{r['real_share']:.3f}", "—" if r["agrees"] is None else ("resembles its assigned mode most" if r["agrees"]
+                                                                              else "RESEMBLES ANOTHER MODE MORE"))
+                 for r in block["shapes"]["rows"])
+
+
+def beam_presentation_text(block: dict) -> str:
+    p = block["presentation"]
+    return (BEAM_PRESENTATION_TEXT.get(p["verdict"], p["verdict"])
+            + ((" Reasons: " + " ".join(p["reasons"])) if p["reasons"] else "") + " | " + block["label"])
+
+
+def beam_notes_text(block: dict) -> str:
+    estimate, beam = block["estimate"], block["beam"]
+    parts = [f"EI / mu from {estimate['fit_count']} FIT record(s), closed form. Per record: "
+             + ", ".join(f"{r['record']}: {r['relative_to_estimate']:+.2%}" for r in estimate["per_record"]) + "."]
+    if beam.get("clamped_length_mm") is not None:
+        parts.append(f"Total length {beam['free_length_mm'] + beam['clamped_length_mm']:g} mm = free "
+                     f"{beam['free_length_mm']:g} + clamped {beam['clamped_length_mm']:g} mm.")
+    if block.get("shapes"):
+        parts += block["shapes"]["notes"]
+    return " ".join(parts)
+
+
+def beam_summary_text(block: dict, saved_from: str = "") -> str:
+    """The readable record of a beam estimation. A rendering of the block; nothing is calculated for it."""
+    s, beam = block["source"], block["beam"]
+    categories = dict(beam.get("categories") or ())
+    lines = ["RESEARCH SUMMARY - cantilever beam: measured modes against the analytical Euler-Bernoulli solution", "=" * 78,
+             block["label"], ""]
+    if saved_from:
+        lines += [f"Rendered from the saved file {saved_from}; every number was recomputed from its saved inputs.", ""]
+    lines += [f"Modal file: {s.get('experimental_file', '')}, SHA-256 {s.get('experimental_sha256', '')}; modal set "
+              f"{s.get('modal_set_title', '')}.",
+              "Entered: " + "; ".join(f"{caption} {beam[key + '_mm' if key != 'mass' else 'mass_g']:g} ({categories.get(key, '')})"
+                                      for key, caption in BEAM_FIELDS
+                                      if beam.get(key + "_mm" if key != "mass" else "mass_g") is not None) + ".",
+              f"Source of these values: {beam.get('inputs_source', '')}" + (f" Note: {beam['note']}" if beam.get("note") else ""),
+              "Status: " + beam_presentation_text(block), "Notes: " + beam_notes_text(block), ""]
+    sections = [("Quantities", BEAM_QUANTITY_HEADERS, beam_quantity_rows(block)),
+                ("Frequencies: FIT and HOLDOUT", BEAM_FREQUENCY_HEADERS, beam_frequency_rows(block)),
+                ("Sensitivity to the entered inputs (exact exponents at fixed measured frequencies)", BEAM_SENSITIVITY_HEADERS,
+                 beam_sensitivity_rows(block)),
+                ("Values at the ends of the stated ranges (one input at a time; not a confidence interval)", BEAM_RANGE_HEADERS,
+                 beam_range_rows(block)),
+                ("Separate statements", ("Statement", "Verdict", "Basis"), tuple(tuple(row) for row in block["statements"]))]
+    if block.get("shapes"):
+        sections[2:2] = [("Shape check: MAC of the records with the analytical bending shapes (not an identity)",
+                          beam_mac_headers(block), beam_mac_rows(block)),
+                         ("Shape check by record", BEAM_SHAPE_HEADERS, beam_shape_rows(block))]
+    for title, headers, rows in sections:
+        lines += [title, "-" * len(title)] + (_text_table(headers, rows) if rows else ["(none)"]) + [""]
+    lines += ["This summary is a research record. It releases no material property and changes no production status."]
+    return "\n".join(lines) + "\n"
+
+
+def write_beam(block: dict, path) -> tuple:
+    """(the JSON file, the readable text beside it)."""
+    path = Path(path)
+    rft.write_export(bae.export_document(block), path)
+    text = path.with_suffix(".txt")
+    text.write_text(beam_summary_text(block), encoding="utf-8")
+    return path, text
+
+
+def open_beam(path) -> dict:
+    """The block of a saved beam estimation, recomputed from its saved inputs and test-rendered. Only this file is read."""
+    block = bae.block_from_export(rft.read_export(path))
+    try:
+        beam_summary_text(block)
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError) as error:
+        raise rft.TuningRefused(f"The file is damaged and cannot be shown ({type(error).__name__}: {error}).") from None
+    return block
+
+
+def is_beam_export(path) -> bool:
+    try:
+        return rft.read_export(path).get("schema") == bae.SCHEMA
+    except (rft.TuningRefused, OSError, ValueError, AttributeError):
+        return False
 
 
 # ================================================================================================ ABM-SOLID-5: solid mode
