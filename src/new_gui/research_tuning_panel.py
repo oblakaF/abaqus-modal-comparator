@@ -27,6 +27,7 @@ from services import research_frequency_stability as rfs
 from services import research_frequency_tuning as rft
 from services import sandwich_trial_candidates as stc
 from services import solid_forward_runner as sfr
+from services import standalone_isotropic_plate as sip
 from services import standalone_plate_estimation as spe
 
 QUIET_JOBS = (None, "check", "solid_check")  # jobs that never hold the file choice
@@ -269,6 +270,8 @@ class ResearchTuningPanel(QWidget):
         self.shape_plot_data = b""
         self._ask_points = self._dialog_points
         self._ask_save_beam = self._dialog_save_beam  # CANTILEVER-BEAM-ESTIMATION-01; replaced in tests
+        self._ask_save_isotropic = self._dialog_save_isotropic  # ISOTROPIC-PLATE-ESTIMATION-01
+        self._ask_open_isotropic = self._dialog_open_isotropic
         self._ask_open_beam = self._dialog_open_beam
         self._ask_save_review = self._dialog_save_review
         self.review: Optional[dict] = None  # the shape review of the entered plate, when it is current
@@ -1149,12 +1152,15 @@ class ResearchTuningPanel(QWidget):
         self.plate_field.setPlaceholderText("not chosen")
         self.plate_field.setMinimumWidth(80)
         inner.addWidget(self.plate_field)
-        row = QHBoxLayout()
+        row = _WrapRow()  # two wide buttons: the second goes below the first on a narrow page
         self.plate_button = QPushButton(rm.STANDALONE_CHOOSE)
         self.plate_button.setObjectName("tuningChoosePlateFile")
         self.plate_button.clicked.connect(lambda: self.choose_plate_file())
         row.addWidget(self.plate_button)
-        row.addStretch(1)
+        self.iso_open_button = QPushButton("Open isotropic result...")  # ISOTROPIC-PLATE-ESTIMATION-01
+        self.iso_open_button.setObjectName("isoOpen")
+        self.iso_open_button.clicked.connect(lambda: self.open_isotropic_result())
+        row.addWidget(self.iso_open_button)
         inner.addLayout(row)
         self.standalone_state = _label(rm.STANDALONE_NONE, "hint")
         self.standalone_state.setObjectName("tuningStandaloneState")
@@ -1162,6 +1168,7 @@ class ResearchTuningPanel(QWidget):
         self.standalone_identity_box = QVBoxLayout()
         inner.addLayout(self.standalone_identity_box)
         self.standalone_form_box = inner  # the plate form is moved here while the standalone route is in use
+        inner.addWidget(self._build_isotropic_results())
         return card
 
     def _build_registered_form(self) -> None:
@@ -1331,6 +1338,210 @@ class ResearchTuningPanel(QWidget):
         self.reg_fixed.toggled.connect(lambda on: self._fix_toggled(on))
         form.addWidget(self.reg_fixed)
         form.addWidget(_label(rm.FIX_TEXT, "hint"))
+        self._build_isotropic_controls(form)
+
+    # ------------------------------------------------------------------ ISOTROPIC-PLATE-ESTIMATION-01: the isotropic option
+
+    def _build_isotropic_controls(self, form) -> None:
+        """The isotropic option of the standalone plate form: how nu is treated and the button. It uses the plate, the
+        roles and the ranks entered above; nothing here is chosen by the program."""
+        for widget in (_label(rm.ISO_TITLE, "sectionTitle"), _label(rm.ISO_NOTE, "hint")):
+            self._standalone_only.append(widget)
+            form.addWidget(widget)
+        self.iso_mode = _Choice("isoNuMode", rm.ISO_MODE_CHOICES, "How nu is treated")
+        self.iso_mode.changed.connect(self._stale_isotropic)
+        self._standalone_only.append(self.iso_mode)
+        form.addWidget(self.iso_mode)
+        row = _WrapRow()
+        self.iso_run_button = QPushButton(rm.ISO_RUN)
+        self.iso_run_button.setObjectName("isoRun")
+        self.iso_run_button.setMinimumHeight(32)
+        self.iso_run_button.clicked.connect(lambda: self.run_isotropic())
+        self.iso_export_button = QPushButton("Export isotropic result...")
+        self.iso_export_button.setObjectName("isoExport")
+        self.iso_export_button.clicked.connect(lambda: self.export_isotropic())
+        for widget in (self.iso_run_button, self.iso_export_button):
+            self._standalone_only.append(widget)
+            row.addWidget(widget)
+        form.addLayout(row)
+
+    def _build_isotropic_results(self) -> QWidget:
+        """The result of the isotropic option, below the form in the standalone card; also for a saved result."""
+        self.iso_block: Optional[dict] = None
+        self.iso_saved_path: Optional[str] = None
+        self.iso_plot_data = b""
+        self.iso_results = QWidget()
+        inner = QVBoxLayout(self.iso_results)
+        inner.setContentsMargins(0, 0, 0, 0)
+        inner.setSpacing(8)
+        self.iso_state = _label("", "hint")
+        self.iso_state.setObjectName("isoState")
+        inner.addWidget(self.iso_state)
+        self.iso_presentation = _label("", "badge")
+        self.iso_presentation.setObjectName("isoPresentation")
+        self.iso_presentation.setProperty("state", "blocked")
+        inner.addWidget(self.iso_presentation)
+        self.iso_titles, self.iso_boxes = {}, {}
+        for key, title in (("iso_quantities", "Isotropic plate: quantities (no unique nu unless the FIT records resolve it)"),
+                           ("iso_minima", "Minima of the profile over nu: competing and boundary solutions are listed"),
+                           ("iso_frequencies", "Frequencies: FIT and HOLDOUT against the isotropic Ritz plate"),
+                           ("iso_mac", rm.MAC_CHANGE_TITLE),
+                           ("iso_profile", "Profile over nu (thinned; the exported file holds every point)"),
+                           ("iso_sensitivity", "Dimensional sensitivity (nu held)"),
+                           ("iso_statements", "Separate statements (none implies another)")):
+            caption = _label(title, "sectionTitle")
+            inner.addWidget(caption)
+            self.iso_titles[key] = caption
+            self.iso_boxes[key] = QVBoxLayout()
+            inner.addLayout(self.iso_boxes[key])
+            if key == "iso_minima":
+                self.iso_plot = QLabel()
+                self.iso_plot.setObjectName("isoProfilePlot")
+                self.iso_plot.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.iso_plot.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+                self.iso_plot.setMinimumSize(1, 1)
+                inner.addWidget(self.iso_plot)
+        self.iso_notes = _label("", "hint")
+        self.iso_notes.setObjectName("isoNotes")
+        inner.addWidget(self.iso_notes)
+        self.iso_export_note = _label("", "hint")
+        self.iso_export_note.setObjectName("isoExportNote")
+        inner.addWidget(self.iso_export_note)
+        self.iso_results.setVisible(False)
+        return self.iso_results
+
+    def _clear_isotropic(self) -> None:
+        self.iso_block, self.iso_saved_path, self.iso_plot_data = None, None, b""
+        for key in self.iso_titles:
+            self._table(key, None, (), (), 0)
+        self.iso_plot.clear()
+        self.iso_export_note.setText("")
+        self.iso_results.setVisible(False)
+
+    def _stale_isotropic(self) -> None:
+        """An entry the isotropic result rests on was edited: a live result of other entries is cleared at once."""
+        if self.iso_block is not None and self.iso_saved_path is None and self._active != "isotropic":
+            self._clear_isotropic()
+        self._refresh()
+
+    def run_isotropic(self) -> bool:
+        """The isotropic estimation of what is entered, in the background, after the user fixed the correspondence and
+        confirmed. Every refusal is said, and nothing of another route is used in its place."""
+        if not self.standalone or self.registered is None or self._active is not None:
+            return False
+        plate, problems = self._plate()
+        if problems:
+            self._say("Not estimated: " + " ".join(problems))
+            return False
+        mode = self.iso_mode.value()
+        if not mode:
+            self._say("Not estimated: state whether nu is declared and held, or estimated on a profile.")
+            return False
+        degree = self._degree()
+        if degree is None:
+            self._say("Not estimated: the Ritz basis degree must be a whole number between 4 and 24.")
+            return False
+        try:
+            observations = self.build_request().observations
+            sip.check_request(self.registered, plate, observations, mode, plate.nu12, degree)
+            mapping = self.mapping
+            statement = self.mapping_statement() if mapping is not None else None
+            if mapping is not None:
+                spe.check_review(self.registered, mapping, statement, sip.isotropic_plate(plate, plate.nu12))
+        except (ValueError, KeyError) as error:
+            self._say(f"Not estimated: {error}" + (" (Remove the point-coordinate document to estimate from frequencies "
+                                                    "only.)" if self.mapping is not None and "State" in str(error) else ""))
+            return False
+        if not self.reg_fixed.isChecked() or self._fixed_signature != self._correspondence_signature():
+            self._unfix()
+            self._say("Not estimated: the record -> Ritz rank correspondence is not fixed. Tick the fixing statement; an "
+                      "estimation never starts on a correspondence nobody fixed.")
+            return False
+        pset = self.registered
+        text = rm.isotropic_confirmation_text(pset, plate, observations, mode, degree, mapping is not None)
+        if not self._ask_confirm("Run one isotropic estimation", text):
+            self._say("")
+            self.state.setText("Not started: the calculation was not confirmed.")
+            return False
+        self._say("")
+        self._clear_isotropic()
+        self.state.setText("Checking the source files and solving the profile over nu...")
+        return self._start("isotropic", lambda cancel, solved: rm.run_isotropic(pset, plate, observations, mode, plate.nu12,
+                                                                                degree, mapping, statement, cancel, solved))
+
+    def _show_isotropic(self, block: dict) -> None:
+        self.iso_block = block
+        self.iso_results.setVisible(True)
+        self.iso_presentation.setText(rm.isotropic_presentation_text(block))
+        self.iso_presentation.setProperty("state", "blocked")
+        tables = {"iso_quantities": (rm.ISO_QUANTITY_HEADERS, rm.isotropic_quantity_rows(block), 3),
+                  "iso_minima": (rm.ISO_MINIMA_HEADERS, rm.isotropic_minima_rows(block), 7),
+                  "iso_frequencies": (rm.ISO_FREQUENCY_HEADERS, rm.isotropic_frequency_rows(block), 7),
+                  "iso_profile": (rm.ISO_PROFILE_HEADERS, rm.isotropic_profile_rows(block)
+                                  if block["nu_mode"] == sip.NU_ESTIMATED else (), 5),
+                  "iso_sensitivity": (rm.ISO_SENSITIVITY_HEADERS, rm.isotropic_sensitivity_rows(block), 4),
+                  "iso_statements": (("Statement", "Verdict", "Basis"), tuple(tuple(r) for r in block["statements"]), 2),
+                  "iso_mac": (rm.MAC_CHANGE_HEADERS, rm.mac_change_rows(block["shapes"]) if block.get("shapes") else (), 10)}
+        for key, caption in self.iso_titles.items():
+            headers, rows, stretch = tables[key]
+            caption.setVisible(bool(rows))
+            self._table(key, self.iso_boxes[key], headers, rows, stretch)
+        self.iso_notes.setText(rm.isotropic_notes_text(block))
+        width = max(400, self.iso_plot.width() or 900)
+        ratio = self.devicePixelRatioF()
+        self.iso_plot_data = rm.isotropic_profile_plot(block, width, 340, ratio) or b""
+        pixmap = QPixmap()
+        if self.iso_plot_data and pixmap.loadFromData(self.iso_plot_data, "PNG"):
+            pixmap.setDevicePixelRatio(ratio)
+            self.iso_plot.setPixmap(pixmap)
+            self.iso_plot.setFixedHeight(340)
+        else:
+            self.iso_plot.clear()
+            self.iso_plot.setFixedHeight(0)
+
+    def export_isotropic(self, path: Optional[str] = None) -> bool:
+        if self.iso_block is None or self.iso_saved_path is not None or self._active not in QUIET_JOBS:
+            return False
+        path = path if path is not None else self._ask_save_isotropic("isotropic_plate_estimate.json")
+        if not path:
+            return False
+        try:
+            written, text = rm.write_isotropic(self.iso_block, path)
+        except Exception as error:  # noqa: BLE001  (a message, never a silent failure of an export)
+            self._say(f"Not exported: {type(error).__name__}: {error}")
+            return False
+        self.iso_export_note.setText(f"Exported: {written} and {text.name}")
+        return True
+
+    def open_isotropic_result(self, path: Optional[str] = None) -> bool:
+        """Show a saved isotropic estimation. Only that file is read; its status is computed again from its profile."""
+        if self._active not in QUIET_JOBS:
+            return False
+        path = path if path is not None else self._ask_open_isotropic(str(Path(self.iso_saved_path).parent)
+                                                                      if self.iso_saved_path else "")
+        if not path:
+            return False
+        try:
+            block = rm.open_isotropic(path)
+        except rft.TuningRefused as error:
+            self._say(f"Not opened: {error}")
+            return False
+        self._say("")
+        self._clear_isotropic()
+        self._show_isotropic(block)
+        self.iso_saved_path = str(path)
+        self.iso_state.setText(f"Saved isotropic result opened: {Path(path).name}. Its profile is shown as saved; the "
+                               "resolution of nu and the status were computed again. No calculation was run.")
+        self._refresh()
+        return True
+
+    def _dialog_save_isotropic(self, start: str) -> str:
+        path, _f = QFileDialog.getSaveFileName(self, "Export isotropic result", start, rm.ISO_FILTER)
+        return path
+
+    def _dialog_open_isotropic(self, start: str) -> str:
+        path, _f = QFileDialog.getOpenFileName(self, "Open isotropic result", start, rm.ISO_FILTER)
+        return path
 
     def _build_mapping(self, form) -> None:
         """PLATE-DIRECT-SHAPE-REVIEW-01: the point-coordinate document of a standalone plate and what the user states
@@ -1434,6 +1645,9 @@ class ResearchTuningPanel(QWidget):
             (self.registered_form_box if standalone else self.standalone_form_box).removeWidget(self.registered_form)
             target.addWidget(self.registered_form)
             self.registered_form.setVisible(shown)
+            if standalone:  # the isotropic result stays below the form
+                target.removeWidget(self.iso_results)
+                target.addWidget(self.iso_results)
         for widget in self._fe_only:
             widget.setVisible(not standalone)
         for widget in self._standalone_only:
@@ -1607,6 +1821,8 @@ class ResearchTuningPanel(QWidget):
 
     def _leave_standalone(self, text: str) -> None:
         self.standalone, self.plate_path = False, ""
+        if self.iso_block is not None and self.iso_saved_path is None:
+            self._clear_isotropic()
         self._forget_points()
         self.plate_field.setText("")
         self.plate_field.setToolTip("")
@@ -1787,6 +2003,7 @@ class ResearchTuningPanel(QWidget):
         if self.review is not None and (plate is None or plate != self._review_plate):
             self._drop_review(unfix=not self.standalone)
         self._stale_registered_result()
+        self._stale_isotropic()
         self.registered_check.setText("Not ready: " + " ".join(problems) if problems else "")
         self.registered_check.setVisible(bool(problems))
         self._refresh()
@@ -1827,6 +2044,8 @@ class ResearchTuningPanel(QWidget):
 
     def _forget_points(self) -> None:
         self.mapping = None
+        if getattr(self, "iso_block", None) is not None and self.iso_saved_path is None:
+            self._clear_isotropic()
         if not self.reg_fields:
             return
         self.points_field.setText("")
@@ -1861,6 +2080,7 @@ class ResearchTuningPanel(QWidget):
             self._refresh()
             return False
         self.mapping = mapping
+        self._stale_isotropic()
         self.points_field.setText(str(path))
         self.points_field.setToolTip(str(path))
         self._table("points_identity", self.points_identity_box, ("Point-coordinate document", "Value"),
@@ -1896,6 +2116,7 @@ class ResearchTuningPanel(QWidget):
 
     def _mapping_edited(self) -> None:
         """A statement about the document changed: a review made under other statements is dropped at once."""
+        self._stale_isotropic()
         if self.standalone and self.review is not None:
             self._drop_review(unfix=False)
         self._refresh()
@@ -2376,6 +2597,8 @@ class ResearchTuningPanel(QWidget):
         """A role, a declared rank or a setting was edited. The correspondence shown follows at once, and a live result
         of other settings is cleared: old numbers are never shown as the result of the settings on the page."""
         self._show_correspondence()
+        if getattr(self, "iso_block", None) is not None:
+            self._stale_isotropic()
         if self.registered is not None and self._active is None:  # ABM-AUD-5
             try:
                 degree = int(self.degree.text())
@@ -2554,6 +2777,8 @@ class ResearchTuningPanel(QWidget):
             self.state.setText(f"Fitting: {count} surrogate solves...")
         elif token == self._token and self._active == "uncertainty":
             self.state.setText(f"Assessing the inputs: {count} surrogate solves in the current refit...")
+        elif token == self._token and self._active == "isotropic":
+            self.state.setText(f"Profile over nu: {count} Ritz solves...")
         elif token == self._token and self._active == "stability":
             self.state.setText(f"Stability check: {count} surrogate solves...")
 
@@ -2612,6 +2837,14 @@ class ResearchTuningPanel(QWidget):
             self._show_result(value)
         elif kind == "review":
             self._show_review(value)
+        elif kind == "isotropic":  # ISOTROPIC-PLATE-ESTIMATION-01
+            if value is None:
+                self.state.setText("Isotropic estimation cancelled. No result.")
+            else:
+                self._show_isotropic(value)
+                self.iso_state.setText("Isotropic estimation: " + value["nu_resolution"]["verdict"] + f"; {value['solves']} "
+                                       "Ritz solves.")
+                self.state.setText("Isotropic plate estimated; the result is below the plate form.")
         elif kind == "uncertainty":
             if value is None:
                 self.state.setText("Assessment cancelled. No uncertainty result.")
@@ -2645,7 +2878,7 @@ class ResearchTuningPanel(QWidget):
             self._thread.join(timeout)
 
     def cancel(self) -> bool:
-        if self._active not in ("fit", "registered_fit", "stability", "uncertainty") or self._cancel is None:
+        if self._active not in ("fit", "registered_fit", "stability", "uncertainty", "isotropic") or self._cancel is None:
             return False
         self._cancel.set()
         self.state.setText("Cancelling after the current surrogate solve...")
@@ -3341,7 +3574,11 @@ class ResearchTuningPanel(QWidget):
                        *getattr(self, "role_combos", {}).values()):  # ABM-AUD-1: no role changes under a running fit
             widget.setEnabled(not running)
         self.run_button.setEnabled(not running and self.sources is not None)
-        self.cancel_button.setEnabled(self._active in ("fit", "registered_fit", "stability", "uncertainty"))
+        self.cancel_button.setEnabled(self._active in ("fit", "registered_fit", "stability", "uncertainty", "isotropic"))
+        self.iso_open_button.setEnabled(not running)
+        if self.reg_fields:
+            self.iso_run_button.setEnabled(not running and self.standalone and self.registered is not None)
+            self.iso_export_button.setEnabled(not running and self.iso_block is not None and self.iso_saved_path is None)
         estimate = (self.block is not None and self.result is not None
                     and self.result.status in (rft.SUPPORTED, rft.MIRROR))
         self.uncertainty_button.setEnabled(not running and estimate and self.saved_path is None

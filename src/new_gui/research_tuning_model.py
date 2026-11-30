@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import hashlib
 import io
 import json
+import math
 from pathlib import Path
 import threading
 from typing import Optional
@@ -30,6 +31,7 @@ from services import registered_ritz_estimation as rre
 from services import registered_ritz_uncertainty as rru
 from services import research_frequency_tuning as rft
 from services import sandwich_trial_candidates as stc
+from services import standalone_isotropic_plate as sip
 from services import standalone_plate_estimation as spe
 
 LABEL = rft.RESULT_LABEL
@@ -2179,6 +2181,244 @@ def is_beam_export(path) -> bool:
         return rft.read_export(path).get("schema") == bae.SCHEMA
     except (rft.TuningRefused, OSError, ValueError, AttributeError):
         return False
+
+
+# ================================================================================================ ISOTROPIC-PLATE-ESTIMATION-01
+
+ISO_TITLE = "Isotropic plate: E and nu (Ex = Ey = E, G = E / (2 (1 + nu)))"
+ISO_NOTE = ("Estimates Young's modulus of an ISOTROPIC plate from the same file, plate, roles and ranks as above, with the "
+            "Kirchhoff-Ritz model. No modulus is entered. nu is either the value entered above, declared and held, or it is "
+            "looked for on a bounded profile over the whole admissible range; then the nu entered above is only the "
+            "REFERENCE nu at which the ranks of section 2 name the Ritz modes. A unique nu is reported only when the FIT "
+            "records resolve it. With a point-coordinate document and its statements the shapes are compared as a "
+            "diagnostic; they never enter the estimate. Fix the correspondence, then estimate.")
+ISO_MODE_CHOICES = ((sip.NU_FIXED, "nu declared and held"), (sip.NU_ESTIMATED, "Estimate nu on a profile"))
+ISO_RUN = "Estimate isotropic plate..."
+ISO_FILTER = "Isotropic plate estimation (*.json)"
+ISO_PRESENTATION_TEXT = {
+    sip.CONDITIONAL_ESTIMATE: "CONDITIONAL ISOTROPIC RESEARCH ESTIMATE — of an ideal isotropic Kirchhoff plate; not a material "
+                              "property.",
+    sip.DIAGNOSTIC_ONLY: "DIAGNOSTIC ONLY — not a supported estimate.",
+}
+ISO_QUANTITY_HEADERS = ("Quantity", "Value", "Category", "Note")
+ISO_FREQUENCY_HEADERS = ("EXP record", "Role", "Ritz rank at the reference nu", "Rank of that branch at the estimate",
+                         "EXP (Hz)", "Ritz (Hz)", "Error (model / EXP - 1)", "Branch")
+ISO_MINIMA_HEADERS = ("Minimum of the profile", "nu", "E (MPa)", "G (MPa)", "D (N m)", "FIT RMS (ln f)", "HOLDOUT RMS (ln f)",
+                      "Kind")
+ISO_PROFILE_HEADERS = ("nu", "E (MPa)", "D (N m)", "FIT RMS (ln f)", "HOLDOUT RMS (ln f)", "Branches not followed")
+ISO_SENSITIVITY_HEADERS = ("Input", "d ln E / d ln input", "d ln D / d ln input", "d ln density / d ln input", "How")
+
+
+def run_isotropic(pset: spe.PlateModalSet, plate: rre.Plate, observations, mode: str, nu: float, degree: int,
+                  mapping: Optional[spe.PointMapping], statement: Optional[spe.MappingStatement],
+                  cancel: threading.Event, progress) -> Optional[dict]:
+    """``standalone_isotropic_plate.run_estimation`` once the files are confirmed to be the files that were read."""
+    _standalone_unchanged(pset)
+    changed = mapping_changed(mapping)
+    if changed:
+        raise ReadFailed(f"Not started: {changed} after it was read. Choose the document again.")
+    return sip.run_estimation(pset, plate, observations, mode, nu, degree, mapping, statement, cancel, progress)
+
+
+def isotropic_confirmation_text(pset: spe.PlateModalSet, plate: rre.Plate, observations, mode: str, degree: int,
+                                shapes: bool) -> str:
+    categories = dict(zip(rre.INPUT_NAMES, plate.categories))
+    lowest = min(observations, key=lambda o: (o.hz, o.record))
+    lines = ["Run ONE research estimation of an ISOTROPIC Kirchhoff-Ritz plate?", "",
+             f"Modal file: {pset.source.get('experimental_file', '')}, SHA-256 "
+             f"{str(pset.source.get('experimental_sha256', ''))[:16]}…, {pset.source.get('modal_set_title', '')}",
+             "FE model: none. Material properties: none entered or assumed. Ex = Ey = E and G = E / (2 (1 + nu)).",
+             (f"nu = {plate.nu12:g} is DECLARED AND HELD ({categories['nu12']}); E is the modulus that goes with it."
+              if mode == sip.NU_FIXED else
+              f"nu is ESTIMATED on a profile from {sip.NU_LOW:g} to {sip.NU_HIGH:g}; nu = {plate.nu12:g} is only the "
+              "reference at which the ranks below name the Ritz modes. No unique nu is reported unless the FIT records "
+              "resolve it."),
+             "E follows in closed form at every nu (every frequency goes as sqrt(E)). No MAC enters the estimate.", "",
+             "Fixed correspondence (the Ritz mode of this rank at the reference nu, followed by Ritz shape over nu):"]
+    for o in sorted(observations, key=lambda item: item.record):
+        lines.append(f"  record {o.record} ({o.hz:.4f} Hz): {o.role}" + ("" if o.role == rft.EXCLUDED else
+                                                                         f", Ritz rank {o.surrogate_rank}"))
+    lines.append(f"Lowest measured record {lowest.record}: {lowest.role}"
+                 + (" BY YOUR CHOICE (the program does not drop it)." if lowest.role == rft.EXCLUDED else "."))
+    lines += ["Shapes: " + ("compared at the documented points as a diagnostic (the mapping is declared, not verified)."
+                            if shapes else "not compared: the ranks are an UNVERIFIED frequency-rank hypothesis."), "",
+              f"Fixed inputs: length {plate.length_mm:g} mm ({categories['length']}), width {plate.width_mm:g} mm "
+              f"({categories['width']}), thickness {plate.thickness_mm:g} mm ({categories['thickness']}), mass "
+              f"{plate.mass_g:g} g ({categories['mass']}).", f"Source of these values: {plate.inputs_source}",
+              f"Ritz basis degree {degree}.", "", "Model assumptions:"] + [f"  - {text}" for text in sip.ASSUMPTIONS]
+    lines += ["", "Research only: a conditional estimate of an ideal isotropic plate. It is not a material property, it "
+                  "changes no production status, and this confirmation is not a scientific approval of any value."]
+    return "\n".join(lines)
+
+
+def isotropic_presentation_text(block: dict) -> str:
+    p = block["presentation"]
+    return (ISO_PRESENTATION_TEXT.get(p["verdict"], p["verdict"]) + " nu: " + block["nu_resolution"]["verdict"] + "."
+            + ((" Reasons: " + " ".join(p["reasons"])) if p["reasons"] else "") + " " + " ".join(p.get("conditions") or ())
+            + " | " + block["label"])
+
+
+def _iso_number(row: dict) -> str:
+    unit = row.get("unit", "")
+    if row["value"] is None:
+        low, high = row["range"]
+        if row["quantity"] == "nu":
+            return f"NOT RESOLVED: {low:.3f} to {high:.3f} not told apart"
+        if unit == "MPa":
+            return f"{low:.0f} to {high:.0f} MPa ({low / 1000.0:.3f} to {high / 1000.0:.3f} GPa)"
+        return f"{low:.5g} to {high:.5g} {unit}"
+    value = row["value"]
+    if row["quantity"] == "nu":
+        return f"{value:.4f}"
+    if unit == "MPa":
+        return f"{value:.1f} MPa ({value / 1000.0:.4f} GPa)"
+    return f"{value:.5g} {unit}"
+
+
+def isotropic_quantity_rows(block: dict) -> tuple:
+    names = {"nu": "nu (Poisson ratio)", "E": "E (Young's modulus)", "G": "G (shear modulus)", "D": "D (flexural rigidity)",
+             "density": "Density"}
+    diagnostic = block["presentation"]["verdict"] == sip.DIAGNOSTIC_ONLY
+    return tuple((names[r["quantity"]], _iso_number(r),
+                  r["status"] + (", DIAGNOSTIC ONLY" if diagnostic and r["status"] == rre.ESTIMATE else ""), r["note"])
+                 for r in block["quantities"])
+
+
+def isotropic_frequency_rows(block: dict) -> tuple:
+    return tuple((str(r["record"]), r["role"], "—" if r["rank"] is None else str(r["rank"]),
+                  "—" if r["rank_now"] is None else str(r["rank_now"]), f"{r['exp_hz']:.4f}",
+                  "—" if r["model_hz"] is None else f"{r['model_hz']:.4f}",
+                  "—" if r["relative"] is None else f"{round(r['relative'], 6) + 0.0:+.2%}",
+                  "—" if r["branch"] is None else f"{r['branch']} (lowest step MAC {r['lowest_step_mac']:.3f})")
+                 for r in block["rows"])
+
+
+def isotropic_minima_rows(block: dict) -> tuple:
+    rows = []
+    for number, m in enumerate(block["minima"], start=1):
+        kind = ("BOUNDARY SOLUTION at the " + m["boundary"].lower() + " end of the range" if m.get("boundary") else
+                "declared nu" if block["nu_mode"] == sip.NU_FIXED else
+                "lowest minimum" if number == 1 else "competing minimum; not chosen")
+        rows.append((str(number), f"{m['nu']:.4f}", f"{m['E']:.1f}", f"{m['G']:.1f}", f"{m['D']:.5g}", _rms(m["fit_rms_ln"]),
+                     _rms(m["holdout_rms_ln"]) if m.get("holdout_rms_ln") is not None else "no HOLDOUT record", kind))
+    return tuple(rows)
+
+
+def isotropic_profile_rows(block: dict, every: int = 5) -> tuple:
+    """The profile, thinned for reading (every ``every``-th point of the grid and both ends); the file holds every point."""
+    points = block["profile"]
+    kept = [p for i, p in enumerate(points) if i % every == 0 or i == len(points) - 1]
+    return tuple((f"{p['nu']:.2f}", f"{p['E']:.1f}", f"{p['D']:.5g}", _rms(p["fit_rms_ln"]),
+                  _rms(p["holdout_rms_ln"]) if p.get("holdout_rms_ln") is not None else "—",
+                  ", ".join(f"rank {rank}" for rank in p["lost_branches"]) or "none") for p in kept)
+
+
+def isotropic_sensitivity_rows(block: dict) -> tuple:
+    return tuple((r["input"], f"{r['E']:+.3f}", f"{r['D']:+.3f}", f"{r['density']:+.3f}", r["method"])
+                 for r in block["sensitivity"])
+
+
+def isotropic_notes_text(block: dict) -> str:
+    resolved, rank = block["nu_resolution"], block.get("identifiability")
+    parts = []
+    if resolved.get("interval"):
+        span = resolved["interval"]
+        parts.append(f"At the diagnostic level ({span['level_fit_rms_ln']:.1%} FIT RMS) the FIT records do not tell apart nu "
+                     f"from {span['nu'][0]:.2f} to {span['nu'][1]:.2f} (E {span['E'][0]:.0f} to {span['E'][1]:.0f} MPa, D "
+                     f"{span['D'][0]:.5g} to {span['D'][1]:.5g} N m). This is not a confidence interval.")
+    if rank and rank.get("statistical_sd"):
+        parts.append(f"Statistical SD (conditional on the model and the correspondence): nu ±{rank['statistical_sd']['nu']:.4f}, "
+                     f"E ±{math.exp(rank['statistical_sd']['ln_E']) - 1.0:.2%}.")
+    if rank:
+        parts.append(rank["note"])
+    parts.append(block["correspondence"]["statement"])
+    parts.append(f"{block['solves']} Ritz solves.")
+    return " ".join(parts)
+
+
+def isotropic_profile_plot(block: dict, width: int = 900, height: int = 340, scale: float = 1.0) -> Optional[bytes]:
+    """FIT and HOLDOUT residual RMS over nu, with every minimum marked. A drawing of the saved profile."""
+    points = block["profile"]
+    if len(points) < 2:
+        return None
+    figure = Figure(figsize=(width / DPI, height / DPI), dpi=DPI * scale, layout="constrained", facecolor="#ffffff")
+    axis = figure.add_subplot(111)
+    nu = [p["nu"] for p in points]
+    axis.plot(nu, [100.0 * p["fit_rms_ln"] for p in points], color="#2563eb", linewidth=2.0, label="FIT")
+    if points[0].get("holdout_rms_ln") is not None:
+        axis.plot(nu, [100.0 * p["holdout_rms_ln"] for p in points], color="#9aa5b1", linewidth=2.0, label="HOLDOUT (not fitted)")
+    axis.axhline(100.0 * rft.MISFIT_RMS, color="#3e4c59", linewidth=1.0, linestyle="--")
+    axis.annotate("diagnostic level", (nu[0], 100.0 * rft.MISFIT_RMS), xytext=(4, 4), textcoords="offset points", fontsize=9,
+                  color="#52606d")
+    for number, m in enumerate(block["minima"], start=1):
+        axis.plot([m["nu"]], [100.0 * m["fit_rms_ln"]], marker="o", markersize=8, color="#1f2933" if number == 1 else "#ffffff",
+                  markeredgecolor="#1f2933", linestyle="none")
+        axis.annotate(f"{number}", (m["nu"], 100.0 * m["fit_rms_ln"]), xytext=(0, 9), textcoords="offset points", ha="center",
+                      fontsize=9, color="#3e4c59")
+    axis.set_xlabel("nu (the whole range of the profile)", fontsize=10, color="#52606d")
+    axis.set_ylabel("Residual RMS, % (ln f)", fontsize=10, color="#52606d")
+    axis.set_title("Profile over nu: E is in closed form at every point; minima are numbered", fontsize=11, loc="left",
+                   color="#3e4c59")
+    axis.set_ylim(bottom=0.0)
+    axis.grid(True, axis="y", color="#e4e7eb")
+    axis.set_axisbelow(True)
+    for side in ("top", "right"):
+        axis.spines[side].set_visible(False)
+    axis.legend(fontsize=9, frameon=False)
+    FigureCanvasAgg(figure)
+    out = io.BytesIO()
+    figure.savefig(out, format="png", dpi=figure.dpi)
+    return out.getvalue()
+
+
+def isotropic_summary_text(block: dict, saved_from: str = "") -> str:
+    """The readable record of an isotropic plate estimation. A rendering of the block; nothing is calculated for it."""
+    s, plate = block["source"], block["plate"]
+    lines = ["RESEARCH SUMMARY - standalone isotropic plate: measured frequencies against a Kirchhoff-Ritz plate", "=" * 78,
+             block["label"], ""]
+    if saved_from:
+        lines += [f"Rendered from the saved file {saved_from}. Its profile is shown as saved; the resolution of nu, the "
+                  "reported quantities and the status were computed again from it.", ""]
+    lines += [f"Modal file: {s.get('experimental_file', '')}, SHA-256 {s.get('experimental_sha256', '')}; modal set "
+              f"{s.get('modal_set_title', '')}.",
+              f"Entered plate: {plate['length_mm']:g} x {plate['width_mm']:g} x {plate['thickness_mm']:g} mm, mass "
+              f"{plate['mass_g']:g} g; source: {plate.get('inputs_source', '')}.",
+              ("nu declared and held: " if block["nu_mode"] == sip.NU_FIXED else "nu estimated; reference nu: ")
+              + f"{block['reference_nu']:g}.", "Status: " + isotropic_presentation_text(block),
+              "Notes: " + isotropic_notes_text(block), ""]
+    sections = [("Quantities", ISO_QUANTITY_HEADERS, isotropic_quantity_rows(block)),
+                ("Minima of the profile (competing and boundary solutions are listed; none is chosen beyond the lowest)",
+                 ISO_MINIMA_HEADERS, isotropic_minima_rows(block)),
+                ("Frequencies: FIT and HOLDOUT", ISO_FREQUENCY_HEADERS, isotropic_frequency_rows(block)),
+                ("Profile over nu (thinned)", ISO_PROFILE_HEADERS, isotropic_profile_rows(block)),
+                ("Dimensional sensitivity at the estimated or declared nu, held", ISO_SENSITIVITY_HEADERS,
+                 isotropic_sensitivity_rows(block)),
+                ("Separate statements", ("Statement", "Verdict", "Basis"), tuple(tuple(row) for row in block["statements"]))]
+    if block.get("shapes"):
+        sections.insert(3, ("Measured against Ritz shapes at the reference nu and at the estimate (MAC; not an identity)",
+                            MAC_CHANGE_HEADERS, mac_change_rows(block["shapes"])))
+    for title, headers, rows in sections:
+        lines += [title, "-" * len(title)] + (_text_table(headers, rows) if rows else ["(none)"]) + [""]
+    lines += ["This summary is a research record. It releases no material property and changes no production status."]
+    return "\n".join(lines) + "\n"
+
+
+def write_isotropic(block: dict, path) -> tuple:
+    path = Path(path)
+    rft.write_export(sip.export_document(block), path)
+    text = path.with_suffix(".txt")
+    text.write_text(isotropic_summary_text(block), encoding="utf-8")
+    return path, text
+
+
+def open_isotropic(path) -> dict:
+    """The block of a saved isotropic estimation, checked, completed from its saved profile and test-rendered."""
+    block = sip.block_from_export(rft.read_export(path))
+    try:
+        isotropic_summary_text(block), isotropic_profile_plot(block, 400, 200)
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError) as error:
+        raise rft.TuningRefused(f"The file is damaged and cannot be shown ({type(error).__name__}: {error}).") from None
+    return block
 
 
 # ================================================================================================ ABM-SOLID-5: solid mode
