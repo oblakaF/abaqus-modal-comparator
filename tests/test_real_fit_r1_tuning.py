@@ -326,6 +326,9 @@ class _PageHarness(unittest.TestCase):
         window.resize(1366, 768)
         window.show()
         window.show_page(pw.TUNING_PAGE)
+        from new_gui import research_tuning_model as rm
+
+        window.research_tuning.set_workflow(rm.WORKFLOW_FE)  # WINDOWS-PREVIEW-02: these are the pages of the FE routes
         self.app.processEvents()
         return window, window.research_tuning
 

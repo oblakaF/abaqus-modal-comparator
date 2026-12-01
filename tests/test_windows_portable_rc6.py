@@ -495,13 +495,15 @@ class PortableRc6PackagingTests(unittest.TestCase):
 
         text = self.build.readme("0" * 40, "some-branch", "2026-01-01T00:00:00Z")
         part = text[text.index("6. RESEARCH TUNING"):text.index("7. RESEARCH RESULTS")]
-        for shown in ("Standalone plate, orthotropic (card 1c)", "Isotropic plate (in card 1c)", "Cantilever beam (card 1d)",
+        for shown in ("SAMPLE TYPE", "- Orthotropic plate:", "- Isotropic plate:", "- Cantilever beam:",
                       rm.SHAPE_REVIEW_BUTTON, rm.TRACK_CHECK, "NU_NOT_RESOLVED", "FIT / HOLDOUT / EXCLUDED",
                       "need no Abaqus, INP or ODB", "no material value is entered or assumed",
                       "a MAC is a\n  diagnostic and not a mode identity", "no result of this page is a material property"):
             self.assertIn(shown, part, shown)
-        self.assertTrue(rm.STANDALONE_TITLE.startswith("1c.") and rm.BEAM_TITLE.startswith("1d."))
-        self.assertIn(rm.ISO_TITLE.split(":")[0], "Isotropic plate")
+        for name, title in (("Orthotropic plate", rm.STANDALONE_TITLE), ("Isotropic plate", rm.ISO_CARD_TITLE),
+                            ("Cantilever beam", rm.BEAM_TITLE)):  # the sample types the page offers, and their cards
+            self.assertIn(name, dict(rm.WORKFLOW_CHOICES).values())
+            self.assertIn(name, title)
         for claim in ("verified", "identified material", "accepted"):
             self.assertNotIn(claim, part.lower().replace("not a material property", ""))
 

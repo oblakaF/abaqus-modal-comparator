@@ -614,6 +614,7 @@ class NavigationTests(_Flow):
         window = self.window()
         window.show()
         tuning = window.research_tuning
+        tuning.set_workflow("FE_MODEL")  # WINDOWS-PREVIEW-02: these rows belong to the FE sample type
         tuning.results_card.setVisible(True)  # the cards a result or a solid model shows: their rows, layout only
         tuning.solid_card.setVisible(True)
         rows = ((tuning.sandwich_read_button, tuning.sandwich_folder_button),

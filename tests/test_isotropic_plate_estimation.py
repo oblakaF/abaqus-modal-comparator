@@ -644,8 +644,17 @@ class PageTests(AbaqusForbiddenMixin, unittest.TestCase):
         return panel
 
     def test_the_option_estimates_e_and_nu_and_is_exported_and_reopened(self):
+        from new_gui import research_tuning_model as rm
+
         panel = self.entered(self.panel())
+        # WINDOWS-PREVIEW-02: the isotropic controls belong to the isotropic sample type; the file and the plate that
+        # were entered for the orthotropic type are kept when the type is changed
+        self.assertEqual(panel.workflow, rm.WORKFLOW_ORTHOTROPIC)
+        self.assertFalse(panel.iso_run_button.isVisible())
+        panel.set_workflow(rm.WORKFLOW_ISOTROPIC)
         self.assertTrue(panel.iso_run_button.isVisible())
+        self.assertFalse(panel.run_button.isVisible())  # one primary action per sample type
+        self.assertTrue(panel.standalone and panel.reg_fields["length"].text() == "300")
         self.assertEqual(panel.iso_mode.value(), "")  # nothing is chosen by the program
         self.assertEqual(panel.reg_fields["E1"].text(), "")  # and no modulus is entered
         self.assertFalse(panel.run_isotropic())

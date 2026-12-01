@@ -440,22 +440,27 @@ THE WINDOW
   "Real file: view only" shows what an .odb or .unv/.uff holds on the FE / Experiment tab and calculates nothing.
 
 6. RESEARCH TUNING
-  Research only. No Abaqus run; no result of this page is a material property. The page has several cards.
-  - INP tuning (the first card): it tunes the assumed inputs of a supported Abaqus shell model against measured
+  Research only. No Abaqus run; no result of this page is a material property. Choose the SAMPLE TYPE at the top
+  of the page: only the steps of that type are shown, and what you entered for another type is kept.
+  Explanations are behind the blue links ("Show details" and the like) and in the tooltips; warnings stay in view.
+  - FE model (Abaqus): INP tuning tunes the assumed inputs of a supported Abaqus shell model against measured
     frequencies with a plate surrogate. The model must be a flat plate in the global XY plane (any constant Z); a
     curved, folded or tilted shell model is refused with the reason.
   Three standalone modes need no Abaqus, INP or ODB: a curve-fitted modal file (.unv, .uff) and what you enter.
-  - Standalone plate, orthotropic (card 1c): length, width, thickness, mass and a fixed nu12. Frequencies give the
+  - Orthotropic plate: length, width, thickness, mass and a fixed nu12. Frequencies give the
     bending stiffnesses D11, D22, D66; Ex, Ey, Gxy follow from the entered thickness. With a point-coordinate
     document and your statements about it, "Review shapes at the reference constants" shows the MAC of the measured
     shapes with the model's shapes. "Follow the reviewed Ritz branches in the fit" keeps each record with its mode
     when the order of the modes changes. You set the roles FIT / HOLDOUT / EXCLUDED and fix the correspondence.
-  - Isotropic plate (in card 1c): Ex = Ey = E and G = E / (2 (1 + nu)). nu is either declared and held, or looked for
+  - Isotropic plate: Ex = Ey = E and G = E / (2 (1 + nu)). nu is either declared and held, or looked for
     on a profile over the whole admissible range. A unique nu is reported only when the records resolve it;
     otherwise the page says NU_NOT_RESOLVED and gives ranges.
-  - Cantilever beam (card 1d): the analytical clamped-free beam. The frequencies of the bending modes you assign give
-    EI per unit mass of length; density, EI and Young's modulus follow only from the mass and geometry you enter.
-    For a roving hammer with one fixed response the shapes are compared once you document the points and directions.
+  - Cantilever beam: the analytical clamped-free beam. The frequencies of the bending modes you assign (one row
+    per record: its bending mode and its role) give EI per unit mass of length; density, EI and Young's modulus
+    follow only from the mass and geometry you enter. For a roving hammer with one fixed response the shapes are
+    compared once you document the points and directions (one row per point).
+  Every result opens with its status, summary tiles with units, a frequency error plot and, when shapes were
+  compared, a MAC picture; the diagnostic tables are in sections that open with a click.
   In all three no material value is entered or assumed, nothing is paired or excluded by the program, a MAC is a
   diagnostic and not a mode identity, and each result can be exported and opened again. Results are labelled
   diagnostic hypotheses or conditional research estimates: they depend on the entered dimensions and on the

@@ -418,7 +418,9 @@ class SeparationTests(unittest.TestCase):
                                                    "research_results_panel.py", "research_tuning_model.py",
                                                    "research_tuning_panel.py", "review_model.py", "review_panel.py",
                                                    "shape_model.py", "shape_panel.py",
-                                                   "theme.py", "window.py", "workspace_state.py"])
+                                                   "theme.py",
+                                                   "tuning_widgets.py",  # WINDOWS-PREVIEW-02: layout widgets, no service
+                                                   "window.py", "workspace_state.py"])
         stdlib = set(sys.stdlib_module_names) | {"__future__"}
         for path in files:
             for name in _imports(path):

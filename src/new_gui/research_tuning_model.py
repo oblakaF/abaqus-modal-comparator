@@ -1273,7 +1273,8 @@ def summary_text(result: rft.TuningResult, block: dict, stability: Optional[dict
 
 # ================================================================================================ PLATE-DIRECT-ESTIMATION-01
 
-STANDALONE_TITLE = "1c. Standalone plate (no FE model): measured frequencies and an entered plate"
+STANDALONE_TITLE = "1. Orthotropic plate: measured modes and an entered plate (no FE model)"
+ISO_CARD_TITLE = "1. Isotropic plate: measured modes and an entered plate (no FE model)"
 STANDALONE_INTRO = ("Estimates the bending stiffnesses D11, D22 and D66 of a flat rectangular plate from a curve-fitted "
                     "modal file and the plate you enter (length, width, thickness, mass, nu12). No Abaqus, INP or ODB is "
                     "needed. Only frequencies are used: without an independently established mapping of the measurement "
@@ -1811,7 +1812,7 @@ def shape_plot(review: dict, record: int, rank: int, width: int = 900, height: i
 
 # ================================================================================================ CANTILEVER-BEAM-ESTIMATION-01
 
-BEAM_TITLE = "1d. Cantilever beam (analytical, no FE model): measured modes and an entered beam"
+BEAM_TITLE = "1. Cantilever beam: measured modes and an entered beam (analytical, no FE model)"
 BEAM_INTRO = ("Estimates the bending stiffness of a clamped-free beam from a curve-fitted modal file with the analytical "
               "Euler-Bernoulli solution. The frequencies of the bending modes you assign give EI per unit mass of length; "
               "density, EI and Young's modulus follow only from the mass and geometry you enter. No material property is "
@@ -3384,3 +3385,196 @@ def export_sandwich(result: stc.TrialResult, sources: SandwichSources, folder, s
         "path": sources.unv_path, "sha256": sources.unv_sha256, "set_title": sources.set_title,
         "identity": sources.identity.text})
     return stc.write_export(documents, folder, stamp, unchanged=lambda: sandwich_sources_changed(sources))
+
+
+# ================================================================================================ WINDOWS-PREVIEW-02
+# Presentation of results that the services already made: summary tiles and drawings. Nothing is computed beyond a
+# percentage or a scaling for the drawing, nothing is paired and nothing is chosen.
+
+WORKFLOW_ORTHOTROPIC, WORKFLOW_ISOTROPIC, WORKFLOW_BEAM, WORKFLOW_FE = ("ORTHOTROPIC_PLATE", "ISOTROPIC_PLATE",
+                                                                         "CANTILEVER_BEAM", "FE_MODEL")
+WORKFLOW_CHOICES = ((WORKFLOW_ORTHOTROPIC, "Orthotropic plate"), (WORKFLOW_ISOTROPIC, "Isotropic plate"),
+                    (WORKFLOW_BEAM, "Cantilever beam"), (WORKFLOW_FE, "FE model (Abaqus)"))
+WORKFLOW_TEXT = {
+    WORKFLOW_ORTHOTROPIC: "Free rectangular plate with measured modes: D11, D22, D66 and conditional Ex, Ey, Gxy. No FE model.",
+    WORKFLOW_ISOTROPIC: "Free rectangular plate with measured modes: E and, when the records resolve it, nu. No FE model.",
+    WORKFLOW_BEAM: "Clamped-free beam with measured bending modes: EI / mu; EI, E and density from the entered mass and "
+                   "geometry. Analytical, no FE model.",
+    WORKFLOW_FE: "Abaqus shell model (INP), a registered comparison from Analyze, solid and sandwich research modes."}
+WARN, PLAIN = "warn", ""
+
+
+def _tile_state(category: str) -> str:
+    return WARN if any(word in category.upper() for word in ("DIAGNOSTIC", "NOT ", "COMPETING", "ALTERNATIVE", "WITHHELD",
+                                                             "RANGE")) else PLAIN
+
+
+def beam_tiles(block: dict) -> tuple:
+    """((caption, value, category, state), ...): the quantities of the beam result and its residuals, as the tables give
+    them."""
+    short = {"EI_per_mu": "EI / mu", "mu": "mu (mass per length)", "EI": "EI", "E_per_rho": "E / density", "E": "E (Young's modulus)",
+             "density": "Density"}
+    tiles = []
+    for (name, value, category, _how), quantity in zip(beam_quantity_rows(block), bae.QUANTITIES):
+        missing = value.startswith("NOT_AVAILABLE")
+        tiles.append((short.get(quantity, name), "not available" if missing else value,
+                      value.replace("NOT_AVAILABLE: ", "") if missing else category, WARN if missing else _tile_state(category)))
+    quality = block.get("fit_quality") or {}
+    for caption, key in (("FIT residual RMS", "fit_rms_ln"), ("HOLDOUT residual RMS", "holdout_rms_ln")):
+        if quality.get(key) is not None:
+            tiles.append((caption, f"{quality[key]:.2%}", "ln f, against the analytical beam",
+                          WARN if quality[key] > rft.MISFIT_RMS else PLAIN))
+    return tuple(tiles)
+
+
+def isotropic_tiles(block: dict) -> tuple:
+    short = {"nu": "nu (Poisson ratio)", "E": "E (Young's modulus)", "G": "G (shear modulus)", "D": "D (flexural rigidity)",
+             "density": "Density"}
+    tiles = []
+    for row, (_name, value, category, _note) in zip(block["quantities"], isotropic_quantity_rows(block)):
+        open_ = row["value"] is None
+        tiles.append((short.get(row["quantity"], row["quantity"]), value.replace("NOT RESOLVED: ", "") if open_ else value,
+                      ("NOT RESOLVED, range shown" if open_ else category), WARN if open_ else _tile_state(category)))
+    best = (block.get("minima") or [None])[0]
+    if best:
+        tiles.append(("FIT residual RMS", _rms(best["fit_rms_ln"]), "ln f, at the lowest minimum",
+                      WARN if best["fit_rms_ln"] > rft.MISFIT_RMS else PLAIN))
+        if best.get("holdout_rms_ln") is not None:
+            tiles.append(("HOLDOUT residual RMS", _rms(best["holdout_rms_ln"]), "ln f, not fitted", PLAIN))
+    return tuple(tiles)
+
+
+def plate_tiles(block: dict) -> tuple:
+    """The bending stiffnesses and the conditional constants of a plate result, as its tables give them."""
+    tiles = [(name, f"{value} N m", category, _tile_state(category)) for name, value, category in stiffness_rows(block)[:6]]
+    tiles += [(name, value, category, _tile_state(category)) for name, value, category in constant_rows(block)
+              if category != "NOTE" and "over the stated thickness" not in name][:6]
+    return tuple(tiles)
+
+
+def _finish(figure) -> bytes:
+    FigureCanvasAgg(figure)
+    out = io.BytesIO()
+    figure.savefig(out, format="png", dpi=figure.dpi)
+    return out.getvalue()
+
+
+def frequency_plot(rows, model: str, width: int = 900, height: int = 300, scale: float = 1.0) -> Optional[bytes]:
+    """Signed frequency error of the model against every record that has a model frequency (``rows`` of a result:
+    record, role, exp_hz, model_hz). FIT and HOLDOUT are drawn apart; a HOLDOUT record was not fitted."""
+    rows = [r for r in rows if r.get("model_hz") is not None and r.get("exp_hz")]
+    if not rows:
+        return None
+    figure = Figure(figsize=(width / DPI, height / DPI), dpi=DPI * scale, layout="constrained", facecolor="#ffffff")
+    axis = figure.add_subplot(111)
+    errors = [100.0 * (r["model_hz"] / r["exp_hz"] - 1.0) for r in rows]
+    span = max(max(abs(e) for e in errors), 0.5)
+    for role, colour, label in ((rft.FIT, "#2563eb", "FIT"), (rft.HOLDOUT, "#9aa5b1", "HOLDOUT (predicted, not fitted)")):
+        places = [i for i, r in enumerate(rows) if r["role"] == role]
+        if places:
+            axis.bar(places, [errors[i] for i in places], 0.56, color=colour, label=label)
+    for place, error in enumerate(errors):
+        axis.annotate(f"{error:+.2f} %", (place, error), xytext=(0, 4 if error >= 0 else -4), textcoords="offset points",
+                      ha="center", va="bottom" if error >= 0 else "top", fontsize=8, color="#3e4c59")
+    axis.axhline(0.0, color="#3e4c59", linewidth=1.0)
+    axis.set_ylim(-1.35 * span, 1.35 * span)
+    axis.set_xticks(range(len(rows)), [f"rec {r['record']}\n{r['exp_hz']:.1f} Hz" for r in rows], fontsize=8)
+    axis.set_ylabel("Model / EXP − 1, %", fontsize=10, color="#52606d")
+    axis.set_title(f"Frequency error of {model} against the measured records", fontsize=11, loc="left", color="#3e4c59")
+    axis.grid(True, axis="y", color="#e4e7eb")
+    axis.set_axisbelow(True)
+    axis.tick_params(colors="#52606d")
+    for side in ("top", "right"):
+        axis.spines[side].set_visible(False)
+    axis.legend(fontsize=9, frameon=False, loc="upper right", ncols=2)
+    return _finish(figure)
+
+
+def mac_plot(row_labels, column_labels, matrix, title: str, width: int = 900, height: int = 320, scale: float = 1.0,
+             x_label: str = "", y_label: str = "EXP record") -> Optional[bytes]:
+    """A MAC matrix as a picture: one hue, light to dark, every value written in its cell. A drawing of the table; a MAC
+    is a diagnostic and names no mode."""
+    values = np.asarray(matrix, dtype=float)
+    if values.ndim != 2 or not values.size:
+        return None
+    figure = Figure(figsize=(width / DPI, height / DPI), dpi=DPI * scale, layout="constrained", facecolor="#ffffff")
+    axis = figure.add_subplot(111)
+    image = axis.imshow(values, cmap="Blues", vmin=0.0, vmax=1.0, aspect="auto")
+    size = 8 if values.shape[1] <= 12 else 6
+    if values.size <= 400:
+        for (row, column), value in np.ndenumerate(values):
+            axis.text(column, row, f"{value:.2f}", ha="center", va="center", fontsize=size,
+                      color="#ffffff" if value > 0.6 else "#1f2933")
+    axis.set_xticks(range(values.shape[1]), [str(label) for label in column_labels], fontsize=8)
+    axis.set_yticks(range(values.shape[0]), [str(label) for label in row_labels], fontsize=8)
+    axis.set_xlabel(x_label, fontsize=9, color="#52606d")
+    axis.set_ylabel(y_label, fontsize=9, color="#52606d")
+    axis.set_title(title, fontsize=11, loc="left", color="#3e4c59")
+    axis.tick_params(length=0, colors="#52606d")
+    for side in axis.spines.values():
+        side.set_visible(False)
+    bar = figure.colorbar(image, ax=axis, shrink=0.9, pad=0.02)
+    bar.set_label("MAC", fontsize=9, color="#52606d")
+    bar.ax.tick_params(labelsize=8, colors="#52606d")
+    return _finish(figure)
+
+
+def beam_mac_plot(block: dict, width: int = 900, height: int = 300, scale: float = 1.0) -> Optional[bytes]:
+    shapes = block.get("shapes")
+    if not shapes:
+        return None
+    return mac_plot([f"{record} ({hz:.1f} Hz)" for record, hz in block["records"]], [f"bending {n}" for n in shapes["modes"]],
+                    shapes["mac"], "MAC: measured records against the analytical bending shapes (a diagnostic, not an identity)",
+                    width, height, scale, "Analytical clamped-free mode")
+
+
+def review_mac_plot(review: dict, width: int = 900, height: int = 340, scale: float = 1.0) -> Optional[bytes]:
+    if not review or not review.get("mac"):
+        return None
+    return mac_plot([f"{record} ({hz:.1f} Hz)" for record, hz in review["records"]], review["ranks"], review["mac"],
+                    "MAC: measured records against the Ritz modes at the reference constants (a diagnostic, not an identity)",
+                    width, height, scale, "Ritz mode (rank at the reference constants)")
+
+
+def beam_shape_plot(block: dict, width: int = 900, height: int = 260, scale: float = 1.0) -> Optional[bytes]:
+    """Every record's measured shape (real part, as the service gives it) at the documented points, beside the
+    analytical shape of its ASSIGNED bending mode. Both are scaled to their largest value and the analytical one is
+    given the sign that agrees; nothing is fitted to draw it. A record without an assigned mode is drawn alone."""
+    shapes = block.get("shapes")
+    if not shapes or not shapes.get("measured_real"):
+        return None
+    x = np.asarray(shapes["positions_mm"], dtype=float)
+    order = np.argsort(x)
+    assigned = {r["record"]: r for r in shapes["rows"]}
+    records = block["records"]
+    figure = Figure(figsize=(width / DPI, height / DPI), dpi=DPI * scale, layout="constrained", facecolor="#ffffff")
+    axes = figure.subplots(1, len(records), sharey=True, squeeze=False)[0]
+    for axis, (record, hz), measured in zip(axes, records, shapes["measured_real"]):
+        measured = np.asarray(measured, dtype=float)
+        measured = measured / (float(np.max(np.abs(measured))) or 1.0)
+        row = assigned.get(record) or {}
+        mode = row.get("mode")
+        title = f"rec {record}, {hz:.1f} Hz"
+        if mode is not None and mode in shapes["modes"]:
+            model = np.asarray(shapes["analytical"][shapes["modes"].index(mode)], dtype=float)
+            model = model / (float(np.max(np.abs(model))) or 1.0)
+            if float(measured @ model) < 0.0:
+                model = -model
+            axis.plot(x[order], model[order], color="#9aa5b1", linewidth=2.0, label="analytical, assigned mode")
+            title += f"\nbending {mode}" + ("" if row.get("mac") is None else f", MAC {row['mac']:.3f}")
+        else:
+            title += "\nno mode assigned"
+        axis.plot(x[order], measured[order], color="#2563eb", linewidth=0, marker="o", markersize=5, label="measured (real part)")
+        axis.axhline(0.0, color="#3e4c59", linewidth=0.8)
+        axis.set_title(title, fontsize=9, loc="left", color="#3e4c59")
+        axis.set_xlabel("from the clamp, mm", fontsize=8, color="#52606d")
+        axis.tick_params(labelsize=8, colors="#52606d")
+        axis.grid(True, axis="y", color="#e4e7eb")
+        axis.set_axisbelow(True)
+        for side in ("top", "right"):
+            axis.spines[side].set_visible(False)
+    axes[0].set_ylabel("scaled to ±1", fontsize=9, color="#52606d")
+    handles, labels = axes[0].get_legend_handles_labels()
+    if handles:
+        figure.legend(handles, labels, loc="outside lower center", ncols=2, fontsize=9, frameon=False)
+    return _finish(figure)
