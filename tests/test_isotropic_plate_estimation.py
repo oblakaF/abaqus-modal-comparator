@@ -355,8 +355,92 @@ class SensitivityBranchTests(AbaqusForbiddenMixin, unittest.TestCase):
         # modes 7 and 8 are 0.2 % apart and change their order with 1 % of a dimension; record 7 is FIT, record 8 HOLDOUT
         cls.crossing = case((300.0, 250.0), 4.21e4, REFERENCE_NU, holdout=(8, 10), by_shape=False)
         cls.crossing_block = estimate(cls.crossing, sip.NU_FIXED, REFERENCE_NU, shapes=False)
-        cls.square = case((250.0, 250.0), 4.21e4, REFERENCE_NU, by_shape=False)  # degenerate pairs
-        cls.square_block = estimate(cls.square, sip.NU_FIXED, REFERENCE_NU, shapes=False)
+        # ISOTROPIC-PLATE-CI-DETERMINISM-FIX-01: a square plate has exactly degenerate pairs (ranks 4, 5 and 6, 7), and
+        # inside such a pair EVERY orthonormal basis is an eigenbasis: which one a run gets is decided by the linear
+        # algebra library, not by the plate. Whether a branch of the pair is "recognised" on a plate changed by 1 %
+        # (where the pair splits into two definite modes) depends on that basis, so a test must not read the outcome
+        # off whatever basis its machine returned. The basis of each pair is therefore stated here: aligned with the
+        # split modes (every branch recognised), or, for the pair 6, 7, turned by 45 degrees (both branches lost).
+        cls.square = case((250.0, 250.0), 4.21e4, REFERENCE_NU, by_shape=False)
+        cls.square_block = cls.estimated(cls.square, cls.reference_with(cls.square, lost=((6, 7),)))
+
+    @staticmethod
+    def solver_reference(c):
+        """The Ritz solution of the plate at the reference nu, in whatever basis the solver returned."""
+        included = [o for o in c["observations"] if o.role in (rft.FIT, rft.HOLDOUT)]
+        return sip.Sweep(c["plate"], REFERENCE_NU, max(o.surrogate_rank for o in included), 14,
+                         [o.surrogate_rank for o in included if o.role == rft.FIT]).tracker.reference
+
+    @staticmethod
+    def degenerate_pairs(reference, top=10) -> list:
+        hz = [float(v) for v in reference.frequencies_hz]
+        return [(i + 1, i + 2) for i in range(top - 1) if abs(hz[i + 1] / hz[i] - 1.0) < 1.0e-9]
+
+    @classmethod
+    def reference_with(cls, c, lost=()):
+        """The same Ritz solution with a STATED basis in every degenerate pair: the two vectors of the pair's own
+        subspace that are the split modes of the plate made 1 % longer (so every branch is recognised there), or, for
+        a pair named in ``lost``, those two turned by 45 degrees (so each is half of either split mode). Only the basis
+        inside a degenerate pair is chosen; the subspace, the frequencies and every other mode are the solver's."""
+        from dataclasses import replace
+
+        reference = cls.solver_reference(c)
+        mass = reference.mass
+        longer = sip.isotropic_plate(replace(c["plate"], length_mm=c["plate"].length_mm * 1.01), REFERENCE_NU)
+        split = rre._solve(rre.plate_inputs(longer), 14, reference.coefficients.shape[1], longer.reference).coefficients
+        coefficients = np.array(reference.coefficients, dtype=float, copy=True)
+        for first, second in cls.degenerate_pairs(reference):
+            i, j = first - 1, second - 1
+            span = coefficients[:, [i, j]]
+            span = span @ np.linalg.inv(np.linalg.cholesky(span.T @ mass @ span)).T  # M-orthonormal
+            mode = split[:, i] / math.sqrt(float(split[:, i] @ mass @ split[:, i]))
+            part = span.T @ mass @ mode
+            assert float(part @ part) > 0.99, (first, second, float(part @ part))  # the split mode lies in the pair
+            part = part / math.sqrt(float(part @ part))
+            a, b = span @ part, span @ np.array([-part[1], part[0]])
+            if (first, second) in lost:
+                a, b = (a + b) / math.sqrt(2.0), (a - b) / math.sqrt(2.0)
+            coefficients[:, i], coefficients[:, j] = a, b
+        return replace(reference, coefficients=coefficients)
+
+    @staticmethod
+    def estimated(c, reference, **more) -> dict:
+        """The estimation of the service itself, with the dimensional sensitivity made on ``reference``."""
+        from unittest import mock
+
+        real = sip.sensitivity
+        with mock.patch.object(sip, "sensitivity", lambda plate, observations, best, nu, degree, _solver=None: real(
+                plate, observations, best, nu, degree, reference)):
+            return estimate(c, sip.NU_FIXED, REFERENCE_NU, shapes=False, **more)
+
+    def test_the_stated_bases_are_bases_of_the_same_degenerate_pairs(self):
+        """The fixture changes nothing but the basis inside a degenerate pair, and both stated bases are as valid as
+        the solver's own."""
+        solver = self.solver_reference(self.square)
+        self.assertEqual(self.degenerate_pairs(solver), [(4, 5), (6, 7)])
+        mass = solver.mass
+        for lost in ((), ((6, 7),)):
+            stated = self.reference_with(self.square, lost=lost)
+            self.assertEqual(list(stated.frequencies_hz), list(solver.frequencies_hz))
+            gram = stated.coefficients.T @ mass @ stated.coefficients
+            own = solver.coefficients.T @ mass @ solver.coefficients
+            np.testing.assert_allclose(gram / own[0, 0], np.eye(gram.shape[0]), atol=1.0e-8)  # M-orthonormal, as the solver's
+            for first, second in ((4, 5), (6, 7)):
+                pair = [first - 1, second - 1]
+                inside = solver.coefficients[:, pair].T @ mass @ stated.coefficients[:, pair] / own[0, 0]
+                np.testing.assert_allclose(inside @ inside.T, np.eye(2), atol=1.0e-8)  # the same two-dimensional subspace
+            others = [k for k in range(solver.coefficients.shape[1]) if k not in (3, 4, 5, 6)]
+            np.testing.assert_array_equal(stated.coefficients[:, others], solver.coefficients[:, others])
+
+    def test_recognised_branches_of_a_degenerate_pair_are_assessed(self):
+        """With the basis of every pair aligned with the split modes, every branch is recognised and the exponents are
+        assessed; the same plate with the pair 6, 7 turned by 45 degrees is the NOT_ASSESSED case below."""
+        block = self.estimated(self.square, self.reference_with(self.square))
+        rows = {row["input"]: row for row in block["sensitivity"]}
+        for name in ("length", "width"):
+            self.assertEqual((rows[name]["status"], rows[name]["holdout_flags"], rows[name]["reason"]), (sip.ASSESSED, [], ""))
+        self.assertAlmostEqual(rows["length"]["E"] + rows["width"]["E"], 2.0, places=4)  # D ~ a^2 at a fixed aspect and mass
+        self.assertAlmostEqual(rows["length"]["E"], rows["width"]["E"], places=4)  # and a square has no preferred edge
 
     def blind(self, c, attribute) -> float:
         """What reusing the frequency ranks on the changed plate would give (the defect this task removes)."""
@@ -411,6 +495,8 @@ class SensitivityBranchTests(AbaqusForbiddenMixin, unittest.TestCase):
             self.assertIsNone(row["D"])
             self.assertIn("is not recognised on the changed plate", row["reason"])
             self.assertIn("not compared with whatever mode has its old rank", row["reason"])
+            self.assertIn("record(s) 6 (MAC 0.5", row["reason"])  # the two FIT branches of the pair that was turned:
+            self.assertIn(", 7 (MAC 0.5", row["reason"])  # each is half of either split mode
         self.assertEqual((rows["thickness"]["status"], rows["thickness"]["E"], rows["mass"]["E"]), (sip.ASSESSED, -3.0, 1.0))
         from new_gui import research_tuning_model as rm
 
@@ -424,7 +510,7 @@ class SensitivityBranchTests(AbaqusForbiddenMixin, unittest.TestCase):
         c = self.square
         observations = [rft.Observation(o.record, o.hz, rft.HOLDOUT if o.record in (6, 7) else rft.FIT, o.surrogate_rank)
                         for o in c["observations"]]
-        block = estimate(c, sip.NU_FIXED, REFERENCE_NU, shapes=False, observations=observations)
+        block = self.estimated(c, self.reference_with(c, lost=((6, 7),)), observations=observations)
         rows = {row["input"]: row for row in block["sensitivity"]}
         for name in ("length", "width"):
             self.assertEqual(rows[name]["status"], sip.ASSESSED, rows[name])
