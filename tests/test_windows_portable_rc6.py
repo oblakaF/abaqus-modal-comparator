@@ -13,6 +13,10 @@ WINDOWS-PREVIEW-01: the delivered folder and ZIP are named AbaqusModalComparator
 the internal build source, and an RC6 desktop copy is now an earlier, protected one). README_PORTABLE.txt names the
 release first, describes the five pages of the window the program opens with the program's own words, sends the user
 to no page of the earlier research window, and says what is blocked.
+
+WINDOWS-PREVIEW-02-BUILD: the delivered name is AbaqusModalComparator_Preview_0.2 (a Preview 0.1 desktop copy is an
+earlier, protected one). The README describes the three standalone research modes of Research Tuning, and the build
+starts the finished program with ``--research-self-check``: the three modes run on synthetic inputs without a window.
 """
 
 from __future__ import annotations
@@ -101,9 +105,10 @@ class PortableRc6PackagingTests(unittest.TestCase):
             self.assertIn(f'"{module}"', spec)
         self.assertEqual(set(self.build.PROTECTED_DESKTOP), {
             f"AbaqusModalComparator_{name}{suffix}"
-            for name in ("RC1", "RC2", "RC3", "RC3_F1", "RC3_F2", "RC4", "RC4_F1", "RC5", "RC6") for suffix in ("", ".zip")})
+            for name in ("RC1", "RC2", "RC3", "RC3_F1", "RC3_F2", "RC4", "RC4_F1", "RC5", "RC6", "Preview_0.1")
+            for suffix in ("", ".zip")})
         # the delivered name is its own: the internal RC6 name is an earlier desktop copy now, never written
-        self.assertEqual((self.build.RELEASE, self.build.DELIVERED), ("Preview 0.1", "AbaqusModalComparator_Preview_0.1"))
+        self.assertEqual((self.build.RELEASE, self.build.DELIVERED), ("Preview 0.2", "AbaqusModalComparator_Preview_0.2"))
         self.assertIn(self.build.NAME, self.build.PROTECTED_DESKTOP)
         self.assertNotIn(self.build.DELIVERED, self.build.PROTECTED_DESKTOP)
 
@@ -131,13 +136,16 @@ class PortableRc6PackagingTests(unittest.TestCase):
             desktop.mkdir()
             (desktop / "AbaqusModalComparator_RC6.zip").write_bytes(b"earlier RC6")  # not this build's: left alone
             self.assertEqual([t.name for t in self.build.desktop_targets(desktop)],
-                             ["AbaqusModalComparator_Preview_0.1", "AbaqusModalComparator_Preview_0.1.zip",
-                              "AbaqusModalComparator_Preview_0.1.zip.sha256"])
-            (desktop / "AbaqusModalComparator_Preview_0.1.zip").write_bytes(b"earlier preview")
+                             ["AbaqusModalComparator_Preview_0.2", "AbaqusModalComparator_Preview_0.2.zip",
+                              "AbaqusModalComparator_Preview_0.2.zip.sha256"])
+            (desktop / "AbaqusModalComparator_Preview_0.1.zip").write_bytes(b"earlier preview 0.1")  # left alone too
+            self.assertEqual(len(self.build.desktop_targets(desktop)), 3)
+            (desktop / "AbaqusModalComparator_Preview_0.2.zip").write_bytes(b"earlier preview")
             with self.assertRaises(SystemExit):
                 self.build.desktop_targets(desktop)
             self.assertEqual((desktop / "AbaqusModalComparator_RC6.zip").read_bytes(), b"earlier RC6")
-            self.assertEqual((desktop / "AbaqusModalComparator_Preview_0.1.zip").read_bytes(), b"earlier preview")
+            self.assertEqual((desktop / "AbaqusModalComparator_Preview_0.1.zip").read_bytes(), b"earlier preview 0.1")
+            self.assertEqual((desktop / "AbaqusModalComparator_Preview_0.2.zip").read_bytes(), b"earlier preview")
             # the built folder takes its delivered name only where nothing has it
             built, delivered = folder / "built" / self.build.NAME, folder / "built" / self.build.DELIVERED
             built.mkdir(parents=True)
@@ -158,8 +166,9 @@ class PortableRc6PackagingTests(unittest.TestCase):
 
         text = self.build.readme("0" * 40, "some-branch", "2026-01-01T00:00:00Z")
         lines = text.splitlines()
-        self.assertEqual(lines[0], "Abaqus\u2013Simcenter Modal Comparator \u2014 Preview 0.1")
-        self.assertGreaterEqual(text.count("Preview 0.1"), 3)
+        self.assertEqual(lines[0], "Abaqus\u2013Simcenter Modal Comparator \u2014 Preview 0.2")
+        self.assertGreaterEqual(text.count("Preview 0.2"), 3)
+        self.assertNotIn("Preview 0.1", text)
         self.assertNotIn("{", text)  # every field is filled
         self.assertEqual(pw.PAGES, ("Analyze", "Review", "MAC / Points", "Materials", "Research Tuning"))
         self.assertIn("five pages: " + ", ".join(pw.PAGES) + ".", text)
@@ -443,7 +452,7 @@ class PortableRc6PackagingTests(unittest.TestCase):
         from services import solid_forward_runner as sfr
 
         spec = (PACKAGING / "AbaqusModalComparator_RC6.spec").read_text(encoding="utf-8")
-        self.assertIn("*_build.SOLID_WORKER_MODULES]", spec)
+        self.assertIn("*_build.SOLID_WORKER_MODULES,", spec)
         self.assertIn("console=False", spec)  # still a windowed program: the worker opens its pipes itself
         self.assertIn("services.solid_forward_runner", self.build.SOLID_WORKER_MODULES)
         for module in self.build.SOLID_WORKER_MODULES:
@@ -479,6 +488,121 @@ class PortableRc6PackagingTests(unittest.TestCase):
                 self.assertEqual((checked["source_command_exit_code"], checked["no_pipes_exit_code"]),
                                  (sfr.EXIT_MALFORMED_INVOCATION, sfr.EXIT_NO_PIPES))
                 self.assertEqual(sorted(p.name for p in folder.iterdir()), ["stand_in.py"])  # nothing was written
+
+    def test_the_readme_describes_the_three_standalone_research_modes(self):
+        """WINDOWS-PREVIEW-02-BUILD: with the words the page itself shows."""
+        from new_gui import research_tuning_model as rm
+
+        text = self.build.readme("0" * 40, "some-branch", "2026-01-01T00:00:00Z")
+        part = text[text.index("6. RESEARCH TUNING"):text.index("7. RESEARCH RESULTS")]
+        for shown in ("Standalone plate, orthotropic (card 1c)", "Isotropic plate (in card 1c)", "Cantilever beam (card 1d)",
+                      rm.SHAPE_REVIEW_BUTTON, rm.TRACK_CHECK, "NU_NOT_RESOLVED", "FIT / HOLDOUT / EXCLUDED",
+                      "need no Abaqus, INP or ODB", "no material value is entered or assumed",
+                      "a MAC is a\n  diagnostic and not a mode identity", "no result of this page is a material property"):
+            self.assertIn(shown, part, shown)
+        self.assertTrue(rm.STANDALONE_TITLE.startswith("1c.") and rm.BEAM_TITLE.startswith("1d."))
+        self.assertIn(rm.ISO_TITLE.split(":")[0], "Isotropic plate")
+        for claim in ("verified", "identified material", "accepted"):
+            self.assertNotIn(claim, part.lower().replace("not a material property", ""))
+
+    def test_the_packaged_program_holds_the_three_research_modes(self):
+        spec = (PACKAGING / "AbaqusModalComparator_RC6.spec").read_text(encoding="utf-8")
+        self.assertIn("*_build.RESEARCH_MODE_MODULES]", spec)
+        for module in ("services.standalone_plate_estimation", "services.standalone_isotropic_plate",
+                       "services.beam_analytical_estimation"):
+            self.assertIn(module, self.build.RESEARCH_MODE_MODULES)
+        for module in self.build.RESEARCH_MODE_MODULES:
+            self.assertTrue((ROOT / "src").joinpath(*module.split(".")).with_suffix(".py").is_file(), module)
+        source = (PACKAGING / "build_portable.py").read_text(encoding="utf-8")
+        self.assertLess(source.index('research["research_modes"] = check_research_modes(folder, out / "self_check")'),
+                        source.index("write_package_list(folder)\n    verified"))  # before the package is listed
+        launcher = self._launcher()
+        self.assertEqual((launcher.SELF_CHECK_OPTION, launcher.SELF_CHECK_INPUTS, launcher.SELF_CHECK_RESULT),
+                         (self.build.SELF_CHECK_OPTION, self.build.SELF_CHECK_INPUTS, self.build.SELF_CHECK_RESULT))
+        text = (PACKAGING / "launch_new_gui.py").read_text(encoding="utf-8")
+        self.assertLess(text.index("frozen_worker_dispatch(sys.argv[1:])"), text.index("if SELF_CHECK_OPTION in sys.argv[1:]"))
+        self.assertLess(text.index("if SELF_CHECK_OPTION in sys.argv[1:]"), text.index("from new_gui.__main__ import"))
+        interface = mock.Mock(return_value=0)
+        with mock.patch("new_gui.__main__.main", interface), mock.patch.object(launcher, "research_self_check",
+                                                                               return_value=0) as check:
+            for arguments in ([launcher.SELF_CHECK_OPTION], [launcher.SELF_CHECK_OPTION, "a", "b"],
+                              ["x", launcher.SELF_CHECK_OPTION]):
+                with mock.patch.object(sys, "argv", ["AbaqusModalComparator.exe", *arguments]):
+                    self.assertEqual(launcher.main(), 2)  # malformed: refused, and never the interface
+            check.assert_not_called()
+            with mock.patch.object(sys, "argv", ["AbaqusModalComparator.exe", launcher.SELF_CHECK_OPTION, "some folder"]):
+                self.assertEqual(launcher.main(), 0)
+            check.assert_called_once_with("some folder")
+            interface.assert_not_called()
+
+    def test_the_build_refuses_a_program_whose_research_modes_do_not_pass(self):
+        with tempfile.TemporaryDirectory(prefix="Preview 02 modes ") as base:
+            base = Path(base)
+            folder = base / "portable"
+            folder.mkdir()
+            (folder / "AbaqusModalComparator.exe").write_bytes(b"exe")
+            stand_in = base / "stand_in.py"
+            body = ("import json, sys\nfrom pathlib import Path\n"
+                    "work = Path(sys.argv[2])\n"
+                    "assert sys.argv[1] == '--research-self-check' and (work / 'self_check_inputs.json').is_file()\n"
+                    "{action}")
+            good = ("modes = {name: {'passed': True} for name in ('orthotropic_plate', 'isotropic_plate', "
+                    "'cantilever_beam')}\n")
+            write = "(work / 'self_check_result.json').write_text(json.dumps({'passed': %s, 'modes': modes, 'error': ''}))\n"
+
+            def run(action, name):
+                stand_in.write_text(body.format(action=action), encoding="utf-8")
+                return self.build.check_research_modes(folder, base / name, [sys.executable, str(stand_in)])
+
+            with self.assertRaises(SystemExit) as refused:  # no result file at all
+                run("raise SystemExit(0)\n", "none")
+            self.assertIn("wrote no self-check result", str(refused.exception))
+            with self.assertRaises(SystemExit) as refused:  # one mode did not pass
+                run(good + "modes['isotropic_plate']['passed'] = False\n" + write % "False" + "raise SystemExit(1)\n", "failed")
+            self.assertIn("isotropic_plate", str(refused.exception))
+            with self.assertRaises(SystemExit) as refused:  # an exit code other than 0, whatever the file says
+                run(good + write % "True" + "raise SystemExit(3)\n", "code")
+            self.assertIn("exit code 3", str(refused.exception))
+            with self.assertRaises(SystemExit) as refused:  # the program wrote into its own folder
+                run(good + write % "True" + f"Path({str(folder)!r}, 'left behind.json').write_text('x')\n", "wrote")
+            self.assertIn("wrote into its own folder", str(refused.exception))
+            (folder / "left behind.json").unlink()
+            checked = run(good + write % "True", "passed")
+            self.assertEqual((checked["exit_code"], checked["synthetic_only"], checked["wrote_into_the_portable_folder"]),
+                             (0, True, False))
+            with self.assertRaises(SystemExit) as refused:  # a folder that already holds a check is never reused
+                run(good + write % "True", "passed")
+            self.assertIn("is not empty", str(refused.exception))
+            self.assertEqual(sorted(p.name for p in folder.iterdir()), ["AbaqusModalComparator.exe"])
+
+    def test_the_three_research_modes_pass_the_self_check_in_the_source_tree(self):
+        """The check the build starts in the finished program, run here on the source: synthetic inputs, no window."""
+        import json
+
+        with tempfile.TemporaryDirectory(prefix="Preview 02 self check ") as base:
+            base = Path(base)
+            folder = base / "portable"
+            folder.mkdir()
+            (folder / "placeholder.txt").write_text("x", encoding="utf-8")
+            stand_in = base / "stand_in.py"
+            stand_in.write_text("import importlib.util, sys\n"
+                                f"sys.path.insert(0, {str(ROOT / 'src')!r})\n"
+                                f"spec = importlib.util.spec_from_file_location('launcher', {str(PACKAGING / 'launch_new_gui.py')!r})\n"
+                                "module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)\n"
+                                "raise SystemExit(module.main())\n", encoding="utf-8")
+            checked = self.build.check_research_modes(folder, base / "work", [sys.executable, str(stand_in)])
+            modes = checked["modes"]
+            self.assertEqual(sorted(modes), ["cantilever_beam", "isotropic_plate", "orthotropic_plate"])
+            self.assertTrue(all(mode["passed"] and mode["reopened_identical"] for mode in modes.values()))
+            self.assertAlmostEqual(modes["orthotropic_plate"]["fitted_mpa"]["E1"] / 30000.0, 1.0, places=4)
+            self.assertTrue(modes["orthotropic_plate"]["tracked"] and modes["orthotropic_plate"]["reference_order_differs"])
+            self.assertAlmostEqual(modes["isotropic_plate"]["nu"], 0.31, places=3)
+            self.assertAlmostEqual(modes["cantilever_beam"]["E_pa"] / 3.37e9, 1.0, places=3)
+            given = json.loads((base / "work" / self.build.SELF_CHECK_INPUTS).read_text(encoding="utf-8"))
+            self.assertTrue(given["synthetic_only"])
+            for name in ("orthotropic_plate_estimate.json", "isotropic_plate_estimate.json", "cantilever_beam_estimate.json"):
+                self.assertTrue((base / "work" / name).is_file(), name)
+            self.assertEqual(sorted(p.name for p in folder.iterdir()), ["placeholder.txt"])  # nothing written there
 
     def test_package_list_zip_and_forbidden_files(self):
         with tempfile.TemporaryDirectory(prefix="RC6 package ") as folder:

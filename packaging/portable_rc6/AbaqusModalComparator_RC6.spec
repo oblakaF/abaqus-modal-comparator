@@ -32,7 +32,9 @@ RESEARCH_SERVICES = ["services.research_results_reader", "services.sp10_fe_resea
                      "services.odb_import_service", "abaqus_bridge", "ui_policy",
                      # WINDOWS-PREVIEW-01-SOLID-WORKER-FIX: the packaged program is its own supervised solid worker;
                      # the worker imports these inside functions (the list is build_portable.SOLID_WORKER_MODULES)
-                     *_build.SOLID_WORKER_MODULES]
+                     *_build.SOLID_WORKER_MODULES,
+                     # WINDOWS-PREVIEW-02-BUILD: the services of the three standalone research modes of Research Tuning
+                     *_build.RESEARCH_MODE_MODULES]
 
 a = Analysis(
     [str(Path(SPECPATH) / "launch_new_gui.py")],

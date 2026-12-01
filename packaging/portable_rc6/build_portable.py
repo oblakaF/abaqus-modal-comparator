@@ -54,6 +54,15 @@ WINDOWS-PREVIEW-01-SOLID-WORKER-FIX: the packaged program is also the supervised
 finished program as a worker (``check_solid_worker``: refused invocations, an empty request, a request for a missing
 INP; nothing is solved) and stops when one of the starts does not end or answers otherwise; BUILD_INFO.json records it.
 
+WINDOWS-PREVIEW-02-BUILD: what the user receives is named Preview 0.2 (a Preview 0.1 desktop copy is an earlier copy
+and is never written). The program now has three standalone research modes on the Research Tuning page: the
+orthotropic plate (shape review and the fit on followed branches), the isotropic plate and the cantilever beam. The
+build writes synthetic inputs for them outside the portable folder (``write_self_check_inputs``) and starts the finished
+program with ``--research-self-check`` (``check_research_modes``): the program runs the three modes through its own
+page without a window, exports each result and opens it again. The build stops when a mode does not recover its known
+values, when a saved result does not reopen as it was shown, or when the program wrote into its own folder.
+BUILD_INFO.json records the numbers, and the README describes the modes.
+
 Nothing scientific is decided or changed here.
 """
 
@@ -79,9 +88,9 @@ EXE = "AbaqusModalComparator.exe"
 SPEC = HERE / f"{NAME}.spec"
 PACKAGE_LIST = "PACKAGE_SHA256.txt"
 EARLIER = ("RC1", "RC2", "RC3", "RC3_F1", "RC3_F2", "RC4", "RC4_F1", "RC5")
-RELEASE = "Preview 0.1"  # what the user sees: the README, BUILD_INFO.json, the folder and the ZIP
-DELIVERED = "AbaqusModalComparator_Preview_0.1"  # the delivered folder and ZIP; NAME stays the internal build source
-PROTECTED_DESKTOP = tuple(f"AbaqusModalComparator_{name}{suffix}" for name in EARLIER + ("RC6",)
+RELEASE = "Preview 0.2"  # what the user sees: the README, BUILD_INFO.json, the folder and the ZIP
+DELIVERED = "AbaqusModalComparator_Preview_0.2"  # the delivered folder and ZIP; NAME stays the internal build source
+PROTECTED_DESKTOP = tuple(f"AbaqusModalComparator_{name}{suffix}" for name in EARLIER + ("RC6", "Preview_0.1")
                           for suffix in ("", ".zip"))  # never written by this build
 # The reference files the program reads (JSON records, CSV tables, Markdown, text, SHA-256 lists); figures and Word
 # documents are not read by the program and stay out.
@@ -191,6 +200,149 @@ def check_solid_worker(folder: Path, command=None) -> dict:
             "calculations": 0, "interface_opened": False}
 
 
+# WINDOWS-PREVIEW-02-BUILD: the three standalone research modes of the Research Tuning page, checked in the finished
+# program. The services the page imports directly; named so that a refactor cannot drop them from the build silently.
+RESEARCH_MODE_MODULES = ("services.standalone_plate_estimation", "services.standalone_isotropic_plate",
+                         "services.beam_analytical_estimation", "services.registered_ritz_estimation",
+                         "services.registered_ritz_uncertainty", "services.research_frequency_tuning")
+SELF_CHECK_OPTION = "--research-self-check"  # the argument of launch_new_gui.py
+SELF_CHECK_INPUTS, SELF_CHECK_RESULT = "self_check_inputs.json", "self_check_result.json"
+SELF_CHECK_SECONDS = 1800.0  # a start that has not ended by then is refused
+
+
+def _write_modal_unv(path: Path, node_ids, coordinates_m, frequencies, shapes, component: int) -> None:
+    """A curve-fitted modal file (datasets 15 and 55) as a modal test exports it: complex residues in one component."""
+    import numpy as np
+    import pyuff
+
+    nodes = np.asarray(node_ids)
+    n = len(nodes)
+    xyz = np.asarray(coordinates_m, dtype=float)
+    uff = pyuff.UFF(str(path))
+    uff.write_sets(pyuff.prepare_15(node_nums=nodes, def_cs=np.zeros(n, dtype=int), disp_cs=np.zeros(n, dtype=int),
+                                    color=np.ones(n, dtype=int), x=xyz[:, 0], y=xyz[:, 1], z=xyz[:, 2]), "add")
+    for k, hz in enumerate(frequencies):
+        w = 2.0 * np.pi * hz
+        values = [np.zeros(n, complex), np.zeros(n, complex), np.zeros(n, complex)]
+        values[component] = np.asarray(shapes[k], dtype=float) * np.exp(1j * (0.2 + 0.4 * k))
+        uff.write_sets(pyuff.prepare_55(id1="PolyMAX", id2="synthetic self-check", id3="x", id4="x", id5="x", model_type=1,
+                                        analysis_type=3, data_ch=2, spec_data_type=11, data_type=5, n_data_per_node=3,
+                                        load_case=1, mode_n=k + 1, eig=-0.002 * w + 1j * w, modal_a=1 + 0j, modal_b=1 + 0j,
+                                        node_nums=nodes, r1=values[0], r2=values[1], r3=values[2],
+                                        return_full_dict=True), "add")
+    text = path.read_text()
+    path.write_text(text.replace("        11         5         6", "        11         5         3"))
+
+
+def write_self_check_inputs(folder: Path) -> dict:
+    """SYNTHETIC inputs of the three research modes, written into ``folder`` (outside the portable folder): modal files
+    of plates and of a beam at KNOWN constants, computed with the repository's own forward models, a point-coordinate
+    document, and the known values the packaged program has to recover. No measured file is involved."""
+    sys.path.insert(0, str(REPO / "src"))
+    import numpy as np
+    from types import SimpleNamespace
+
+    from services import beam_analytical_estimation as bae
+    from services import registered_ritz_estimation as rre
+    from services import standalone_isotropic_plate as sip
+
+    folder.mkdir(parents=True, exist_ok=True)
+
+    def plate_modes(plate, constants, count):
+        """(Hz, shapes (modes, points), node ids, xy in mm from a corner) of the free Ritz plate at ``constants``."""
+        xs, ys = np.meshgrid(np.linspace(12.0, plate.length_mm - 12.0, 9), np.linspace(12.0, plate.width_mm - 12.0, 7))
+        xy = np.column_stack((xs.ravel(), ys.ravel()))
+        ids = [101 + 3 * index for index in range(len(xy))]
+        frame = rre.Frame((xy[:, 0] - 0.5 * plate.length_mm) * 1.0e-3, (xy[:, 1] - 0.5 * plate.width_mm) * 1.0e-3,
+                          np.tile(np.array([0.0, 0.0, 1.0]), (len(xy), 1)), None, ())
+        holder = SimpleNamespace(labels=tuple(f"p{i}:z" for i in ids), registration={"registration_hash": "self-check"})
+        solution = rre._solve(rre.plate_inputs(plate), 14, count + 4, constants)
+        shapes = rre._ritz_shapes(solution, rre.observation_set(holder, frame))[:, :count]
+        return [float(v) for v in solution.frequencies_hz[:count]], shapes.T, ids, xy
+
+    categories = (rre.MEASURED,) * 4 + (rre.DECLARED,)
+    given = {"schema": "research-self-check-inputs/1", "synthetic_only": True}
+    # 1. an orthotropic plate, reviewed at reference constants where the order of its modes is not the measured order
+    truth, reference = (30000.0, 20000.0, 9000.0), (36000.0, 17000.0, 11000.0)
+    plate = rre.Plate(400.0, 250.0, 2.0, 320.0, 0.3, categories, "synthetic", reference=truth)
+    hz, shapes, ids, xy = plate_modes(plate, truth, 8)
+    unv, points = folder / "synthetic_orthotropic_plate.unv", folder / "synthetic_plate_points.json"
+    _write_modal_unv(unv, ids, np.column_stack((xy[:, 1] * 1.0e-3, -xy[:, 0] * 1.0e-3, np.full(len(xy), -1.0))), hz, shapes, 2)
+    points.write_text(json.dumps({"point_ids": ids, "xy_mm": xy.tolist(), "plate_mm": [400.0, 250.0],
+                                  "status": "SYNTHETIC self-check grid"}), encoding="utf-8")
+    given["orthotropic_plate"] = {"unv": str(unv), "points": str(points), "truth_mpa": list(truth),
+                                  "reference_mpa": list(reference),
+                                  "plate": {"length": 400, "width": 250, "thickness": 2, "mass": 320, "nu12": 0.3}}
+    # 2. an isotropic plate at an E and a nu that the program is not told; the entered nu is only the reference
+    e, nu = 42100.0, 0.31
+    plate = sip.isotropic_plate(rre.Plate(300.0, 200.0, 2.0, 320.0, 0.3, categories, "synthetic", reference=truth), nu)
+    hz, shapes, ids, xy = plate_modes(plate, (e, e, sip.shear(e, nu)), 10)
+    unv = folder / "synthetic_isotropic_plate.unv"
+    _write_modal_unv(unv, ids, np.column_stack((xy * 1.0e-3, np.zeros(len(xy)))), hz, shapes, 2)
+    given["isotropic_plate"] = {"unv": str(unv), "E_mpa": e, "nu": nu,
+                                "plate": {"length": 300, "width": 200, "thickness": 2, "mass": 320, "nu12": 0.3}}
+    # 3. a cantilever beam: a roving hammer along the file's y axis, the first hit in the other direction
+    e_pa, density, free, clamp, width, thick = 3.37e9, 1183.0, 180.0, 30.0, 20.0, 1.2
+    c = e_pa * (thick * 1.0e-3) ** 2 / (12.0 * density)
+    hz = bae.frequencies(c, free * 1.0e-3, 5)
+    x_mm = np.array([175.0, 160.0, 145.0, 130.0, 115.0, 92.5, 75.0, 60.0, 45.0, 30.0])
+    nodes = [4 + k for k in range(10)]
+    signs = [1] + [-1] * 9
+    shapes = np.array([bae.mode_shape(n, x_mm / free) for n in range(1, 6)]) * np.array(signs)[np.newaxis, :]
+    unv = folder / "synthetic_cantilever_beam.unv"
+    _write_modal_unv(unv, nodes, np.column_stack((np.zeros(10), (free - x_mm) * 1.0e-3, np.zeros(10))), hz, shapes, 0)
+    given["cantilever_beam"] = {
+        "unv": str(unv), "E_pa": e_pa, "density": density,
+        "beam": {"free_length": free, "clamped_length": clamp, "width": width, "thickness": thick,
+                 "mass": float(f"{density * (free + clamp) * width * thick * 1.0e-6:.12g}")},
+        "assignments": "1:1:FIT, 2:2:FIT, 3:3:FIT, 4:4:HOLDOUT, 5:5:HOLDOUT", "axis": "y",
+        "clamp_coordinate": str(free * 1.0e-3), "factor_to_mm": "1000",
+        "signs": ", ".join(f"{node}:{'+' if sign > 0 else '-'}" for node, sign in zip(nodes, signs))}
+    (folder / SELF_CHECK_INPUTS).write_text(json.dumps(given, indent=1), encoding="utf-8")
+    return given
+
+
+def check_research_modes(folder: Path, work: Path, command=None) -> dict:
+    """The finished program runs its three standalone research modes on synthetic inputs, through its own page and
+    without a window, exports every result and opens it again (``--research-self-check``). Refused: a start that does
+    not end, an exit code other than 0, a mode that did not pass, and any file the program wrote into its own folder.
+    ``command`` replaces the program in the tests of this check."""
+    if work.exists() and any(work.iterdir()):
+        raise SystemExit(f"refused: the self-check folder is not empty (nothing there is replaced): {work}")
+    given = write_self_check_inputs(work)
+    before = {p.relative_to(folder).as_posix() for p in folder_files(folder)}
+    command = [str(folder / EXE)] if command is None else list(command)
+    local = work / "localappdata"
+    local.mkdir()
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1",
+               MKL_NUM_THREADS="1", LOCALAPPDATA=str(local))
+    try:
+        done = subprocess.run(command + [SELF_CHECK_OPTION, str(work)], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=work, env=env,
+                              timeout=SELF_CHECK_SECONDS, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        raise SystemExit(f"refused: the research self-check of the program did not end in {SELF_CHECK_SECONDS:g} s")
+    result_file = work / SELF_CHECK_RESULT
+    if not result_file.is_file():
+        raise SystemExit(f"refused: the program wrote no self-check result (exit code {done.returncode})")
+    result = json.loads(result_file.read_text(encoding="utf-8"))
+    modes = result.get("modes") or {}
+    failed = [name for name in ("orthotropic_plate", "isotropic_plate", "cantilever_beam")
+              if not (modes.get(name) or {}).get("passed")]
+    if done.returncode != 0 or failed or not result.get("passed"):
+        raise SystemExit(f"refused: the research self-check of the program failed (exit code {done.returncode}; not "
+                         f"passed: {failed}; {result.get('error', '')})")
+    after = {p.relative_to(folder).as_posix() for p in folder_files(folder)}
+    if after != before:
+        raise SystemExit("refused: the program wrote into its own folder during the self-check: "
+                         + ", ".join(sorted(after ^ before)[:10]))
+    return {"argument": SELF_CHECK_OPTION, "synthetic_only": True, "window_shown": False, "exit_code": done.returncode,
+            "modules": list(RESEARCH_MODE_MODULES), "inputs": sorted(Path(given[k]["unv"]).name for k in
+                                                                     ("orthotropic_plate", "isotropic_plate",
+                                                                      "cantilever_beam")),
+            "modes": modes, "wrote_into_the_portable_folder": False}
+
+
 def left_out(destination: str) -> str:
     """Why a file of the frozen program (its path below _internal) is not shipped; empty when it is shipped."""
     name = str(destination).replace("\\", "/").lower()
@@ -288,9 +440,26 @@ THE WINDOW
   "Real file: view only" shows what an .odb or .unv/.uff holds on the FE / Experiment tab and calculates nothing.
 
 6. RESEARCH TUNING
-  Research only: it tunes the assumed inputs of a supported Abaqus shell model against measured frequencies with a
-  plate surrogate. No Abaqus run; the result is not a material property. The model must be a flat plate in the
-  global XY plane (any constant Z); a curved, folded or tilted shell model is refused with the reason.
+  Research only. No Abaqus run; no result of this page is a material property. The page has several cards.
+  - INP tuning (the first card): it tunes the assumed inputs of a supported Abaqus shell model against measured
+    frequencies with a plate surrogate. The model must be a flat plate in the global XY plane (any constant Z); a
+    curved, folded or tilted shell model is refused with the reason.
+  Three standalone modes need no Abaqus, INP or ODB: a curve-fitted modal file (.unv, .uff) and what you enter.
+  - Standalone plate, orthotropic (card 1c): length, width, thickness, mass and a fixed nu12. Frequencies give the
+    bending stiffnesses D11, D22, D66; Ex, Ey, Gxy follow from the entered thickness. With a point-coordinate
+    document and your statements about it, "Review shapes at the reference constants" shows the MAC of the measured
+    shapes with the model's shapes. "Follow the reviewed Ritz branches in the fit" keeps each record with its mode
+    when the order of the modes changes. You set the roles FIT / HOLDOUT / EXCLUDED and fix the correspondence.
+  - Isotropic plate (in card 1c): Ex = Ey = E and G = E / (2 (1 + nu)). nu is either declared and held, or looked for
+    on a profile over the whole admissible range. A unique nu is reported only when the records resolve it;
+    otherwise the page says NU_NOT_RESOLVED and gives ranges.
+  - Cantilever beam (card 1d): the analytical clamped-free beam. The frequencies of the bending modes you assign give
+    EI per unit mass of length; density, EI and Young's modulus follow only from the mass and geometry you enter.
+    For a roving hammer with one fixed response the shapes are compared once you document the points and directions.
+  In all three no material value is entered or assumed, nothing is paired or excluded by the program, a MAC is a
+  diagnostic and not a mode identity, and each result can be exported and opened again. Results are labelled
+  diagnostic hypotheses or conditional research estimates: they depend on the entered dimensions and on the
+  correspondence you fixed.
 
 7. RESEARCH RESULTS - Help > Research Results...
   A separate read-only window of stored research records. It opens only from the Help menu and is not one of the
@@ -648,6 +817,7 @@ def main(argv=None) -> int:
     research = check_research(folder)
     research["odb_extractor"] = check_extractor(folder)
     research["solid_worker"] = check_solid_worker(folder)  # the finished program itself, before anything is listed
+    research["research_modes"] = check_research_modes(folder, out / "self_check")  # WINDOWS-PREVIEW-02-BUILD
     built = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     (folder / "README_PORTABLE.txt").write_text(readme(commit, branch, built), encoding="utf-8-sig")  # for Notepad
     count, size = folder_size(folder)
