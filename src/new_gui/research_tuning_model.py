@@ -2314,8 +2314,24 @@ def isotropic_profile_rows(block: dict, every: int = 5) -> tuple:
 
 
 def isotropic_sensitivity_rows(block: dict) -> tuple:
-    return tuple((r["input"], f"{r['E']:+.3f}", f"{r['D']:+.3f}", f"{r['density']:+.3f}", r["method"])
-                 for r in block["sensitivity"])
+    """ISOTROPIC-PLATE-SENSITIVITY-FIX-01: an input whose FIT branches were not recognised or followed on the changed
+    plate is NOT_ASSESSED with its reason; a lost HOLDOUT branch and a moved reference rank are said with the number."""
+    rows = []
+    for r in block["sensitivity"]:
+        if r.get("status", sip.ASSESSED) != sip.ASSESSED or r["E"] is None:
+            rows.append((r["input"], "NOT_ASSESSED", "NOT_ASSESSED", f"{r['density']:+.3f}",
+                         "NOT_ASSESSED: " + (r.get("reason") or "no value") + " No number is given in its place."))
+            continue
+        how = r["method"]
+        if r.get("reference_ranks_moved"):
+            how += ("; the order of the reference modes changed with this input and the branches were recognised by shape, "
+                    "not by rank (" + "; ".join(
+                        f"x {factor}: " + ", ".join(f"record {record} rank {old} -> {new}" for record, (old, new) in moved.items())
+                        for factor, moved in r["reference_ranks_moved"].items()) + ")")
+        if r.get("holdout_flags"):
+            how += ". HOLDOUT FLAG: " + " | ".join(r["holdout_flags"])
+        rows.append((r["input"], f"{r['E']:+.3f}", f"{r['D']:+.3f}", f"{r['density']:+.3f}", how))
+    return tuple(rows)
 
 
 def isotropic_notes_text(block: dict) -> str:

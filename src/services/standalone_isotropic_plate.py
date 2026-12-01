@@ -308,23 +308,83 @@ def frequency_rows(observations: Sequence[rft.Observation], best: Mapping, refer
     return rows
 
 
-def sensitivity(plate: rre.Plate, observations: Sequence[rft.Observation], best: Mapping, reference_nu: float, degree: int) -> list:
+ASSESSED, NOT_ASSESSED = "ASSESSED", "NOT_ASSESSED"
+SENSITIVITY_STEP = 0.01  # the relative change of the length or the width for the numerical exponents
+
+
+def changed_point(reference, plate: rre.Plate, changed: rre.Plate, observations: Sequence[rft.Observation], nu: float,
+                  reference_nu: float, degree: int) -> dict:
+    """The closed-form estimate on a plate with another length or width, on the SAME branches as the result
+    (ISOTROPIC-PLATE-SENSITIVITY-FIX-01). ``reference``: the Ritz solution of the original plate at the reference nu.
+
+    A changed dimension can change the order of the Ritz modes, so "rank r at the reference" may be another mode on the
+    changed plate. The fixed reference branches are therefore recognised again there by Ritz shape, with the standalone
+    plate route's own branch carrying (``standalone_plate_estimation.carried_request``: one-to-one, at the Ritz
+    service's tracking level), and then followed from the reference nu to ``nu`` as in the estimate. Nothing is read
+    by its old rank. Raises ``EstimationRefused`` when a FIT branch is not recognised or not followed. A HOLDOUT
+    branch that is not recognised or not followed does not touch E (it takes no part in it): it is reported in
+    ``holdout_flags`` and the record is left out of this point."""
+    here, there = isotropic_plate(plate, reference_nu), isotropic_plate(changed, reference_nu)
+    fit_only = tuple(o if o.role == rft.FIT else replace(o, role=rft.EXCLUDED) for o in observations)
+    flags = []
+    carried, note = spe.carried_request(reference, here, there, rft.TuningRequest(fit_only, rft.FREE, degree=int(degree)))
+    try:  # with the HOLDOUT branches too, when they are recognised as well
+        carried, note = spe.carried_request(reference, here, there,
+                                            rft.TuningRequest(tuple(observations), rft.FREE, degree=int(degree)))
+    except rre.EstimationRefused as refusal:
+        flags.append("HOLDOUT branch(es) not recognised on the changed plate; they are left out of this point: " + str(refusal))
+    moved = carried.observations
+    included = _included(moved)
+    sweep = Sweep(changed, reference_nu, max(o.surrogate_rank for o in included), degree,
+                  [o.surrogate_rank for o in included if o.role == rft.FIT])
+    value = point(sweep, moved, nu)
+    if value["lost_fit_records"]:
+        raise rre.EstimationRefused(spe.BRANCH_NOT_CARRIED, (
+            "On the changed plate the FIT branch of record(s) " + ", ".join(map(str, value["lost_fit_records"]))
+            + f" was not followed from the reference nu to nu = {nu:g} (ambiguous or lost)."))
+    lost_holdout = sorted(o.record for o in moved if o.role == rft.HOLDOUT and o.surrogate_rank in value["lost_branches"])
+    if lost_holdout:
+        flags.append("HOLDOUT record(s) " + ", ".join(map(str, lost_holdout)) + f" on the changed plate: branch not followed "
+                     f"from the reference nu to nu = {nu:g}.")
+    return {"E": value["E"], "reference_ranks_moved": note["reference_ranks_moved"],
+            "lowest_reference_mac": note["lowest_reference_mac"], "holdout_flags": flags}
+
+
+def sensitivity(plate: rre.Plate, observations: Sequence[rft.Observation], best: Mapping, reference_nu: float, degree: int,
+                reference=None) -> list:
     """d ln(quantity) / d ln(input) at the estimated (or declared) nu held: thickness and mass exactly (the frequencies
-    fix D / surface mass), length and width by the same closed-form estimate with that one input changed by -/+ 1 %."""
-    rows = [{"input": "thickness", "method": "exact", "E": -3.0, "D": 0.0, "density": -1.0},
-            {"input": "mass", "method": "exact", "E": 1.0, "D": 1.0, "density": 1.0}]
-    top = max(o.surrogate_rank for o in _included(observations))
-    fit_ranks = [o.surrogate_rank for o in observations if o.role == rft.FIT]
+    fix D / surface mass), length and width by the same closed-form estimate with that one input changed by -/+ 1 %,
+    on the reference branches of the result recognised again by Ritz shape (``changed_point``). An input for which a
+    FIT branch is not recognised or not followed is NOT_ASSESSED with its reason; no number is given in its place.
+    ``reference``: the Ritz solution of ``plate`` at the reference nu, when the caller already has it."""
+    rows = [{"input": "thickness", "method": "exact", "status": ASSESSED, "E": -3.0, "D": 0.0, "density": -1.0, "reason": "",
+             "holdout_flags": [], "reference_ranks_moved": {}},
+            {"input": "mass", "method": "exact", "status": ASSESSED, "E": 1.0, "D": 1.0, "density": 1.0, "reason": "",
+             "holdout_flags": [], "reference_ranks_moved": {}}]
+    included = _included(observations)
+    if reference is None:
+        reference = Sweep(plate, reference_nu, max(o.surrogate_rank for o in included), degree,
+                          [o.surrogate_rank for o in included if o.role == rft.FIT]).tracker.reference
+    method = (f"the same estimate with this input changed by -/+ {SENSITIVITY_STEP:.0%}, nu held, on the reference branches "
+              "recognised again by Ritz shape")
     for name, attribute in (("length", "length_mm"), ("width", "width_mm")):
+        row = {"input": name, "method": method, "status": NOT_ASSESSED, "E": None, "D": None, "density": -1.0, "reason": "",
+               "holdout_flags": [], "reference_ranks_moved": {}}
         values = []
-        for factor in (0.99, 1.01):
-            changed = replace(plate, **{attribute: getattr(plate, attribute) * factor})
-            sweep = Sweep(changed, reference_nu, top, degree, fit_ranks)
-            values.append(point(sweep, observations, best["nu"]))
-        span = math.log(1.01 / 0.99)
-        e = math.log(values[1]["E"] / values[0]["E"]) / span
-        rows.append({"input": name, "method": "the same estimate with this input changed by -/+ 1 %, nu held", "E": e, "D": e,
-                     "density": -1.0})
+        try:
+            for factor in (1.0 - SENSITIVITY_STEP, 1.0 + SENSITIVITY_STEP):
+                changed = replace(plate, **{attribute: getattr(plate, attribute) * factor})
+                found = changed_point(reference, plate, changed, observations, best["nu"], reference_nu, degree)
+                values.append(found)
+                row["holdout_flags"] += [f"{name} x {factor:g}: {text}" for text in found["holdout_flags"]]
+                if found["reference_ranks_moved"]:
+                    row["reference_ranks_moved"][f"{factor:g}"] = found["reference_ranks_moved"]
+        except rft.TuningRefused as refusal:
+            row["reason"] = f"{name} changed by {SENSITIVITY_STEP:.0%}: {refusal}"
+        else:
+            exponent = math.log(values[1]["E"] / values[0]["E"]) / math.log((1.0 + SENSITIVITY_STEP) / (1.0 - SENSITIVITY_STEP))
+            row.update(status=ASSESSED, E=exponent, D=exponent)
+        rows.append(row)
     return rows
 
 
@@ -511,7 +571,7 @@ def run_estimation(pset, plate: rre.Plate, observations: Sequence[rft.Observatio
              "nu_mode": nu_mode, "reference_nu": float(nu), "degree": int(degree), "nu_range": [NU_LOW, NU_HIGH, NU_STEP],
              "solves": sweep.solves, "profile": [slim(p) for p in points], "minima": [slim(m) for m in minima],
              "best": slim(best), "identifiability": rank, "rows": frequency_rows(observations, best, reference),
-             "sensitivity": sensitivity(plate, observations, best, nu, degree),
+             "sensitivity": sensitivity(plate, observations, best, nu, degree, sweep.tracker.reference),
              "correspondence": {"kind": rre.SHAPE_REVIEWED if shapes is not None else rre.RANK_HYPOTHESIS,
                                 "statement": ("Each record is compared with the Ritz mode that has its fixed rank at the "
                                               f"reference nu = {nu:g}, followed by Ritz shape over nu. "
@@ -574,6 +634,16 @@ def block_from_export(document: Mapping) -> dict:
                 table["rows"], table["contradicting"], table["uncertain"], table["holdout_not_agreeing"]
         for row in block["rows"]:
             row["record"], row["role"], row["ln_after"]
+        for row in block["sensitivity"]:  # a saved row without a number is NOT_ASSESSED, whatever the file calls it
+            row["input"], row["method"], row["density"]
+            assessed = isinstance(row.get("E"), (int, float)) and isinstance(row.get("D"), (int, float))
+            row["status"] = ASSESSED if assessed and row.get("status", ASSESSED) == ASSESSED else NOT_ASSESSED
+            if row["status"] == NOT_ASSESSED:
+                row["E"], row["D"] = None, None
+                row["reason"] = str(row.get("reason") or "no value was saved for this input")
+            row.setdefault("reason", "")
+            row.setdefault("holdout_flags", [])
+            row.setdefault("reference_ranks_moved", {})
         block["assumptions"], block["validity"] = list(ASSUMPTIONS), VALIDITY_TEXT
         return complete(block)
     except rft.TuningRefused:
@@ -582,7 +652,7 @@ def block_from_export(document: Mapping) -> dict:
         raise rft.TuningRefused(f"The isotropic plate part is damaged ({type(error).__name__}: {error}).") from None
 
 
-__all__ = ["ASSUMPTIONS", "CONDITIONAL_ESTIMATE", "DIAGNOSTIC_ONLY", "EXPORT_KEY", "LABEL", "NU_ESTIMATED", "NU_FIXED",
+__all__ = ["ASSESSED", "ASSUMPTIONS", "NOT_ASSESSED", "changed_point", "sensitivity", "CONDITIONAL_ESTIMATE", "DIAGNOSTIC_ONLY", "EXPORT_KEY", "LABEL", "NU_ESTIMATED", "NU_FIXED",
            "NU_HELD", "NU_HIGH", "NU_LOW", "NU_MODES", "NU_NOT_RESOLVED", "NU_RESOLVED", "NU_STEP", "SCHEMA", "Sweep",
            "block_from_export", "check_request", "complete", "export_document", "flexural_rigidity", "identifiability",
            "isotropic_plate", "local_minima", "plate_problems", "point", "profile", "resolution", "run_estimation",

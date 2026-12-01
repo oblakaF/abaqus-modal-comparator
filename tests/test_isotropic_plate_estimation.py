@@ -346,6 +346,125 @@ class ShapeAndSensitivityTests(_Solved):
         self.assertAlmostEqual(measured, rows["length"]["E"], places=2)
 
 
+class SensitivityBranchTests(AbaqusForbiddenMixin, unittest.TestCase):
+    """ISOTROPIC-PLATE-SENSITIVITY-FIX-01: the dimensional sensitivity is computed on the reference branches of the
+    result, recognised again by Ritz shape on the changed plate; never on whatever mode has the old rank there."""
+
+    @classmethod
+    def setUpClass(cls):
+        # modes 7 and 8 are 0.2 % apart and change their order with 1 % of a dimension; record 7 is FIT, record 8 HOLDOUT
+        cls.crossing = case((300.0, 250.0), 4.21e4, REFERENCE_NU, holdout=(8, 10), by_shape=False)
+        cls.crossing_block = estimate(cls.crossing, sip.NU_FIXED, REFERENCE_NU, shapes=False)
+        cls.square = case((250.0, 250.0), 4.21e4, REFERENCE_NU, by_shape=False)  # degenerate pairs
+        cls.square_block = estimate(cls.square, sip.NU_FIXED, REFERENCE_NU, shapes=False)
+
+    def blind(self, c, attribute) -> float:
+        """What reusing the frequency ranks on the changed plate would give (the defect this task removes)."""
+        values = []
+        for factor in (0.99, 1.01):
+            changed = support.plate_of(300.0, 250.0, spe.NEUTRAL_REFERENCE, nu12=REFERENCE_NU)
+            changed = type(changed)(**{**{k: getattr(changed, k) for k in changed.__dataclass_fields__},
+                                       attribute: getattr(changed, attribute) * factor})
+            sweep = sip.Sweep(changed, REFERENCE_NU, 10, 14, [o.surrogate_rank for o in c["observations"] if o.role == rft.FIT])
+            values.append(sip.point(sweep, c["observations"], REFERENCE_NU)["E"])
+        return math.log(values[1] / values[0]) / math.log(1.01 / 0.99)
+
+    def test_a_reference_mode_crossing_under_a_changed_dimension_is_followed_by_shape(self):
+        rows = {row["input"]: row for row in self.crossing_block["sensitivity"]}
+        length, width = rows["length"], rows["width"]
+        self.assertEqual((length["status"], width["status"]), (sip.ASSESSED, sip.ASSESSED))
+        self.assertEqual(length["reference_ranks_moved"], {"1.01": {7: [7, 8], 8: [8, 7]}})  # on the longer plate
+        self.assertEqual(width["reference_ranks_moved"], {"0.99": {7: [7, 8], 8: [8, 7]}})  # and on the narrower one
+        # an exact law of the plate at a fixed aspect and mass: D ~ a^2, so the two exponents add up to 2
+        self.assertAlmostEqual(length["E"] + width["E"], 2.0, places=4)
+        blind_length, blind_width = self.blind(self.crossing, "length_mm"), self.blind(self.crossing, "width_mm")
+        # the ranks reused blindly read FIT record 7 on the mode of HOLDOUT record 8 and give another number
+        # (two FIT records exchanged would not show: a mean of logarithms does not see a permutation of its terms)
+        self.assertGreater(abs(blind_length - length["E"]), 0.01)
+        self.assertGreater(abs(blind_length + blind_width - 2.0), 2.0e-4)  # and numbers that do not keep that law
+        self.assertEqual(length["holdout_flags"], [])
+        self.assertAlmostEqual(self.crossing_block["best"]["E"] / self.crossing["E"], 1.0, places=10)  # the estimate itself
+
+    def test_the_carried_exponent_is_the_slope_of_the_exact_estimate(self):
+        """Independent of the code under test: the plate really made 1 % longer and narrower, measured there, estimated."""
+        c = self.crossing
+        truth = {}
+        for factor in (0.99, 1.01):
+            longer = case((300.0 * factor, 250.0), 4.21e4, REFERENCE_NU, by_shape=False)
+            # the frequencies measured on the nominal plate, read on a plate entered 1 % longer: by shape, the modes are
+            # those of the nominal plate, whose ranks on the changed plate come from the nominal reference shapes
+            reference = sip.Sweep(c["plate"], REFERENCE_NU, 10, 14, [1, 2, 3, 4, 5, 6, 7, 9]).tracker.reference
+            truth[factor] = sip.changed_point(reference, c["plate"], longer["plate"], c["observations"], REFERENCE_NU,
+                                              REFERENCE_NU, 14)["E"]
+        slope = math.log(truth[1.01] / truth[0.99]) / math.log(1.01 / 0.99)
+        self.assertAlmostEqual(slope, {row["input"]: row for row in self.crossing_block["sensitivity"]}["length"]["E"], places=9)
+        self.assertAlmostEqual(truth[1.01] / truth[0.99], (1.01 / 0.99) ** slope, places=9)
+
+    def test_lost_fit_branches_are_not_assessed_and_say_why(self):
+        block = self.square_block
+        self.assertAlmostEqual(block["best"]["E"] / self.square["E"], 1.0, places=10)  # the nominal estimate is untouched
+        rows = {row["input"]: row for row in block["sensitivity"]}
+        for name in ("length", "width"):
+            row = rows[name]
+            self.assertEqual(row["status"], sip.NOT_ASSESSED)
+            self.assertIsNone(row["E"])
+            self.assertIsNone(row["D"])
+            self.assertIn("is not recognised on the changed plate", row["reason"])
+            self.assertIn("not compared with whatever mode has its old rank", row["reason"])
+        self.assertEqual((rows["thickness"]["status"], rows["thickness"]["E"], rows["mass"]["E"]), (sip.ASSESSED, -3.0, 1.0))
+        from new_gui import research_tuning_model as rm
+
+        shown = {cells[0]: cells for cells in rm.isotropic_sensitivity_rows(block)}
+        self.assertEqual(shown["length"][1:3], ("NOT_ASSESSED", "NOT_ASSESSED"))
+        self.assertIn("No number is given in its place", shown["length"][4])
+        self.assertIn("NOT_ASSESSED", rm.isotropic_summary_text(block))
+
+    def test_a_lost_holdout_branch_is_flagged_and_the_exponent_is_still_assessed(self):
+        """The mixing pair of the square plate (records 6 and 7) as HOLDOUT: E does not rest on them."""
+        c = self.square
+        observations = [rft.Observation(o.record, o.hz, rft.HOLDOUT if o.record in (6, 7) else rft.FIT, o.surrogate_rank)
+                        for o in c["observations"]]
+        block = estimate(c, sip.NU_FIXED, REFERENCE_NU, shapes=False, observations=observations)
+        rows = {row["input"]: row for row in block["sensitivity"]}
+        for name in ("length", "width"):
+            self.assertEqual(rows[name]["status"], sip.ASSESSED, rows[name])
+            self.assertTrue(rows[name]["holdout_flags"])
+            self.assertIn("HOLDOUT branch(es) not recognised on the changed plate", rows[name]["holdout_flags"][0])
+        self.assertAlmostEqual(rows["length"]["E"] + rows["width"]["E"], 2.0, places=4)
+        from new_gui import research_tuning_model as rm
+
+        self.assertIn("HOLDOUT FLAG", {cells[0]: cells for cells in rm.isotropic_sensitivity_rows(block)}["length"][4])
+
+    def test_an_ordinary_plate_is_assessed_as_before(self):
+        c = case((300.0, 200.0), 4.21e4, 0.31)
+        block = estimate(c, sip.NU_FIXED, 0.31, shapes=False)
+        rows = {row["input"]: row for row in block["sensitivity"]}
+        for name in ("length", "width"):
+            self.assertEqual((rows[name]["status"], rows[name]["reference_ranks_moved"], rows[name]["holdout_flags"]),
+                             (sip.ASSESSED, {}, []))
+        self.assertAlmostEqual(rows["length"]["E"], 1.254, places=3)  # the values of the route before this task
+        self.assertAlmostEqual(rows["width"]["E"], 0.746, places=3)
+
+    def test_export_and_reopen_keep_what_was_not_assessed(self):
+        for block in (self.square_block, self.crossing_block):
+            saved = json.loads(json.dumps(sip.export_document(block)))
+            opened = sip.block_from_export(saved)
+            self.assertEqual(json.loads(json.dumps(opened["sensitivity"])), json.loads(json.dumps(block["sensitivity"])))
+        saved = json.loads(json.dumps(sip.export_document(self.square_block)))
+        for row in saved[sip.EXPORT_KEY]["sensitivity"]:
+            row["status"] = sip.ASSESSED  # a file calls a missing number assessed
+        opened = sip.block_from_export(saved)
+        rows = {row["input"]: row for row in opened["sensitivity"]}
+        self.assertEqual(rows["length"]["status"], sip.NOT_ASSESSED)
+        self.assertTrue(rows["length"]["reason"])
+        earlier = json.loads(json.dumps(sip.export_document(self.crossing_block)))
+        for row in earlier[sip.EXPORT_KEY]["sensitivity"]:  # a file of the version before this task: numbers only
+            for key in ("status", "reason", "holdout_flags", "reference_ranks_moved"):
+                row.pop(key)
+        rows = {row["input"]: row for row in sip.block_from_export(earlier)["sensitivity"]}
+        self.assertEqual((rows["length"]["status"], rows["length"]["holdout_flags"]), (sip.ASSESSED, []))
+
+
 class SavedResultTests(_Solved):
     def saved(self) -> dict:
         return json.loads(json.dumps(sip.export_document(self.crossed_block)))
