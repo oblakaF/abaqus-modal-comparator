@@ -4,5 +4,11 @@
 # Python 3.11 or older (500 emits: the reference count of True falls by 500), which ends a long run with "Fatal Python
 # error: bool_dealloc". 6.8 to 6.11 do not, Windows does not, and from Python 3.12 on True cannot be deallocated. Measured
 # by tests/ci_bool_refcount_probe.py; that probe also guards the CI against the defect coming back.
-PySide6-Essentials>=6.8,<7; sys_platform != "linux" or python_version >= "3.12"
+# WINDOWS-QT-RUNTIME-COMPATIBILITY-01: on Windows with Python 3.14.6, PySide6-Essentials / shiboken6 6.12.0 ended the
+# full tests/test_gui_ux_r1.py module with an access violation in about one isolated run in eight (3 of 21: a garbage
+# collection in a worker thread, inside shiboken6). With 6.11.2 and every other package unchanged, 24 isolated runs
+# of that module ended without one. That is statistical evidence, not a proof; Windows is held at the tested pair.
+PySide6-Essentials==6.11.2; sys_platform == "win32"
+shiboken6==6.11.2; sys_platform == "win32"
+PySide6-Essentials>=6.8,<7; sys_platform != "win32" and (sys_platform != "linux" or python_version >= "3.12")
 PySide6-Essentials>=6.8,<7,!=6.12.0; sys_platform == "linux" and python_version < "3.12"
