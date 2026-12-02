@@ -85,6 +85,14 @@ class ReferenceTests(unittest.TestCase):
         np.testing.assert_allclose(reference.solve(LAMINATE_TRUTH, 12).frequencies_hz, direct, rtol=1e-9)
         self.assertEqual(reference.size, pf.REDUCED)
 
+    def test_a_shape_is_drawn_with_its_two_signs(self):
+        (hz, grid), = pf.reference_shapes(POLYMER, POLYMER_TRUTH, 1, points=9)
+        data, width, height = pf.shape_rgb(grid)
+        self.assertEqual((width, height, len(data)), (9, 9, 9 * 9 * 3))
+        self.assertAlmostEqual(float(np.max(np.abs(grid))), 1.0)
+        self.assertLess(float(grid.min()), -0.5)  # the twist of a free plate has both signs
+        self.assertGreater(hz, 0.0)
+
     def test_rigid_body_modes_follow_the_edges(self):
         self.assertEqual([pf.rigid_body_modes(b) for b in ("FFFF", "SFFF", "SFSF", "SSFF", "CFFF", "SSSS")],
                          [3, 1, 0, 0, 0, 0])

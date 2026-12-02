@@ -15,7 +15,6 @@ from __future__ import annotations
 
 from typing import Callable, Optional
 
-import numpy as np
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
@@ -100,17 +99,10 @@ def _number(text: str) -> Optional[float]:
     return float(text) if text else None
 
 
-def shape_image(grid: np.ndarray, width: int = 96) -> QImage:
+def shape_image(grid) -> QImage:
     """One reference mode shape as a small picture: blue and red are the two signs, white the nodal lines."""
-    w = np.clip(np.asarray(grid, dtype=float), -1.0, 1.0)[::-1]  # y upwards
-    rgb = np.empty(w.shape + (3,), dtype=np.uint8)
-    fade = (255.0 * (1.0 - np.abs(w))).astype(np.uint8)
-    rgb[..., 0] = np.where(w > 0, 255, fade)
-    rgb[..., 1] = fade
-    rgb[..., 2] = np.where(w < 0, 255, fade)
-    rgb = np.ascontiguousarray(rgb)
-    image = QImage(rgb.data, rgb.shape[1], rgb.shape[0], 3 * rgb.shape[1], QImage.Format.Format_RGB888).copy()
-    return image
+    data, width, height = pf.shape_rgb(grid)
+    return QImage(data, width, height, 3 * width, QImage.Format.Format_RGB888).copy()
 
 
 class PlateFrequencyPanel(QWidget):

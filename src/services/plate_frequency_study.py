@@ -335,6 +335,18 @@ def reference_shapes(plate: Plate, values: Mapping[str, float], count: int, degr
             for i in range(count)]
 
 
+def shape_rgb(grid) -> tuple:
+    """(bytes, width, height) of one mode shape as an RGB picture, y upwards: red and blue are the two signs,
+    white the nodal lines."""
+    w = np.clip(np.asarray(grid, dtype=float), -1.0, 1.0)[::-1]
+    fade = (255.0 * (1.0 - np.abs(w))).astype(np.uint8)
+    rgb = np.empty(w.shape + (3,), dtype=np.uint8)
+    rgb[..., 0] = np.where(w > 0, 255, fade)
+    rgb[..., 1] = fade
+    rgb[..., 2] = np.where(w < 0, 255, fade)
+    return rgb.tobytes(), int(w.shape[1]), int(w.shape[0])
+
+
 # ----------------------------------------------------------------------------- records and the declaration
 
 @dataclass(frozen=True)
@@ -853,4 +865,4 @@ __all__ = ["Assignment", "DEGREE", "FIT", "HOLDOUT", "ISOTROPIC", "MODELS", "ORT
            "SIGMA_DEFAULT", "StudyRefused", "UNASSIGNED", "declaration_problems", "diagnose", "estimate",
            "export_report", "identifiability", "markdown_report", "plate_problems", "read_modal_file",
            "records_from_preview", "reference_frequencies", "reference_shapes", "release_material_values", "rigid_body_modes",
-           "sensitivities", "study_kind", "synthetic_records", "term_rows"]
+           "sensitivities", "shape_rgb", "study_kind", "synthetic_records", "term_rows"]
