@@ -60,6 +60,7 @@ from new_gui.materials_panel import SUBTITLE as MATERIALS_SUBTITLE, MaterialsPan
 from new_gui.generic_plate_panel import GenericPlatePanel, TITLE as GENERIC_TITLE
 from new_gui.physical_review_panel import PhysicalReviewPanel, TITLE as REVIEW_TITLE
 from new_gui.fe_response_panel import FEResponsePanel, TITLE as FE_RESPONSE_TITLE
+from new_gui.plate_frequency_panel import PlateFrequencyPanel, TAB as FREQUENCY_TAB, TITLE as FREQUENCY_TITLE
 from new_gui.plate_study_panel import PlateStudyPanel
 from new_gui.preview_model import FAILED, INSPECT, IDLE, READ, READING, STATE_TEXT, InspectSlot, Outcome, run_read
 from new_gui.preview_panel import PreviewPanel
@@ -427,12 +428,14 @@ class MainWindow(QMainWindow):
         page, layout = self._page("Plate Study", "Research studies of single CFRP plates: A. the current study of "
                                                  "PLATE-300x300x1mm; B. the workbench of a new single plate of any "
                                                  "size; C. the physical readiness review; D. the FE-only response "
-                                                 "of an FE model. No material value.")
+                                                 "of an FE model; E. the frequency-first study of a plate. No "
+                                                 "material value.")
         self.plate = PlateStudyPanel(ask_folder=self._ask_folder, family_root=self._plate_family_root)
         self.workbench = GenericPlatePanel()  # PRIORITY-8: B. New Single Plate — Research Workbench
         # PRIORITY-9: C. Physical Readiness Review (the dossier of PLATE 261027 / M11, or of study B)
         self.review = PhysicalReviewPanel(study_source=lambda: self.workbench.study)
         self.fe_response = FEResponsePanel()  # PRIORITY-10: D. FE Response Workbench (FE-only)
+        self.frequency = PlateFrequencyPanel(ask_folder=self._ask_folder)  # PLATE-FREQUENCY-01: E. Frequency First
         self.plate_tabs = QTabWidget()
         self.plate_tabs.setObjectName("plateTabs")
         self.plate_tabs.setDocumentMode(True)
@@ -442,7 +445,9 @@ class MainWindow(QMainWindow):
         self.plate_tabs.addTab(self.fe_response, "D. FE Response")
         self.plate_tabs.setTabToolTip(1, GENERIC_TITLE)
         self.plate_tabs.setTabToolTip(2, REVIEW_TITLE)
+        self.plate_tabs.addTab(self.frequency, FREQUENCY_TAB)
         self.plate_tabs.setTabToolTip(3, FE_RESPONSE_TITLE)
+        self.plate_tabs.setTabToolTip(4, FREQUENCY_TITLE)
         self.plate_tabs.currentChanged.connect(self._plate_tab_shown)
         layout.addWidget(self.plate_tabs)
         layout.addStretch(1)
@@ -715,6 +720,7 @@ class MainWindow(QMainWindow):
         self.workbench.set_inputs(inputs[0], identities["fe"], inputs[1], identities["experimental"], inputs[2])
         self.review.set_inputs(inputs[0], identities["fe"], inputs[1], identities["experimental"], inputs[2])
         self.fe_response.set_inputs(inputs[0], identities["fe"], inputs[1], identities["experimental"], inputs[2])
+        self.frequency.set_inputs(inputs[0], identities["fe"], inputs[1], identities["experimental"], inputs[2])
         self.research.set_workspace(identities["experimental"], identities["fe"],  # SHA-256 link only
                                     self._research_context(*inputs))
         self._registration_changed()

@@ -1,0 +1,52 @@
+[
+ {
+  "file": "300by300_plate_only_1mm_ROTATED_Polytec_261027.unv",
+  "sha256": "76db80aed1b4ba7062c0bf914cae85b55ea2665d80cb643c8cd54ba6c8bedc4d",
+  "kind": "DATASET_55_MODAL_SETS",
+  "kind_text": "fitted modal sets (dataset 55)",
+  "dataset_types": [
+   55,
+   82,
+   151,
+   164,
+   2411
+  ],
+  "sets": [
+   {
+    "title": "Polymax_bravo (polymax-bravo) — 11 records",
+    "records": 11,
+    "curve_fitted": 11,
+    "not_fitted_modes": [],
+    "frequencies_hz": {
+     "1": 18.630677638337268,
+     "2": 54.619270835105915,
+     "3": 63.49502370145474,
+     "4": 66.84666764802697,
+     "5": 74.21490489340934,
+     "6": 112.26550953287659,
+     "7": 145.93569267362562,
+     "8": 157.85082748820037,
+     "9": 169.18488760554658,
+     "10": 180.1363392396999,
+     "11": 191.60186134004002
+    },
+    "labels": [
+     "curve-fitted experimental mode (dataset 55, modal set Polymax_bravo) — dataset 55 record 34 (physical, importer)",
+     "curve-fitted experimental mode (dataset 55, modal set Polymax_bravo) — dataset 55 record 35 (physical, importer)",
+     "curve-fitted experimental mode (dataset 55, modal set Polymax_bravo) — dataset 55 record 36 (physical, importer)",
+     "curve-fitted experimental mode (dataset 55, modal set Polymax_bravo) — dataset 55 record 37 (physical, importer)",
+     "curve-fitted experimental mode (dataset 55, modal set Polymax_bravo) — dataset 55 record 38 (physical, importer)",
+     "curve-fitted experimental mode (dataset 55, modal set Polymax_bravo) — dataset 55 record 39 (physical, importer)",
+     "curve-fitted experimental mode (dataset 55, modal set Polymax_bravo) — dataset 55 record 40 (physical, importer)",
+     "curve-fitted experimental mode (dataset 55, modal set Polymax_bravo) — dataset 55 record 41 (physical, importer)",
+     "curve-fitted experimental mode (dataset 55, modal set Polymax_bravo) — dataset 55 record 42 (physical, importer)",
+     "curve-fitted experimental mode (dataset 55, modal set Polymax_bravo) — dataset 55 record 43 (physical, importer)",
+     "curve-fitted experimental mode (dataset 55, modal set Polymax_bravo) — dataset 55 record 44 (physical, importer)"
+    ],
+    "within_3_percent": [],
+    "study_kind": "PHYSICAL"
+   }
+  ],
+  "note": "READ-ONLY import and frequency listing. No plate, no reference model and no fit: a physical frequency fit is blocked (PHYSICAL_FREQUENCY_FIT_BLOCKED)."
+ }
+]

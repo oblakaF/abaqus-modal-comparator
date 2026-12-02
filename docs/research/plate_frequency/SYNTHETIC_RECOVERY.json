@@ -1,0 +1,331 @@
+[
+ {
+  "case": "isotropic free plate 300 × 200 × 2 mm",
+  "labels": [
+   "NUMERICAL_RESEARCH_CANDIDATE",
+   "NOT_A_RELEASE_VALUE",
+   "NOT_A_MATERIAL_PROPERTY",
+   "RESEARCH_ONLY",
+   "FREQUENCY_ONLY — no mode shape is compared",
+   "SYNTHETIC_DEMONSTRATION — NOT A PHYSICAL EXPERIMENT"
+  ],
+  "status": "CONVERGED",
+  "start_mpa": {
+   "E": 3000.0
+  },
+  "truth_mpa": {
+   "E": 4210.0
+  },
+  "candidate_mpa": {
+   "E": 4209.999857501534
+  },
+  "error_percent": {
+   "E": -3.384761659841473e-06
+  },
+  "conditional_sd_ln": {
+   "E": 0.0026832815730002163
+  },
+  "rank": "FULL_RANK",
+  "consistency": {
+   "fit_terms": 5,
+   "degrees_of_freedom": 4,
+   "rms_fit_percent": 1.692380351415052e-06,
+   "reduced_chi_square": 3.9779878525774096e-11,
+   "largest_residual_sigma": 5.641273522390596e-06,
+   "state": "WITHIN_DECLARED_SIGMA"
+  },
+  "evaluations": 8,
+  "rounds": 2,
+  "terms": [
+   {
+    "term": "EXP1 ↔ FE1",
+    "role": "FIT",
+    "f_exp_hz": 26.933258208171328,
+    "f_initial_hz": 22.73570754158688,
+    "f_model_hz": 26.93325775235846,
+    "difference_percent": -1.692379225648466e-06,
+    "sensitivity": {
+     "E": 0.4999999999997977
+    }
+   },
+   {
+    "term": "EXP2 ↔ FE2",
+    "role": "FIT",
+    "f_exp_hz": 28.80198570717028,
+    "f_initial_hz": 24.313193695090693,
+    "f_model_hz": 28.80198521973099,
+    "difference_percent": -1.692380846574082e-06,
+    "sensitivity": {
+     "E": 0.49999999999980904
+    }
+   },
+   {
+    "term": "EXP3 ↔ FE3",
+    "role": "FIT",
+    "f_exp_hz": 62.20008146078668,
+    "f_initial_hz": 52.506193280632644,
+    "f_model_hz": 62.20008040812581,
+    "difference_percent": -1.6923786039235722e-06,
+    "sensitivity": {
+     "E": 0.4999999999999726
+    }
+   },
+   {
+    "term": "EXP4 ↔ FE4",
+    "role": "FIT",
+    "f_exp_hz": 67.2996371290146,
+    "f_initial_hz": 56.810982748312064,
+    "f_model_hz": 67.29963599004816,
+    "difference_percent": -1.6923812462543708e-06,
+    "sensitivity": {
+     "E": 0.49999999999998845
+    }
+   },
+   {
+    "term": "EXP5 ↔ FE5",
+    "role": "FIT",
+    "f_exp_hz": 77.51468581278922,
+    "f_initial_hz": 65.43401519400994,
+    "f_model_hz": 77.51468450094478,
+    "difference_percent": -1.6923818124681134e-06,
+    "sensitivity": {
+     "E": 0.4999999999999958
+    }
+   },
+   {
+    "term": "EXP6 ↔ FE6",
+    "role": "HOLDOUT",
+    "f_exp_hz": 90.4107182754847,
+    "f_initial_hz": 76.32019986028591,
+    "f_model_hz": 90.4107167453899,
+    "difference_percent": -1.6923820789216393e-06,
+    "sensitivity": {
+     "E": 0.49999999999998423
+    }
+   },
+   {
+    "term": "EXP7 ↔ FE7",
+    "role": "HOLDOUT",
+    "f_exp_hz": 115.36840682376464,
+    "f_initial_hz": 97.38823044767393,
+    "f_model_hz": 115.36840487129109,
+    "difference_percent": -1.692381479401206e-06,
+    "sensitivity": {
+     "E": 0.5000000000000073
+    }
+   }
+  ],
+  "unassigned_records": [
+   8
+  ]
+ },
+ {
+  "case": "balanced orthotropic free plate 420 × 260 × 3.2 mm",
+  "labels": [
+   "NUMERICAL_RESEARCH_CANDIDATE",
+   "NOT_A_RELEASE_VALUE",
+   "NOT_A_MATERIAL_PROPERTY",
+   "RESEARCH_ONLY",
+   "FREQUENCY_ONLY — no mode shape is compared",
+   "SYNTHETIC_DEMONSTRATION — NOT A PHYSICAL EXPERIMENT"
+  ],
+  "status": "CONVERGED",
+  "start_mpa": {
+   "E_in_plane": 40000.0,
+   "G12": 6000.0
+  },
+  "truth_mpa": {
+   "E_in_plane": 52000.0,
+   "G12": 4300.0
+  },
+  "candidate_mpa": {
+   "E_in_plane": 52000.003096584755,
+   "G12": 4299.9981904931665
+  },
+  "error_percent": {
+   "E_in_plane": 5.954970672128468e-06,
+   "G12": -4.208155426344007e-05
+  },
+  "conditional_sd_ln": {
+   "E_in_plane": 0.004039085017908064,
+   "G12": 0.005681976054035487
+  },
+  "rank": "FULL_RANK",
+  "consistency": {
+   "fit_terms": 4,
+   "degrees_of_freedom": 2,
+   "rms_fit_percent": 1.111213910229827e-05,
+   "reduced_chi_square": 2.7439918984183607e-09,
+   "largest_residual_sigma": 6.712919894032628e-05,
+   "state": "WITHIN_DECLARED_SIGMA"
+  },
+  "evaluations": 19,
+  "rounds": 3,
+  "terms": [
+   {
+    "term": "EXP1 ↔ FE1",
+    "role": "FIT",
+    "f_exp_hz": 52.52750351845319,
+    "f_initial_hz": 61.25354382572599,
+    "f_model_hz": 52.52749294006654,
+    "difference_percent": -2.013875768369644e-05,
+    "sensitivity": {
+     "E_in_plane": 0.018777369609347103,
+     "G12": 0.48122263039020763
+    }
+   },
+   {
+    "term": "EXP2 ↔ FE2",
+    "role": "FIT",
+    "f_exp_hz": 108.17028511051848,
+    "f_initial_hz": 94.87579086162906,
+    "f_model_hz": 108.17028832768531,
+    "difference_percent": 2.9741687779250015e-06,
+    "sensitivity": {
+     "E_in_plane": 0.49993062854519443,
+     "G12": 6.937145478602073e-05
+    }
+   },
+   {
+    "term": "EXP3 ↔ FE3",
+    "role": "FIT",
+    "f_exp_hz": 152.0920324813004,
+    "f_initial_hz": 156.5079559743034,
+    "f_model_hz": 152.09201969680817,
+    "difference_percent": -8.405760665297635e-06,
+    "sensitivity": {
+     "E_in_plane": 0.2630294040850468,
+     "G12": 0.23697059591499584
+    }
+   },
+   {
+    "term": "EXP4 ↔ FE4",
+    "role": "FIT",
+    "f_exp_hz": 282.5216397396681,
+    "f_initial_hz": 247.79638731558117,
+    "f_model_hz": 282.52164814268247,
+    "difference_percent": 2.974290524981882e-06,
+    "sensitivity": {
+     "E_in_plane": 0.49993352899634635,
+     "G12": 6.647100367785902e-05
+    }
+   },
+   {
+    "term": "EXP7 ↔ FE7",
+    "role": "HOLDOUT",
+    "f_exp_hz": 337.9038345290161,
+    "f_initial_hz": 320.2475942885948,
+    "f_model_hz": 337.90382746314805,
+    "difference_percent": -2.0910884468428037e-06,
+    "sensitivity": {
+     "E_in_plane": 0.39448505044555965,
+     "G12": 0.10551494955445567
+    }
+   }
+  ],
+  "unassigned_records": [
+   5,
+   6,
+   8
+  ]
+ },
+ {
+  "case": "balanced orthotropic simply supported plate 500 × 350 × 4 mm",
+  "labels": [
+   "NUMERICAL_RESEARCH_CANDIDATE",
+   "NOT_A_RELEASE_VALUE",
+   "NOT_A_MATERIAL_PROPERTY",
+   "RESEARCH_ONLY",
+   "FREQUENCY_ONLY — no mode shape is compared",
+   "SYNTHETIC_DEMONSTRATION — NOT A PHYSICAL EXPERIMENT"
+  ],
+  "status": "CONVERGED",
+  "start_mpa": {
+   "E_in_plane": 25000.0,
+   "G12": 12000.0
+  },
+  "truth_mpa": {
+   "E_in_plane": 61000.0,
+   "G12": 5200.0
+  },
+  "candidate_mpa": {
+   "E_in_plane": 61000.0042063539,
+   "G12": 5200.031847087068
+  },
+  "error_percent": {
+   "E_in_plane": 6.895662130190772e-06,
+   "G12": 0.0006124439820842653
+  },
+  "conditional_sd_ln": {
+   "E_in_plane": 0.00936899870274399,
+   "G12": 0.09009138224113275
+  },
+  "rank": "FULL_RANK",
+  "consistency": {
+   "fit_terms": 3,
+   "degrees_of_freedom": 1,
+   "rms_fit_percent": 3.196062173159734e-05,
+   "reduced_chi_square": 3.404937804900842e-08,
+   "largest_residual_sigma": 0.0001478121562925594,
+   "state": "WITHIN_DECLARED_SIGMA"
+  },
+  "evaluations": 16,
+  "rounds": 2,
+  "terms": [
+   {
+    "term": "EXP1 ↔ FE1",
+    "role": "FIT",
+    "f_exp_hz": 113.53725339781225,
+    "f_initial_hz": 89.54863979804779,
+    "f_model_hz": 113.53729575512762,
+    "difference_percent": 3.730697555326401e-05,
+    "sensitivity": {
+     "E_in_plane": 0.4440848360864134,
+     "G12": 0.05591516391358636
+    }
+   },
+   {
+    "term": "EXP2 ↔ FE2",
+    "role": "FIT",
+    "f_exp_hz": 224.79153998278065,
+    "f_initial_hz": 177.9130423699776,
+    "f_model_hz": 224.79162539955394,
+    "difference_percent": 3.799821528538416e-05,
+    "sensitivity": {
+     "E_in_plane": 0.4429433288077296,
+     "G12": 0.057056671192283206
+    }
+   },
+   {
+    "term": "EXP3 ↔ FE3",
+    "role": "FIT",
+    "f_exp_hz": 386.66480154225627,
+    "f_initial_hz": 268.7340356512667,
+    "f_model_hz": 386.6648600259106,
+    "difference_percent": 1.5125155972128823e-05,
+    "sensitivity": {
+     "E_in_plane": 0.4807159932468573,
+     "G12": 0.019284006753154035
+    }
+   },
+   {
+    "term": "EXP6 ↔ FE6",
+    "role": "HOLDOUT",
+    "f_exp_hz": 619.8521745341063,
+    "f_initial_hz": 505.92253930358015,
+    "f_model_hz": 619.8524493992267,
+    "difference_percent": 4.4343656702139356e-05,
+    "sensitivity": {
+     "E_in_plane": 0.43246443278588526,
+     "G12": 0.06753556721411684
+    }
+   }
+  ],
+  "unassigned_records": [
+   4,
+   5,
+   7,
+   8
+  ]
+ }
+]
