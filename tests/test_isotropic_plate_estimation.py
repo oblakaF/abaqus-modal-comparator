@@ -652,6 +652,10 @@ class PageTests(AbaqusForbiddenMixin, unittest.TestCase):
         self.assertEqual(panel.workflow, rm.WORKFLOW_ORTHOTROPIC)
         self.assertFalse(panel.iso_run_button.isVisible())
         panel.set_workflow(rm.WORKFLOW_ISOTROPIC)
+        # THIN-PLATE-QUICK-ESTIMATION-01: the isotropic type opens with the quick form; this is the detailed workflow
+        self.assertEqual(panel.iso_view, rm.ISO_VIEW_QUICK)
+        self.assertFalse(panel.iso_run_button.isVisible())
+        panel.set_isotropic_view(rm.ISO_VIEW_DETAILED)
         self.assertTrue(panel.iso_run_button.isVisible())
         self.assertFalse(panel.run_button.isVisible())  # one primary action per sample type
         self.assertTrue(panel.standalone and panel.reg_fields["length"].text() == "300")

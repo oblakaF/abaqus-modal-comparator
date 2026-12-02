@@ -100,7 +100,8 @@ class SampleTypeTests(_Page):
         window, panel = self.window()
         self.assertEqual(panel.workflow, rm.WORKFLOW_ORTHOTROPIC)
         self.assertEqual([text for _key, text in rm.WORKFLOW_CHOICES][:3], ["Orthotropic plate", "Isotropic plate", "Cantilever beam"])
-        shown = {rm.WORKFLOW_ORTHOTROPIC: {"plate", "setup", "results"}, rm.WORKFLOW_ISOTROPIC: {"plate", "setup", "isotropic"},
+        # THIN-PLATE-QUICK-ESTIMATION-01: the isotropic type opens with its quick form, which stands in for section 2
+        shown = {rm.WORKFLOW_ORTHOTROPIC: {"plate", "setup", "results"}, rm.WORKFLOW_ISOTROPIC: {"plate", "isotropic"},
                  rm.WORKFLOW_BEAM: {"beam"}, rm.WORKFLOW_FE: {"fe", "setup", "results"}}
         for name, groups in shown.items():
             panel.set_workflow(name)
@@ -108,6 +109,11 @@ class SampleTypeTests(_Page):
             self.assertEqual({key for key, group in panel._groups.items() if group.isVisible()}, groups, name)
             self.assertEqual(panel.workflow_choice.value(), name)
             self.assertEqual(panel.workflow_note.text(), rm.WORKFLOW_TEXT[name])
+        panel.set_workflow(rm.WORKFLOW_ISOTROPIC)
+        panel.set_isotropic_view(rm.ISO_VIEW_DETAILED)
+        self.app.processEvents()
+        self.assertEqual({key for key, group in panel._groups.items() if group.isVisible()}, {"plate", "setup", "isotropic"})
+        panel.set_isotropic_view(rm.ISO_VIEW_QUICK)
         with self.assertRaises(ValueError):
             panel.set_workflow("SOMETHING_ELSE")
         # the label of the FE input route is not shown over a plate or a beam
@@ -145,6 +151,15 @@ class SampleTypeTests(_Page):
             self.assertFalse(widget.isVisible())
         panel.set_workflow(rm.WORKFLOW_ISOTROPIC)
         self.app.processEvents()
+        # THIN-PLATE-QUICK-ESTIMATION-01: the quick form has one primary action of its own; the detailed controls follow
+        for widget in (panel.quick_run_button, panel.iso_open_button, panel.quick_area):
+            self.assertTrue(widget.isVisible())
+        for widget in (panel.iso_run_button, panel.run_button, panel.iso_mode, panel.declared):
+            self.assertFalse(widget.isVisible())
+        self.assertEqual(panel.quick_run_button.property("kind"), "primary")
+        panel.set_isotropic_view(rm.ISO_VIEW_DETAILED)
+        self.app.processEvents()
+        self.assertFalse(panel.quick_run_button.isVisible())
         for widget in (panel.iso_run_button, panel.iso_mode, panel.iso_open_button, panel.declared, panel.degree,
                        panel.reg_fields["nu12"], panel.reg_fixed, panel.points_button, panel.cancel_button):
             self.assertTrue(widget.isVisible())

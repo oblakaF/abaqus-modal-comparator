@@ -386,10 +386,11 @@ class ResearchTuningPanel(QWidget):
     def _apply_workflow(self) -> None:
         now = self.workflow
         plate, iso = now in (rm.WORKFLOW_ORTHOTROPIC, rm.WORKFLOW_ISOTROPIC), now == rm.WORKFLOW_ISOTROPIC
+        quick = self.quick_shown()  # THIN-PLATE-QUICK-ESTIMATION-01: the quick form stands in for the form and section 2
         self.workflow_note.setText(rm.WORKFLOW_TEXT[now])
         for name, shown in (("fe", now == rm.WORKFLOW_FE), ("plate", plate), ("beam", now == rm.WORKFLOW_BEAM),
-                            ("setup", now != rm.WORKFLOW_BEAM), ("results", now in (rm.WORKFLOW_FE, rm.WORKFLOW_ORTHOTROPIC)),
-                            ("isotropic", iso)):
+                            ("setup", now != rm.WORKFLOW_BEAM and not quick),
+                            ("results", now in (rm.WORKFLOW_FE, rm.WORKFLOW_ORTHOTROPIC)), ("isotropic", iso)):
             self._groups[name].setVisible(shown)
         for widget in self._orthotropic_setup:
             widget.setVisible(not iso)
@@ -399,7 +400,13 @@ class ResearchTuningPanel(QWidget):
         self.iso_open_button.setVisible(iso)
         self.plate_open_button.setVisible(now == rm.WORKFLOW_ORTHOTROPIC)
         self.standalone_title.setText(rm.ISO_CARD_TITLE if iso else rm.STANDALONE_TITLE)
-        self.standalone_intro.setText(rm.ISO_NOTE if iso else rm.STANDALONE_INTRO)
+        self.standalone_intro.setText(rm.QUICK_NOTE if quick else rm.ISO_NOTE if iso else rm.STANDALONE_INTRO)
+        self.iso_view_choice.setVisible(iso)
+        self.quick_area.setVisible(quick)
+        self.iso_card_title.setText("2. Result: isotropic plate" if quick else "3. Result: isotropic plate")
+        if self.standalone:  # the plate form of the detailed workflows is not shown with the quick form
+            self.registered_form.setVisible(self.registered is not None and not quick)
+        self._carry_plate_entries()
         self.setup_title.setText("2. Records, roles and settings" if plate else "2. Frequencies and settings")
         for area in getattr(self, "_orthotropic_form", ()):  # the plate form, once it exists
             area.setVisible(not iso)
@@ -1377,6 +1384,13 @@ class ResearchTuningPanel(QWidget):
         inner.addWidget(self.standalone_title)
         self.standalone_intro = Details(rm.STANDALONE_INTRO, "About this estimate and its limits", "Hide")
         inner.addWidget(self.standalone_intro)
+        self.iso_view = rm.ISO_VIEW_QUICK  # THIN-PLATE-QUICK-ESTIMATION-01: what the isotropic sample type opens with
+        self.iso_view_choice = _Choice("isoView", rm.ISO_VIEW_CHOICES, "Isotropic plate workflow", checked=self.iso_view,
+                                       wrap=True)
+        for button in self.iso_view_choice.buttons:  # the chosen option is drawn in a heavier font: room for it
+            button.setMinimumWidth(button.sizeHint().width() + 18)
+        self.iso_view_choice.changed.connect(lambda: self.set_isotropic_view(self.iso_view_choice.value()))
+        inner.addWidget(self.iso_view_choice)
         self.plate_field = QLineEdit()
         self.plate_field.setObjectName("tuningPlateFile")
         self.plate_field.setAccessibleName("Standalone plate: modal file")
@@ -1405,13 +1419,262 @@ class ResearchTuningPanel(QWidget):
         self.standalone_identity_box = self.standalone_identity_fold.inner
         self.standalone_identity_fold.setVisible(False)
         inner.addWidget(self.standalone_identity_fold)
+        inner.addWidget(self._build_quick())
         self.standalone_form_box = inner  # the plate form is moved here while the standalone route is in use
         return card
+
+    # ------------------------------------------------------------------ THIN-PLATE-QUICK-ESTIMATION-01: the quick form
+
+    def _build_quick(self) -> QWidget:
+        """The quick form of the isotropic plate: four measured values, one confirmation, the proposed ranks and roles
+        with their confirmation, and one Calculate. It starts the same estimation as the detailed workflow."""
+        self.quick_area = QWidget()
+        box = QVBoxLayout(self.quick_area)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(8)
+        box.addWidget(_label("Plate", "sectionTitle"))
+        grid = QGridLayout()
+        self.quick_fields = {}
+        for index, (key, caption) in enumerate(rm.QUICK_FIELDS):
+            grid.addWidget(_label(caption), index // 2, 2 * (index % 2))
+            field = QLineEdit()
+            field.setObjectName(f"quick_{key}")
+            field.setAccessibleName(caption)
+            field.setMinimumWidth(70)
+            field.setMaximumWidth(160)
+            field.textChanged.connect(lambda _t: self._quick_changed(values=True))
+            grid.addWidget(field, index // 2, 2 * (index % 2) + 1)
+            self.quick_fields[key] = field
+        for column in (0, 2):
+            grid.setColumnMinimumWidth(column, 110)  # the captions wrap and never ask for a width of their own
+        grid.setColumnStretch(4, 1)
+        box.addLayout(grid)
+        self.quick_statement = _label(rm.QUICK_STATEMENT)
+        self.quick_statement.setObjectName("quickStatement")
+        box.addWidget(self.quick_statement)
+        self.quick_confirm = QCheckBox(rm.QUICK_CONFIRM)  # never ticked by the program
+        self.quick_confirm.setObjectName("quickConfirm")
+        self.quick_confirm.toggled.connect(lambda _on: self._refresh())
+        box.addWidget(self.quick_confirm)
+        box.addWidget(Details(rm.QUICK_CONFIRM_TEXT, "What this confirmation states", "Hide"))
+        self.quick_advanced = Fold("Advanced settings", name="Quick estimation: advanced settings")
+        advanced = QGridLayout()
+        self.quick_nu, self.quick_degree = QLineEdit(f"{rm.QUICK_REFERENCE_NU:g}"), QLineEdit(str(rm.QUICK_DEGREE))
+        for column, (field, name, caption) in enumerate(((self.quick_nu, "quickReferenceNu", "Reference nu (numerical)"),
+                                                         (self.quick_degree, "quickDegree", "Ritz basis degree"))):
+            advanced.addWidget(_label(caption), 0, 2 * column)
+            field.setObjectName(name)
+            field.setAccessibleName(caption)
+            field.setMinimumWidth(60)
+            field.setMaximumWidth(100)
+            field.textChanged.connect(lambda _t: self._quick_changed())
+            advanced.addWidget(field, 0, 2 * column + 1)
+            advanced.setColumnMinimumWidth(2 * column, 130)
+        advanced.setColumnStretch(4, 1)
+        self.quick_advanced.inner.addLayout(advanced)
+        self.quick_advanced.inner.addWidget(_label(rm.QUICK_ADVANCED_TEXT, "hint"))
+        box.addWidget(self.quick_advanced)
+        self.quick_modes = QWidget()  # shown once a modal file was read
+        modes = QVBoxLayout(self.quick_modes)
+        modes.setContentsMargins(0, 0, 0, 0)
+        modes.setSpacing(8)
+        modes.addWidget(_label("Modes: ranks and roles", "sectionTitle"))
+        self.quick_rank_note = _label(rm.QUICK_RANK_NOTE, "warnings")
+        self.quick_rank_note.setObjectName("quickRankNote")
+        modes.addWidget(self.quick_rank_note)
+        modes.addWidget(Details(rm.QUICK_RANK_TEXT, "How ranks and roles are used", "Hide"))
+        self.quick_records_box = QVBoxLayout()
+        modes.addLayout(self.quick_records_box)
+        self.quick_fixed = QCheckBox(rm.QUICK_FIX)  # never ticked by the program
+        self.quick_fixed.setObjectName("quickFixed")
+        self.quick_fixed.toggled.connect(lambda _on: self._refresh())
+        modes.addWidget(self.quick_fixed)
+        self.quick_modes.setVisible(False)
+        box.addWidget(self.quick_modes)
+        self.quick_rank_fields, self.quick_role_combos = {}, {}
+        row = QHBoxLayout()
+        self.quick_run_button = QPushButton(rm.QUICK_RUN)
+        self.quick_run_button.setObjectName("quickCalculate")
+        self.quick_run_button.setProperty("kind", "primary")
+        self.quick_run_button.setMinimumHeight(36)
+        self.quick_run_button.clicked.connect(lambda: self.run_quick())
+        row.addWidget(self.quick_run_button)
+        self.quick_cancel_button = QPushButton("Cancel")
+        self.quick_cancel_button.setObjectName("quickCancel")
+        self.quick_cancel_button.setMinimumHeight(36)
+        self.quick_cancel_button.clicked.connect(lambda: self.cancel())
+        row.addWidget(self.quick_cancel_button)
+        self.quick_progress = QProgressBar()
+        self.quick_progress.setRange(0, 0)
+        self.quick_progress.setTextVisible(False)
+        self.quick_progress.setFixedHeight(10)
+        self.quick_progress.setVisible(False)
+        row.addWidget(self.quick_progress, 1)
+        box.addLayout(row)
+        self.quick_state = _label("")
+        self.quick_state.setObjectName("quickState")
+        box.addWidget(self.quick_state)
+        self.quick_message = _label("", "error")
+        self.quick_message.setObjectName("quickMessage")
+        self.quick_message.setVisible(False)
+        box.addWidget(self.quick_message)
+        return self.quick_area
+
+    def set_isotropic_view(self, name: str) -> None:
+        """Quick estimation or the detailed workflow of the isotropic plate. Only what is shown changes; a value entered
+        in one form is carried to an empty field of the other, and nothing is started."""
+        if name not in dict(rm.ISO_VIEW_CHOICES):
+            raise ValueError(f"Unknown isotropic workflow: {name}")
+        self.iso_view = name
+        if self.iso_view_choice.value() != name:
+            self.iso_view_choice.set_value(name)
+        self._apply_workflow()
+        self._refresh()
+
+    def quick_shown(self) -> bool:
+        return self.workflow == rm.WORKFLOW_ISOTROPIC and self.iso_view == rm.ISO_VIEW_QUICK
+
+    def _carry_plate_entries(self) -> None:
+        """The four plate values, from the form that has them to an empty field of the form that is shown."""
+        if not self.reg_fields or self.workflow != rm.WORKFLOW_ISOTROPIC:
+            return
+        self._carrying = True  # the same value in the other form is not an edit: a shown result stays
+        try:
+            for key, field in self.quick_fields.items():
+                source, target = (self.reg_fields[key], field) if self.quick_shown() else (field, self.reg_fields[key])
+                if source.text().strip() and not target.text().strip():
+                    target.setText(source.text())
+        finally:
+            self._carrying = False
+
+    def set_quick(self, **values) -> None:
+        """Fill the quick form (tests and checks): ``length``, ``width``, ``thickness``, ``mass``, ``reference_nu``,
+        ``degree``, ``ranks`` {record: rank}, ``roles`` {record: role}, ``confirmed``, ``fixed``."""
+        for key, field in self.quick_fields.items():
+            if key in values:
+                field.setText(values[key] if isinstance(values[key], str) else f"{values[key]:g}")
+        for key, field in (("reference_nu", self.quick_nu), ("degree", self.quick_degree)):
+            if key in values:
+                field.setText(str(values[key]))
+        for record, rank in values.get("ranks", {}).items():
+            self.quick_rank_fields[record].setText(str(rank))
+        for record, role in values.get("roles", {}).items():
+            self.quick_role_combos[record].setCurrentIndex(ROLES.index(role))
+        if "confirmed" in values:
+            self.quick_confirm.setChecked(bool(values["confirmed"]))
+        if "fixed" in values:
+            self.quick_fixed.setChecked(bool(values["fixed"]))
+
+    def quick_rows(self) -> dict:
+        """{record: (rank text, role)} as the table shows it now."""
+        return {record: (self.quick_rank_fields[record].text(), combo.currentData())
+                for record, combo in self.quick_role_combos.items()}
+
+    def _show_quick_records(self) -> None:
+        """The records of the standalone plate's file as rows of the quick table. The ranks are the frequency order of
+        the full set and the roles the page's usual proposal: a hypothesis the user confirms or corrects. No record is
+        excluded by the program."""
+        old = self._tables.pop("quick_records", None)
+        if old is not None:
+            old.hide()  # never a stray window
+            old.setParent(None)
+            old.deleteLater()
+        self.quick_rank_fields, self.quick_role_combos = {}, {}
+        for check in (self.quick_confirm, self.quick_fixed):  # a confirmation never outlives the file it was made for
+            check.blockSignals(True)
+            check.setChecked(False)
+            check.blockSignals(False)
+        records = self.registered.records if self.standalone and self.registered is not None else ()
+        self.quick_modes.setVisible(bool(records))
+        if not records:
+            return
+        table = QFrame()
+        table.setObjectName("entryGrid")
+        grid = QGridLayout(table)
+        grid.setContentsMargins(10, 8, 10, 8)
+        grid.setHorizontalSpacing(10)  # the table stays inside a 900 px window with any font
+        grid.setVerticalSpacing(4)
+        for column, (text, width) in enumerate((("Record", 50), ("Frequency (Hz)", 95), ("Plate mode rank", 95), ("Role", 250))):
+            grid.addWidget(_label(text, "gridHead"), 0, column)
+            grid.setColumnMinimumWidth(column, width)
+        grid.setColumnStretch(4, 1)
+        proposed, holdout = rft.default_ranks(records), set(rm.default_holdout(records))
+        for row, (record, hz) in enumerate(records, start=1):
+            grid.addWidget(_label(str(record)), row, 0)
+            grid.addWidget(_label(f"{hz:.4f}"), row, 1)
+            rank = QLineEdit(str(proposed[record]))
+            rank.setObjectName(f"quickRank_{record}")
+            rank.setAccessibleName(f"Record {record}: plate mode rank")
+            rank.setMaximumWidth(80)
+            rank.textChanged.connect(lambda _t: self._quick_changed(correspondence=True))
+            grid.addWidget(rank, row, 2)
+            combo = _RoleChooser(record, "quickRole")
+            combo.setCurrentIndex(ROLES.index(rft.HOLDOUT if record in holdout else rft.FIT))
+            combo.currentIndexChanged.connect(lambda _i: self._quick_changed(correspondence=True))  # after the proposal
+            grid.addWidget(combo, row, 3)
+            self.quick_rank_fields[record], self.quick_role_combos[record] = rank, combo
+        self._tables["quick_records"] = table
+        self.quick_records_box.addWidget(table)
+
+    def _quick_changed(self, values: bool = False, correspondence: bool = False) -> None:
+        """An entry of the quick form was edited. The confirmation that covered it is withdrawn (it was given for other
+        entries), and a live result of other entries is cleared at once."""
+        for changed, check in ((values, self.quick_confirm), (correspondence, self.quick_fixed)):
+            if changed and check.isChecked():
+                check.blockSignals(True)
+                check.setChecked(False)
+                check.blockSignals(False)
+        self._stale_isotropic()
+
+    def run_quick(self) -> bool:
+        """The isotropic estimation of the quick form, in the background: nu estimated on the service's profile, no
+        point document, the ranks and roles of the table. Every refusal is said; nothing is completed or assumed."""
+        if not self.standalone or self.registered is None or self._active is not None:
+            return False
+        self._enter(rm.WORKFLOW_ISOTROPIC)
+        plate, problems = rm.quick_plate({key: field.text() for key, field in self.quick_fields.items()}, self.quick_nu.text())
+        degree = rm.quick_degree(self.quick_degree.text())
+        if degree is None:
+            problems = [*problems, "The Ritz basis degree (Advanced settings) must be a whole number between 4 and 24."]
+        if problems:
+            self._say("Not calculated: " + " ".join(problems))
+            return False
+        if not self.quick_confirm.isChecked():
+            self._say("Not calculated: confirm the statement about the measured values and the plate model first (the "
+                      "check box below the four values).")
+            return False
+        pset = self.registered
+        try:
+            observations = rm.quick_observations(pset.records, self.quick_rows())
+            sip.check_request(pset, plate, observations, sip.NU_ESTIMATED, plate.nu12, degree)
+        except (ValueError, KeyError) as error:
+            self._say(f"Not calculated: {error}")
+            return False
+        if not self.quick_fixed.isChecked():
+            self._say("Not calculated: the ranks and roles of the table are a proposal until you confirm them. Check or "
+                      "correct them and tick the confirmation; a calculation never starts on a correspondence nobody "
+                      "confirmed.")
+            return False
+        self._say("")
+        self._clear_isotropic()
+        self.state.setText("Checking the source file and solving the profile over nu...")
+        return self._start("isotropic", lambda cancel, solved: rm.run_isotropic(
+            pset, plate, observations, sip.NU_ESTIMATED, plate.nu12, degree, None, None, cancel, solved))
+
+    def _mirror_state(self) -> None:
+        """The quick form shows the page's state line (the card that holds it is not shown with the quick form)."""
+        text = self.state.text()
+        if text.startswith("Choose the two files"):  # the words of the routes that take two files
+            text = rm.QUICK_STATE_NONE
+        elif text.startswith("Modal file read."):
+            text = rm.QUICK_STATE_READ
+        self.quick_state.setText(text)
 
     def _build_isotropic_card(self) -> QFrame:
         """WINDOWS-PREVIEW-02: the isotropic result has a card of its own, below the records and settings."""
         card, inner = _card()
-        inner.addWidget(_label("3. Result: isotropic plate", "cardTitle"))
+        self.iso_card_title = _label("3. Result: isotropic plate", "cardTitle")
+        inner.addWidget(self.iso_card_title)
         inner.addWidget(self._build_isotropic_results())
         self.iso_card = card
         card.setVisible(False)
@@ -1709,6 +1972,8 @@ class ResearchTuningPanel(QWidget):
 
     def _stale_isotropic(self) -> None:
         """An entry the isotropic result rests on was edited: a live result of other entries is cleared at once."""
+        if getattr(self, "_carrying", False):  # THIN-PLATE-QUICK-ESTIMATION-01: a value carried between the two forms
+            return
         if self.iso_block is not None and self.iso_saved_path is None and self._active != "isotropic":
             self._clear_isotropic()
         self._refresh()
@@ -2131,6 +2396,7 @@ class ResearchTuningPanel(QWidget):
         self._table("standalone_identity", None, (), (), 0)
         self.standalone_identity_fold.setVisible(False)
         self.standalone_state.setText(text)
+        self._show_quick_records()
 
     def choose_plate_file(self, path: Optional[str] = None) -> bool:
         """PLATE-DIRECT-ESTIMATION-01: choose the modal file of a standalone plate and read its curve-fitted records in
@@ -2183,6 +2449,8 @@ class ResearchTuningPanel(QWidget):
                                       f"{pset.source.get('modal_set_title', '')}. The fit uses frequencies only; mode "
                                       "shapes are compared only in a shape review, with a point-coordinate document.")
         self._show_records()
+        self._show_quick_records()
+        self._apply_workflow()
         self._registered_changed()
         self.state.setText("Modal file read. Enter the plate, set the roles and fix the correspondence hypothesis.")
 
@@ -3093,6 +3361,7 @@ class ResearchTuningPanel(QWidget):
             self.state.setText(f"Assessing the inputs: {count} surrogate solves in the current refit...")
         elif token == self._token and self._active == "isotropic":
             self.state.setText(f"Profile over nu: {count} Ritz solves...")
+            self._mirror_state()
         elif token == self._token and self._active == "stability":
             self.state.setText(f"Stability check: {count} surrogate solves...")
 
@@ -3196,6 +3465,7 @@ class ResearchTuningPanel(QWidget):
             return False
         self._cancel.set()
         self.state.setText("Cancelling after the current surrogate solve...")
+        self._mirror_state()
         return True
 
     # ---------------------------------------------------------------------------------------------- ABM-SOLID-5
@@ -3719,6 +3989,8 @@ class ResearchTuningPanel(QWidget):
     def _say(self, text: str) -> None:
         self.message.setText(text)
         self.message.setVisible(bool(text))
+        self.quick_message.setText(text)
+        self.quick_message.setVisible(bool(text))
 
     def _clear_result(self) -> None:
         self.result = None
@@ -3891,6 +4163,16 @@ class ResearchTuningPanel(QWidget):
         self.run_button.setEnabled(not running and self.sources is not None)
         self.cancel_button.setEnabled(self._active in ("fit", "registered_fit", "stability", "uncertainty", "isotropic"))
         self.iso_open_button.setEnabled(not running)
+        self.iso_view_choice.setEnabled(not running)  # THIN-PLATE-QUICK-ESTIMATION-01
+        self.quick_run_button.setEnabled(not running and self.standalone and self.registered is not None)
+        self.quick_cancel_button.setEnabled(self._active == "isotropic")
+        self.quick_progress.setVisible(running and not solid_running)
+        for widget in (*self.quick_fields.values(), self.quick_nu, self.quick_degree, self.quick_confirm, self.quick_fixed,
+                       *self.quick_role_combos.values()):
+            widget.setEnabled(not running)
+        for record, field in self.quick_rank_fields.items():  # an excluded record has no rank
+            field.setEnabled(not running and self.quick_role_combos[record].currentData() != rft.EXCLUDED)
+        self._mirror_state()
         if self.reg_fields:
             self.iso_run_button.setEnabled(not running and self.standalone and self.registered is not None)
             self.iso_export_button.setEnabled(not running and self.iso_block is not None and self.iso_saved_path is None)

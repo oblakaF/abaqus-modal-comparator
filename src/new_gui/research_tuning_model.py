@@ -15,6 +15,7 @@ import io
 import json
 import math
 from pathlib import Path
+import textwrap
 import threading
 from typing import Optional
 
@@ -3480,7 +3481,9 @@ def frequency_plot(rows, model: str, width: int = 900, height: int = 300, scale:
     axis.set_ylim(-1.35 * span, 1.35 * span)
     axis.set_xticks(range(len(rows)), [f"rec {r['record']}\n{r['exp_hz']:.1f} Hz" for r in rows], fontsize=8)
     axis.set_ylabel("Model / EXP − 1, %", fontsize=10, color="#52606d")
-    axis.set_title(f"Frequency error of {model} against the measured records", fontsize=11, loc="left", color="#3e4c59")
+    # THIN-PLATE-QUICK-ESTIMATION-01: in a narrow drawing the title goes onto a second line instead of being cut
+    title = textwrap.fill(f"Frequency error of {model} against the measured records", max(24, int((width - 90) / 8.4)))
+    axis.set_title(title, fontsize=11, loc="left", color="#3e4c59")
     axis.grid(True, axis="y", color="#e4e7eb")
     axis.set_axisbelow(True)
     axis.tick_params(colors="#52606d")
@@ -3578,3 +3581,92 @@ def beam_shape_plot(block: dict, width: int = 900, height: int = 260, scale: flo
     if handles:
         figure.legend(handles, labels, loc="outside lower center", ncols=2, fontsize=9, frameon=False)
     return _finish(figure)
+
+
+# ================================================================================================ THIN-PLATE-QUICK-ESTIMATION-01
+# A compact entry to the isotropic estimation: the same service call (``run_isotropic``, nu estimated on its profile),
+# with the plate and the correspondence taken from a short form. Nothing is computed, paired or chosen here.
+
+ISO_VIEW_QUICK, ISO_VIEW_DETAILED = "QUICK", "DETAILED"
+ISO_VIEW_CHOICES = ((ISO_VIEW_QUICK, "Quick estimation"), (ISO_VIEW_DETAILED, "Detailed workflow"))
+QUICK_FIELDS = (("length", "Length (mm)"), ("width", "Width (mm)"), ("thickness", "Thickness (mm)"), ("mass", "Mass (g)"))
+QUICK_REFERENCE_NU = 0.3  # numerical only: the nu at which the ranks of the table name the Ritz modes; not a material value
+QUICK_DEGREE = 14  # the Ritz basis degree the page has always started with
+QUICK_RUN = "Calculate"
+QUICK_NOTE = ("Quick estimation of a thin isotropic rectangular plate: a curve-fitted modal file (.unv / .uff), the length, "
+              "width, thickness and mass, then Calculate. Young's modulus and, when the records resolve it, the Poisson ratio "
+              "are estimated with the Kirchhoff-Ritz model of a plate free on all edges; no modulus, density or Poisson "
+              "ratio is entered or assumed. Only frequencies are used. The result is a conditional research estimate of an "
+              "ideal plate, not a material property. The detailed workflow adds the shape review at documented points, a "
+              "declared and held nu, value categories and sources.")
+QUICK_STATEMENT = ("The four values were measured on this plate, and the plate is treated as thin, homogeneous, isotropic "
+                   "and rectangular, free on all edges.")
+QUICK_CONFIRM = "I confirm this statement"  # short: a check box does not wrap its text
+QUICK_CONFIRM_TEXT = ("By ticking this you state that the length, width, thickness and mass entered above were measured on "
+                      "this plate, and that the plate is treated as thin, homogeneous, isotropic and rectangular, free on "
+                      "all edges (free-free), as it was measured. The program verifies none of this. For a value that is an "
+                      "assumption and not a measurement, use the detailed workflow, which records the category and the "
+                      "source of every value.")
+QUICK_SOURCE = ("Quick estimation: length, width, thickness and mass confirmed by the user as measured on this plate; the "
+                "reference nu is a numerical setting")
+QUICK_ADVANCED_TEXT = (f"Numerical settings, not material values. Reference nu (default {QUICK_REFERENCE_NU:g}): the nu at "
+                       "which the ranks of the table name the Ritz modes; the estimate follows each of those modes by its "
+                       "Ritz shape over the whole range of nu, so the reference is not the result. Ritz basis degree "
+                       f"(default {QUICK_DEGREE}): the polynomial degree of the Kirchhoff-Ritz basis, a whole number from 4 "
+                       "to 24.")
+QUICK_RANK_NOTE = ("Proposed ranks: the frequency order of the records. This is an UNVERIFIED hypothesis: no shape was "
+                   "compared and nothing was paired by fit. Check or correct the ranks and the roles, then confirm them.")
+QUICK_RANK_TEXT = ("Rank: the place of the plate mode (elastic, counted from the lowest) that the record is taken to be. FIT: "
+                   "the record is used for the estimate. HOLDOUT: it is predicted only. EXCLUDED: not used, by your choice; "
+                   "the program excludes no record, the first one included, and no other record takes the place of an "
+                   "excluded one. A missed or doubled mode in the file makes the frequency order wrong: correct the ranks "
+                   "then. The plate's length and width are taken as entered; no orientation is inferred from frequencies.")
+QUICK_FIX = "I confirm these ranks and roles"
+QUICK_STATE_NONE = "Choose the modal file, enter the four values, confirm them and the ranks, then Calculate."
+QUICK_STATE_READ = "Modal file read. Enter the four values, confirm them, check and confirm the ranks and roles, then Calculate."
+
+
+def quick_plate(texts: dict, nu_text: str) -> tuple:
+    """(plate or None, problems) of the quick form: four measured values and the numerical reference nu."""
+    problems = []
+    values = {key: _number(texts.get(key, ""), caption, problems) for key, caption in QUICK_FIELDS}
+    nu = _number(nu_text, "Reference nu (Advanced settings)", problems)
+    if problems:
+        return None, problems
+    plate = rre.Plate(values["length"], values["width"], values["thickness"], values["mass"], nu,
+                      (rre.MEASURED,) * 4 + (rre.DECLARED,), QUICK_SOURCE, reference=spe.NEUTRAL_REFERENCE)
+    problems = sip.plate_problems(plate) + sip.nu_problems(nu, "reference nu")
+    return (None if problems else plate), problems
+
+
+def quick_degree(text: str) -> Optional[int]:
+    text = str(text).strip()
+    return int(text) if text.isdigit() and 4 <= int(text) <= 24 else None
+
+
+def quick_observations(records, rows: dict) -> tuple:
+    """The observations the table states: ``rows`` {record: (rank text, role)}. Every record needs a role, and every
+    record that is not EXCLUDED a whole rank; nothing is completed. Raises ValueError (the service's own refusals too)."""
+    problems, declared, holdout, excluded = [], {}, [], []
+    for record, _hz in records:
+        text, role = rows.get(record, ("", ""))
+        text = str(text).strip()
+        if role == rft.EXCLUDED:
+            excluded.append(record)
+            continue
+        if role not in (rft.FIT, rft.HOLDOUT):
+            problems.append(f"record {record} has no role")
+            continue
+        if role == rft.HOLDOUT:
+            holdout.append(record)
+        if not text:
+            problems.append(f"record {record} has no rank")
+        elif not text.isdigit() or int(text) < 1:
+            problems.append(f"record {record}: the rank '{text}' is not a whole number from 1")
+        else:
+            declared[record] = int(text)
+    if problems:
+        raise ValueError("The correspondence is incomplete: " + "; ".join(problems) + ".")
+    observations = rft.observations_by_rank(records, holdout=holdout, excluded=excluded, declared=declared)
+    rft.validate_correspondence(observations)
+    return observations
