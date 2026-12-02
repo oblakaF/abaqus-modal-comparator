@@ -30,7 +30,7 @@ from typing import Callable, Optional
 from PySide6.QtCore import QEvent, QObject, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QResizeEvent
 from PySide6.QtWidgets import (QAbstractItemView, QBoxLayout, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-                               QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QTabWidget,
+                               QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QTabWidget,
                                QVBoxLayout, QWidget)
 
 from new_gui import analyze_model as am
@@ -124,6 +124,48 @@ CANDIDATE_SHOWN = "Shown: EXP {exp} ({exp_hz} Hz) and FE {fe} ({fe_hz} Hz), {ori
 PAIR_SHOWN = "Shown: EXP {exp} and FE {fe}, the comparator's pair. Each view stays on its own coordinates."
 REOPEN_TEXT = (" The saved project used the confirmation {path}. It is not applied by itself: use Open confirmation to "
                "compare again.")
+
+
+STATUS_CODE_TIP = "The status code of this result, as it is saved and exported."
+STATUS_WORDS = {am.REGISTRATION_REQUIRED: "Registration required", am.CONFIRMED_COMPARISON: "User-confirmed comparison",
+                cm.PAIRS_FOUND: "Verified comparison", cm.NO_PAIR: "No admissible pair"}
+
+
+def status_words(status: str) -> str:
+    """WINDOWS-PREVIEW-03: a status code in words, for reading. The code itself stays on the badge beside it."""
+    return STATUS_WORDS.get(status) or str(status).replace("_", " ").capitalize()
+
+
+class TabPage(QWidget):
+    """A tab of the comparison. While another tab is shown it asks for no height (``follow_current_tab``)."""
+
+    shown = True
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802
+        return super().heightForWidth(width) if self.shown else 0
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        hint = super().sizeHint()
+        return hint if self.shown else QSize(hint.width(), 0)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        hint = super().minimumSizeHint()
+        return hint if self.shown else QSize(hint.width(), 0)
+
+
+def follow_current_tab(tabs: QTabWidget) -> None:
+    """WINDOWS-PREVIEW-03: a tab row is as high as the tab that is shown, not as the highest of its tabs (a short table
+    no longer leaves the page the empty height of a long one). Only sizes: every tab keeps its content."""
+    for index in range(tabs.count()):
+        page = tabs.widget(index)
+        if isinstance(page, TabPage):
+            page.shown = index == tabs.currentIndex()
+        page.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred if index == tabs.currentIndex()
+                           else QSizePolicy.Policy.Ignored)
+    stack = tabs.findChild(QStackedWidget)
+    if stack is not None and stack.layout() is not None:
+        stack.layout().invalidate()  # a hidden tab does not report its changed size by itself
+    tabs.updateGeometry()
 
 
 def _label(text: str = "", name: str = "") -> QLabel:
@@ -535,7 +577,7 @@ class AnalyzePanel(QWidget):
 
     def _set_path(self, kind: str, path: Optional[Path]) -> None:
         self.paths[kind] = path
-        self.fields[kind].setText(str(path) if path else "")
+        self.fields[kind].setText(path.name if path else "")  # WINDOWS-PREVIEW-03: the name; the whole path is the tooltip
         self.fields[kind].setToolTip(str(path) if path else "")
 
     def choose_launcher(self, path: Optional[str] = None) -> bool:
@@ -1077,7 +1119,7 @@ class AnalyzePanel(QWidget):
             panel.set_entries((), {})
         self.shapes.setVisible(analysis is not None)
         self.snapshot_label = self.source_label = self.check_button = None
-        self.status_label = self.registration_label = self.warning_label = None
+        self.status_label = self.status_words = self.registration_label = self.warning_label = None
         self.details = self.result_tabs = self.comparison_tabs = self.registration_button = self.proposal_label = None
         self.open_confirmation_button = self.compare_button = None
         self.tables: dict = {}
@@ -1118,8 +1160,19 @@ class AnalyzePanel(QWidget):
         self.status_label.setProperty("state", "blocked" if failed else "chosen" if saved
                                       else BADGE_STATE.get(analysis.status, "chosen"))  # a saved status is never green
         self.status_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        inner.addWidget(self.status_label, 0, Qt.AlignmentFlag.AlignLeft)
-        inner.addWidget(_label((AS_SAVED if saved else "") + analysis.statement))
+        self.status_label.setToolTip(STATUS_CODE_TIP)
+        statement = _label((AS_SAVED if saved else "") + analysis.statement)
+        for label in (self.status_label, statement):  # the card's first two labels stay the code and the statement
+            label.setParent(card)
+        self.status_words = QLabel(status_words(analysis.status))  # WINDOWS-PREVIEW-03: the status in words, then its code
+        self.status_words.setObjectName("statusWords")
+        status_row = QHBoxLayout()
+        status_row.setSpacing(10)
+        status_row.addWidget(self.status_words)
+        status_row.addWidget(self.status_label)
+        status_row.addStretch(1)
+        inner.addLayout(status_row)
+        inner.addWidget(statement)
         if self._fresh_text:
             inner.addWidget(_label(self._fresh_text + self._reopen_text, "hint"))
         if analysis.registration_note:
@@ -1154,7 +1207,7 @@ class AnalyzePanel(QWidget):
             self.registration_layout.addWidget(card)
 
     def _add_table(self, key: str, title: str, headers, rows, stretch: int, hint: str = "", tabs=None, above=None) -> None:
-        page = QWidget()
+        page = TabPage()
         inner = QVBoxLayout(page)
         inner.setContentsMargins(0, 8, 0, 0)
         inner.setSpacing(8)
@@ -1205,6 +1258,19 @@ class AnalyzePanel(QWidget):
                 self.mac_image.set_image(rv.mac_plot(view))
             self._add_table("mac", "", headers, rows, 0, tabs=self.comparison_tabs, above=picture)
         self._add_diagnostics(view)
+        tabs = self.comparison_tabs
+        tabs.currentChanged.connect(lambda _index, tabs=tabs: follow_current_tab(tabs))
+        follow_current_tab(tabs)
+
+    @staticmethod
+    def comparison_tab_page() -> QWidget:
+        """An empty tab for the comparison, for the page that adds its own."""
+        return TabPage()
+
+    def fit_comparison_tabs(self) -> None:
+        """After a page added its own tabs to the comparison: the row follows the tab that is shown."""
+        if self.comparison_tabs is not None:
+            follow_current_tab(self.comparison_tabs)
 
     def _add_diagnostics(self, view) -> None:
         """ABM-AUD-4: why a candidate was not admitted, which modes have no pair, and what happens inside close groups.
@@ -1218,7 +1284,7 @@ class AnalyzePanel(QWidget):
         if rows_of("candidate_rows"):
             self._add_table("candidates", "", cm.CANDIDATE_HEADERS, rows_of("candidate_rows"), 9, cm.CANDIDATE_NOTE,
                             tabs=tabs)
-        page = QWidget()
+        page = TabPage()
         inner = QVBoxLayout(page)
         inner.setContentsMargins(0, 8, 0, 0)
         inner.setSpacing(8)
@@ -1248,7 +1314,7 @@ class AnalyzePanel(QWidget):
             inner.addWidget(_label("None.", "hint"))
         inner.addStretch(1)
         tabs.addTab(page, TAB_TITLES["unmatched_fe"])
-        page = QWidget()
+        page = TabPage()
         inner = QVBoxLayout(page)
         inner.setContentsMargins(0, 8, 0, 0)
         inner.setSpacing(8)

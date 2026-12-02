@@ -225,7 +225,7 @@ class MaterialsWorkspace(QWidget):
 
     def _set_path(self, kind: str, path) -> None:
         self.paths[kind] = path
-        self.fields[kind].setText(str(path) if path else "")
+        self.fields[kind].setText(Path(path).name if path else "")  # WINDOWS-PREVIEW-03: the whole path is the tooltip
         self.fields[kind].setToolTip(str(path) if path else "")
 
     def _say(self, text: str) -> None:

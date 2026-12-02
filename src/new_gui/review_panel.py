@@ -21,6 +21,7 @@ from new_gui import analyze_model as am
 from new_gui import review_model as rv
 from new_gui.shape_panel import ImageActions, ImageView, ScrollSafeCombo, _label
 
+TITLE = "Review"
 EMPTY_TEXT = "No result yet. Choose the two files on the Analyze page and click Analyze, or open a saved result."
 SWAP, KEEP, CANCEL = "swap", "keep", "cancel"
 RESET_ROW, RESET_ALL, SWAP_TEXT = "Reset Row", "Reset All", "Swap"
@@ -194,7 +195,13 @@ class ReviewPanel(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 12, 16, 12)
         layout.setSpacing(8)
+        # WINDOWS-PREVIEW-03: without a result the page has its title and one sentence, at the top like the other pages
+        self.empty_title = QLabel(TITLE)
+        self.empty_title.setObjectName("pageTitle")
+        self.empty_title.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        layout.addWidget(self.empty_title)
         self.empty = _label(EMPTY_TEXT, "hint")
+        self.empty.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(self.empty)
         self.top = QWidget()  # ABM-UX3: the status in one sentence, always visible; its full wording one click away
         top = QVBoxLayout(self.top)
@@ -260,7 +267,7 @@ class ReviewPanel(QWidget):
         margins = self.layout().contentsMargins()
         inner = width - margins.left() - margins.right()
         heights = [max(widget.heightForWidth(inner), widget.minimumSizeHint().height()) if widget is not self.splitter
-                   else widget.minimumSizeHint().height() for widget in (self.empty, self.top, self.splitter)
+                   else widget.minimumSizeHint().height() for widget in (self.empty_title, self.empty, self.top, self.splitter)
                    if not widget.isHidden()]
         return margins.top() + margins.bottom() + sum(heights) + self.layout().spacing() * max(0, len(heights) - 1)
 
@@ -449,6 +456,7 @@ class ReviewPanel(QWidget):
         has_result = self.state is not None
         self.current = None
         self.empty.setVisible(not has_result)
+        self.empty_title.setVisible(not has_result)
         self.splitter.setVisible(has_result)
         self.top.setVisible(has_result)
         self.save_feedback.setVisible(False)  # a new or opened result: an earlier save outcome is not about it

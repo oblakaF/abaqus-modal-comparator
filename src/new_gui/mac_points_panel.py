@@ -26,6 +26,7 @@ TRIAL_SEPARATE = ("Exploratory only, closed by default. Trial MAC is independent
 TRIAL_SHOW, TRIAL_HIDE = "Show exploratory Trial MAC", "Hide exploratory Trial MAC"
 TRIAL_TOGGLE_TIP = TRIAL_SEPARATE + " Opening the section starts no calculation."
 _NOT_SEEN = object()
+DETAILS_TITLE = "Evidence levels"
 
 
 class _BoundedTable(DiagnosticTable):
@@ -417,7 +418,8 @@ class MacPointsPanel(QWidget):
         inner.addWidget(_label(mp.MAC_PLAIN, "hint"))
         layout.addWidget(card)
         card, inner = _card()
-        inner.addWidget(_label("Details", "sectionTitle"))
+        self.details_card = card  # WINDOWS-PREVIEW-03: shown with a result; without one the card above says all there is
+        inner.addWidget(_label(DETAILS_TITLE, "sectionTitle"))
         self.badge = QLabel(mp.UNAVAILABLE_BADGE)
         self.badge.setObjectName("badge")
         self.badge.setProperty("state", "blocked")
@@ -486,6 +488,9 @@ class MacPointsPanel(QWidget):
         self.reason.setText(reason)
         self.reason.setVisible(bool(reason))
         self.badge.setVisible(bool(reason))
+        self.details_card.setVisible(analysis is not None)
+        for box in (panel.registration_box, panel.comparison_box):  # an empty part takes no room on the page
+            box.setVisible(box.layout().count() > 0)
         self._rebuild_evidence()
         self._rebuild_measured()
         self.trial.sync()
@@ -497,6 +502,7 @@ class MacPointsPanel(QWidget):
             self._add_points_tab(view)
             self._add_provenance_tab(view)
             self._add_profile_tab()
+            panel.fit_comparison_tabs()  # WINDOWS-PREVIEW-03: the tabs added here count too
 
     def readiness_answers(self) -> dict:
         return dict(self.readiness_rows)
@@ -558,7 +564,7 @@ class MacPointsPanel(QWidget):
         self.measured_table_box.addWidget(self.measured_table)
 
     def _tab(self, title: str) -> QVBoxLayout:
-        page = QWidget()
+        page = self.analyze.comparison_tab_page()
         inner = QVBoxLayout(page)
         inner.setContentsMargins(0, 8, 0, 0)
         inner.setSpacing(8)

@@ -35,8 +35,8 @@ from new_gui.workspace_state import EXPERIMENTAL, FE
 PAGES = ("Analyze", "Review", "MAC / Points", "Materials", "Research Tuning")
 ANALYZE_PAGE, REVIEW_PAGE, MAC_PAGE, MATERIALS_PAGE, TUNING_PAGE = 0, 1, 2, 3, 4
 TUNING_SUBTITLE = "Compare modal data and explore structural stiffness."
-MAC_SUBTITLE = "Mode pairs and MAC, what they rest on, and why they may be missing. Nothing here is computed from a manual choice."
-MATERIALS_PAGE_SUBTITLE = "Synthetic test of the two model methods, and a read-only view of ODB and UNV/UFF files. No material value is issued."
+MAC_SUBTITLE = "Mode pairs and MAC of the registered comparison. Nothing here is computed from a manual choice."
+MATERIALS_PAGE_SUBTITLE = "Synthetic method test and a read-only view of ODB and UNV/UFF files. No material value is issued."
 RESEARCH_ACTION = "Research Results..."
 ABOUT = ("Choose an Abaqus .odb and an experimental .unv or .uff, then click Analyze. Mode pairs and MAC appear only "
          "with a verified physical registration; otherwise the result is a frequency comparison. No FE analysis is "

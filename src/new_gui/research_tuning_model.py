@@ -644,7 +644,7 @@ def open_saved(path) -> tuple:
 
 # ================================================================================================ ABM-AUD-5: registered route
 
-REGISTERED_TITLE = "1b. Registered modal set (from the comparison on Analyze), instead of an INP"
+REGISTERED_TITLE = "1b. Registered modal set from Analyze (instead of an INP)"
 REGISTERED_INTRO = ("Estimates the bending stiffness of a flat rectangular plate from the modal set that the Analyze page "
                     "compared with a verified or confirmed physical registration. The measured shapes are compared with "
                     "Kirchhoff-Ritz shapes at the registered points; the fit itself uses frequencies only. Research only: "
@@ -1274,8 +1274,9 @@ def summary_text(result: rft.TuningResult, block: dict, stability: Optional[dict
 
 # ================================================================================================ PLATE-DIRECT-ESTIMATION-01
 
-STANDALONE_TITLE = "1. Orthotropic plate: measured modes and an entered plate (no FE model)"
-ISO_CARD_TITLE = "1. Isotropic plate: measured modes and an entered plate (no FE model)"
+# WINDOWS-PREVIEW-03: short card titles; what a type needs and gives is said under the sample-type selector
+STANDALONE_TITLE = "1. Orthotropic plate: modal file and plate"
+ISO_CARD_TITLE = "1. Isotropic plate: modal file and plate"
 STANDALONE_INTRO = ("Estimates the bending stiffnesses D11, D22 and D66 of a flat rectangular plate from a curve-fitted "
                     "modal file and the plate you enter (length, width, thickness, mass, nu12). No Abaqus, INP or ODB is "
                     "needed. Only frequencies are used: without an independently established mapping of the measurement "
@@ -1813,7 +1814,7 @@ def shape_plot(review: dict, record: int, rank: int, width: int = 900, height: i
 
 # ================================================================================================ CANTILEVER-BEAM-ESTIMATION-01
 
-BEAM_TITLE = "1. Cantilever beam: measured modes and an entered beam (analytical, no FE model)"
+BEAM_TITLE = "1. Cantilever beam: modal file and beam"
 BEAM_INTRO = ("Estimates the bending stiffness of a clamped-free beam from a curve-fitted modal file with the analytical "
               "Euler-Bernoulli solution. The frequencies of the bending modes you assign give EI per unit mass of length; "
               "density, EI and Young's modulus follow only from the mass and geometry you enter. No material property is "

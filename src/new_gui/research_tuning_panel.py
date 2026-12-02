@@ -22,7 +22,7 @@ from new_gui import analyze_model as am
 from new_gui import research_tuning_model as rm
 from new_gui.diagnostic_panel import DiagnosticTable
 from new_gui.shape_panel import _label
-from new_gui.tuning_widgets import AssignmentGrid, Details, Fold, PointGrid, Tile
+from new_gui.tuning_widgets import AssignmentGrid, Details, Fold, Picture, PointGrid, StatusLine, Tile, level_tiles
 from services import registered_ritz_estimation as rre
 from services import research_frequency_stability as rfs
 from services import research_frequency_tuning as rft
@@ -32,6 +32,7 @@ from services import standalone_isotropic_plate as sip
 from services import standalone_plate_estimation as spe
 
 QUIET_JOBS = (None, "check", "solid_check")  # jobs that never hold the file choice
+TWO_FILES, ONE_FILE = "Choose the two files.", "Choose the modal file."  # the state line before anything is read
 
 INTRO = ("The current exploratory workflow for real data: it refines the ASSUMED CFRP inputs (E1, E2, G12) of a supported "
          "shell FE model so that its Kirchhoff-Ritz plate surrogate matches fitted PolyMAX frequencies. Research only: no "
@@ -388,6 +389,8 @@ class ResearchTuningPanel(QWidget):
         plate, iso = now in (rm.WORKFLOW_ORTHOTROPIC, rm.WORKFLOW_ISOTROPIC), now == rm.WORKFLOW_ISOTROPIC
         quick = self.quick_shown()  # THIN-PLATE-QUICK-ESTIMATION-01: the quick form stands in for the form and section 2
         self.workflow_note.setText(rm.WORKFLOW_TEXT[now])
+        if self.state.text() in (TWO_FILES, ONE_FILE):  # WINDOWS-PREVIEW-03: a plate type takes one file, not two
+            self.state.setText(ONE_FILE if plate else TWO_FILES)
         for name, shown in (("fe", now == rm.WORKFLOW_FE), ("plate", plate), ("beam", now == rm.WORKFLOW_BEAM),
                             ("setup", now != rm.WORKFLOW_BEAM and not quick),
                             ("results", now in (rm.WORKFLOW_FE, rm.WORKFLOW_ORTHOTROPIC)), ("isotropic", iso)):
@@ -632,8 +635,7 @@ class ResearchTuningPanel(QWidget):
         self.beam_result_title = _label("2. Result: cantilever beam", "cardTitle")
         self.beam_result_title.setVisible(False)
         inner.addWidget(self.beam_result_title)
-        self.beam_presentation = _label("", "badge")
-        self.beam_presentation.setObjectName("beamPresentation")
+        self.beam_presentation = StatusLine("beamPresentation")  # WINDOWS-PREVIEW-03: words first, then the codes
         self.beam_presentation.setProperty("state", "blocked")
         self.beam_presentation.setVisible(False)
         inner.addWidget(self.beam_presentation)
@@ -700,8 +702,10 @@ class ResearchTuningPanel(QWidget):
                 widget.hide()
                 widget.setParent(None)
                 widget.deleteLater()
-        for caption, value, note, state in items:
-            layout.addWidget(Tile(caption, value, note, state))
+        tiles = [Tile(caption, value, note, state) for caption, value, note, state in items]
+        level_tiles(tiles)  # WINDOWS-PREVIEW-03: even rows
+        for tile in tiles:
+            layout.addWidget(tile)
         holder.setVisible(bool(items))
         layout.invalidate()
 
@@ -711,11 +715,7 @@ class ResearchTuningPanel(QWidget):
                 for tile in (layout.itemAt(i).widget() for i in range(layout.count())) if tile is not None]
 
     def _picture_label(self, name: str) -> QLabel:
-        label = QLabel()
-        label.setObjectName(name)
-        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        label.setMinimumSize(1, 1)
+        label = Picture(name)  # WINDOWS-PREVIEW-03: shown whole in a window made narrower after it was drawn
         label.setVisible(False)
         return label
 
@@ -774,7 +774,7 @@ class ResearchTuningPanel(QWidget):
         self._table("beam_identity", None, (), (), 0)
         self.beam_identity_fold.setVisible(False)
         self.beam_form.setVisible(False)
-        self.beam_file_field.setText(str(path))
+        self.beam_file_field.setText(Path(path).name)  # the whole path is the tooltip
         self.beam_file_field.setToolTip(str(path))
         self.beam_state.setText("Reading the curve-fitted records...")
         return self._start("beam_read", lambda cancel, _s: rm.read_beam(path, cancel))
@@ -1055,7 +1055,7 @@ class ResearchTuningPanel(QWidget):
         self.sandwich_badge = _label(stc.LABEL, "badge")
         self.sandwich_badge.setProperty("state", "blocked")
         inner.addWidget(self.sandwich_badge)
-        inner.addWidget(_label(rm.SANDWICH_INTRO, "hint"))
+        inner.addWidget(Details(rm.SANDWICH_INTRO, "About this trial and its limits", "Hide"))
         inner.addWidget(_label(rm.SANDWICH_STEPS, "hint"))
         row = _WrapRow()  # two wide buttons: the second goes below the first on a narrow page
         self.sandwich_read_button = QPushButton(rm.SANDWICH_READ)
@@ -1227,7 +1227,7 @@ class ResearchTuningPanel(QWidget):
         self.progress.setVisible(False)
         row.addWidget(self.progress, 1)
         inner.addLayout(row)
-        self.state = _label("Choose the two files.")
+        self.state = _label(TWO_FILES)
         inner.addWidget(self.state)
         self.message = _label("", "error")
         self.message.setVisible(False)
@@ -1274,11 +1274,7 @@ class ResearchTuningPanel(QWidget):
         inner.addWidget(self.candidate_none)
         self.candidate_box = QVBoxLayout()
         inner.addLayout(self.candidate_box)
-        self.plot = QLabel()
-        self.plot.setObjectName("tuningPlot")
-        self.plot.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.plot.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.plot.setMinimumSize(1, 1)
+        self.plot = Picture("tuningPlot")  # WINDOWS-PREVIEW-03: never cut in a narrower window
         inner.addWidget(self.plot)
         self.result_boxes = {}
         self.diagnostics_fold = Fold("Diagnostics: lowest record, fixed inputs, minima, convergence, sensitivity, surrogate",
@@ -1664,7 +1660,7 @@ class ResearchTuningPanel(QWidget):
     def _mirror_state(self) -> None:
         """The quick form shows the page's state line (the card that holds it is not shown with the quick form)."""
         text = self.state.text()
-        if text.startswith("Choose the two files"):  # the words of the routes that take two files
+        if text in (TWO_FILES, ONE_FILE):  # nothing was read yet
             text = rm.QUICK_STATE_NONE
         elif text.startswith("Modal file read."):
             text = rm.QUICK_STATE_READ
@@ -1907,8 +1903,7 @@ class ResearchTuningPanel(QWidget):
         self.iso_state = _label("", "hint")
         self.iso_state.setObjectName("isoState")
         inner.addWidget(self.iso_state)
-        self.iso_presentation = _label("", "badge")
-        self.iso_presentation.setObjectName("isoPresentation")
+        self.iso_presentation = StatusLine("isoPresentation")
         self.iso_presentation.setProperty("state", "blocked")
         inner.addWidget(self.iso_presentation)
         self.iso_tiles = self._tile_row("isoTiles")
@@ -1935,11 +1930,7 @@ class ResearchTuningPanel(QWidget):
             self.iso_boxes[key] = QVBoxLayout()
             target.addLayout(self.iso_boxes[key])
             if key == "iso_minima":
-                self.iso_plot = QLabel()
-                self.iso_plot.setObjectName("isoProfilePlot")
-                self.iso_plot.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                self.iso_plot.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-                self.iso_plot.setMinimumSize(1, 1)
+                self.iso_plot = Picture("isoProfilePlot")  # WINDOWS-PREVIEW-03: never cut in a narrower window
                 inner.addWidget(self.iso_plot)
         inner.addWidget(self.iso_fold)
         self.iso_notes = _label("", "hint")
@@ -2174,11 +2165,7 @@ class ResearchTuningPanel(QWidget):
         form.addLayout(row)
         self.shape_record.currentIndexChanged.connect(lambda _i: self._shape_record_changed())
         self.shape_rank.currentIndexChanged.connect(lambda _i: self._show_shape_plot())
-        self.shape_plot = QLabel()
-        self.shape_plot.setObjectName("tuningShapePlot")
-        self.shape_plot.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.shape_plot.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.shape_plot.setMinimumSize(1, 1)
+        self.shape_plot = Picture("tuningShapePlot")  # WINDOWS-PREVIEW-03: never cut in a narrower window
         form.addWidget(self.shape_plot)
         self._shape_view = (self.shape_caption, self.shape_record, self.shape_rank_caption, self.shape_rank, self.shape_plot)
         for widget in self._shape_view:
@@ -2234,14 +2221,13 @@ class ResearchTuningPanel(QWidget):
         inner = QVBoxLayout(frame)
         inner.setContentsMargins(0, 0, 0, 0)
         inner.setSpacing(8)
-        self.presentation = _label("", "badge")
-        self.presentation.setObjectName("tuningPresentation")
+        self.presentation = StatusLine("tuningPresentation")
         inner.addWidget(self.presentation)
         self.plate_tiles = self._tile_row("tuningPlateTiles")
         inner.addWidget(self.plate_tiles)
         self.registered_result_boxes = {}
         self._registered_titles, self._standalone_titles = [], []  # shown for one route only
-        for key, title in (("reg_summary", "Research summary (the details are in the tables below)"),
+        for key, title in (("reg_summary", "Research summary in ten points (the same facts as the tables below)"),
                            ("reg_statements", "Seven separate statements (none implies another)"),
                            ("reg_stiffness", "Bending stiffness of the plate (in its edge axes)"),
                            ("reg_constants", "Engineering constants, conditional"),
@@ -2250,13 +2236,18 @@ class ResearchTuningPanel(QWidget):
                            ("reg_unc_inputs", "Input uncertainty: what was stated"),
                            ("reg_unc_sensitivity", "Local sensitivity of the estimates to each input"),
                            ("reg_unc_ranges", "Estimates at the ends of the stated ranges (one input at a time)")):
+            box = QVBoxLayout()
+            self.registered_result_boxes[key] = box
+            if key == "reg_summary":  # WINDOWS-PREVIEW-03: the tiles and tables come first; the summary opens with a click
+                self.summary_fold = Fold(title, name="Plate result: research summary")
+                self.summary_fold.inner.addLayout(box)
+                inner.addWidget(self.summary_fold)
+                continue
             caption = _label(title, "sectionTitle")
             inner.addWidget(caption)
             if key.startswith("plate_"):
                 self._standalone_titles.append(caption)
-            box = QVBoxLayout()
             inner.addLayout(box)
-            self.registered_result_boxes[key] = box
         self.identity_statement = _label("", "warnings")
         self.identity_statement.setObjectName("tuningIdentityStatement")
         self.registered_result_boxes["plate_identities"].addWidget(self.identity_statement)
@@ -2424,7 +2415,7 @@ class ResearchTuningPanel(QWidget):
         self._table("inputs", None, (), (), 0)
         self._say("")
         self.plate_path = str(path)
-        self.plate_field.setText(str(path))
+        self.plate_field.setText(Path(path).name)
         self.plate_field.setToolTip(str(path))
         self.standalone_state.setText("Reading the curve-fitted records...")
         self.state.setText("Reading the modal file...")
@@ -2656,7 +2647,7 @@ class ResearchTuningPanel(QWidget):
             return False
         self.mapping = mapping
         self._stale_isotropic()
-        self.points_field.setText(str(path))
+        self.points_field.setText(Path(path).name)
         self.points_field.setToolTip(str(path))
         self._table("points_identity", self.points_identity_box, ("Point-coordinate document", "Value"),
                     rm.mapping_identity_rows(mapping), 1)
@@ -3253,7 +3244,7 @@ class ResearchTuningPanel(QWidget):
             return False
         self._enter(rm.WORKFLOW_FE)
         self.paths[kind] = str(path)
-        self.fields[kind].setText(str(path))
+        self.fields[kind].setText(Path(path).name)
         self.fields[kind].setToolTip(str(path))
         if self.registered is not None:  # ABM-AUD-5: one source at a time
             self.release_registered("Released: the INP route's files were chosen.")

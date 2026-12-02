@@ -74,6 +74,26 @@ QToolButton#sectionToggle:hover { color: #1d4ed8; }
 #summaryCaption { color: #52606d; }
 #summaryValue { font-weight: 600; }
 QDialog { background: #f4f6f9; }
+/* WINDOWS-PREVIEW-03: one look for every tab row, table selection, scroll bar, status statement and empty page */
+QTabBar::tab { background: #e9edf2; border: 1px solid #d9dee5; border-bottom: none; border-top-left-radius: 5px;
+               border-top-right-radius: 5px; padding: 5px 12px; margin-right: 2px; color: #3e4c59; }
+QTabBar::tab:selected { background: #ffffff; color: #1d4ed8; font-weight: 600; }
+QTabBar::tab:hover:!selected { background: #f4f6f9; }
+QTableWidget { selection-background-color: #dbe7ff; selection-color: #1f2933; }
+QHeaderView::section { color: #3e4c59; }
+QPlainTextEdit { background: #ffffff; border: 1px solid #d9dee5; border-radius: 4px; }
+QScrollBar:vertical { background: transparent; width: 12px; margin: 0; }
+QScrollBar:horizontal { background: transparent; height: 12px; margin: 0; }
+QScrollBar::handle:vertical { background: #c4cdd5; border-radius: 4px; min-height: 28px; margin: 2px; }
+QScrollBar::handle:horizontal { background: #c4cdd5; border-radius: 4px; min-width: 28px; margin: 2px; }
+QScrollBar::handle:hover { background: #9aa5b1; }
+QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; border: none; background: none; }
+QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
+#isoPresentation, #beamPresentation, #tuningPresentation {
+    background: #fffaf0; border: 1px solid #f0d9a8; border-left: 3px solid #c27803; border-radius: 6px; padding: 8px 10px; }
+#tuningPresentation[state="chosen"] { background: #f8f9fb; border-color: #d9dee5; border-left: 3px solid #2563eb; }
+#statusWords { font-weight: 600; }
+#emptyTitle { font-size: 16pt; font-weight: 600; }
 """
 
 

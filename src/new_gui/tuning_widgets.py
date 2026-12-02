@@ -3,8 +3,10 @@ chooses anything. An entry grid writes the same text the page's text entry holds
 
 from __future__ import annotations
 
+import html
+
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QFont, QFontMetrics
+from PySide6.QtGui import QFont, QFontMetrics, QPixmap
 from PySide6.QtWidgets import (QComboBox, QFrame, QGridLayout, QLabel, QLineEdit, QPushButton, QSizePolicy, QToolButton,
                                QVBoxLayout, QWidget)
 
@@ -262,6 +264,113 @@ class PointGrid(QFrame):
             self.edited.emit(*self.texts())
 
 
+class StatusLine(QLabel):
+    """WINDOWS-PREVIEW-03: the status of a result, read first in words and then as its codes. ``text()`` is the whole
+    statement exactly as it was set (headline, explanation, " | ", the machine-readable codes): nothing of it is dropped
+    or reworded. Only the drawing differs: the headline in bold, the codes on a line of their own in small type."""
+
+    CODES = "Status codes: "
+
+    def __init__(self, name: str = ""):
+        super().__init__()
+        if name:
+            self.setObjectName(name)
+        self._plain = ""
+        self.setTextFormat(Qt.TextFormat.RichText)
+        self.setWordWrap(True)
+        self.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)  # long text never widens the page
+        self.setMinimumWidth(0)
+
+    def text(self) -> str:
+        return self._plain
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        self._plain = str(text)
+        super().setText(self.drawn(self._plain))
+        self.setAccessibleName(self._plain)
+
+    @classmethod
+    def drawn(cls, text: str) -> str:
+        """The rich text of a statement. Every word of ``text`` is in it, in the same order."""
+        words, bar, codes = text.partition(" | ")
+        headline, dash, rest = words.partition(" — ")
+        out = f"<b>{html.escape(headline)}</b>" + (f" — {html.escape(rest)}" if dash else "")
+        if bar:
+            out += f'<br><span style="font-size:8pt;">{cls.CODES}{html.escape(codes)}</span>'
+        return out
+
+
+class Picture(QLabel):
+    """WINDOWS-PREVIEW-03: a drawing that is never cut. A picture wider than the place it has (the window was made
+    narrower after it was drawn) is shown smaller, whole and in proportion; the drawing itself is not made again."""
+
+    def __init__(self, name: str = ""):
+        super().__init__()
+        if name:
+            self.setObjectName(name)
+        self._source: QPixmap | None = None
+        self._height: int | None = None
+        self._fitting = False
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setMinimumSize(1, 1)
+
+    def setPixmap(self, pixmap) -> None:  # noqa: N802
+        self._source = QPixmap(pixmap)
+        self._fit()
+
+    def clear(self) -> None:
+        self._source = None
+        super().clear()
+
+    def setFixedHeight(self, height: int) -> None:  # noqa: N802
+        self._height = int(height)
+        self._fit()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._fit()
+
+    def shown_width(self) -> float:
+        """The width the picture is shown at, in the units of the page (0 without a picture)."""
+        pixmap = self.pixmap()
+        return 0.0 if pixmap is None or pixmap.isNull() else pixmap.width() / pixmap.devicePixelRatio()
+
+    def _fit(self) -> None:
+        if self._fitting:
+            return
+        self._fitting = True
+        try:
+            source = self._source
+            if source is None or source.isNull():
+                if self._height is not None:
+                    super().setFixedHeight(self._height)
+                return
+            ratio = source.devicePixelRatio()
+            wide, high = source.width() / ratio, source.height() / ratio
+            room = self.width()
+            if room > 1 and wide > room + 1:
+                shown = source.scaledToWidth(max(1, int(room * ratio)), Qt.TransformationMode.SmoothTransformation)
+                shown.setDevicePixelRatio(ratio)
+                height = shown.height() / ratio
+            else:
+                shown, height = source, (self._height if self._height is not None else high)
+            super().setPixmap(shown)
+            super().setFixedHeight(max(1, int(round(height))))
+        finally:
+            self._fitting = False
+
+
+def level_tiles(tiles) -> None:
+    """WINDOWS-PREVIEW-03: the tiles of one result are as high as the highest of them, so that their rows are even."""
+    tiles = [tile for tile in tiles if tile is not None]
+    if tiles:
+        height = max(tile.sizeHint().height() for tile in tiles)
+        for tile in tiles:
+            tile.setFixedHeight(height)
+
+
 class Tile(QFrame):
     """One number of a result: what it is, its value with the unit, and its category. A category that is not a plain
     estimate is shown in the warning colour, on the tile itself."""
@@ -291,10 +400,11 @@ class Tile(QFrame):
             height = QFontMetrics(font).boundingRect(0, 0, inside, 10000, int(Qt.TextFlag.TextWordWrap), label.text()).height()
             label.setFixedSize(inside, height + 4)
             layout.addWidget(label)
+        layout.addStretch(1)  # in a row of tiles made equally high the words stay at the top
         self.note.setVisible(bool(note))
         self.setFixedWidth(self.WIDTH)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.setAccessibleName(f"{caption}: {value}" + (f" ({note})" if note else ""))
 
 
-__all__ = ["AssignmentGrid", "Details", "Fold", "PointGrid", "Tile"]
+__all__ = ["AssignmentGrid", "Details", "Fold", "Picture", "PointGrid", "StatusLine", "Tile", "level_tiles"]
