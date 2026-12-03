@@ -6,8 +6,13 @@
 - the comparison's tab row is as high as the tab that is shown;
 - a drawing is never cut in a window made narrower, and the tiles of a result stand in even rows;
 - the standalone workflows open with their own words, and nothing of a result is dropped by folding it;
-- no page scrolls sideways at 900 x 680, 1366 x 768 or 1920 x 1080 as it opens and with a frequency-only result (with
-  records and an estimate the width depends on the fonts of the machine: that is checked on the rendered screens).
+- no page scrolls sideways at 900 x 680, 1366 x 768 or 1920 x 1080: as it opens, with a frequency-only result and
+  (WINDOWS-PREVIEW-03-F1) with the result of a cantilever beam, an isotropic plate and an orthotropic plate, with the
+  fonts of the machine the test runs on;
+- (F1) the result of an orthotropic plate keeps its tiles, its verdict, its frequency residuals and its export in view
+  and its other tables one press away: opening the parts shows every table again;
+- (F1) a statement beside a check box wraps, a caption that has no room ends in an ellipsis, and the title of the MAC
+  picture is never cut by the edge of the picture.
 
 Presentation only: every number is made by the services on synthetic inputs; nothing is paired, chosen or fitted by a
 widget. Qt offscreen; no window appears and no input is sent. No Abaqus."""
@@ -29,7 +34,9 @@ sys.path.insert(0, str(REPO / "src"))
 sys.path.insert(0, str(REPO / "tests"))
 
 from PySide6.QtGui import QColor, QPixmap  # noqa: E402
-from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QWidget  # noqa: E402
+from PySide6.QtCore import QPoint, Qt  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
+from PySide6.QtWidgets import QApplication, QCheckBox, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget  # noqa: E402
 
 import test_universal_two_file_analysis as base  # noqa: E402
 import test_working_draft_r2_project as r2  # noqa: E402
@@ -42,9 +49,12 @@ from new_gui import research_tuning_model as rm  # noqa: E402
 from new_gui import research_tuning_panel as rtp  # noqa: E402
 from new_gui import review_panel as rp  # noqa: E402
 from new_gui.theme import STYLE, create_application  # noqa: E402
-from new_gui.tuning_widgets import Fold, Picture, StatusLine, Tile, level_tiles  # noqa: E402
+from new_gui import review_model as rv  # noqa: E402
+from new_gui.tuning_widgets import Button, Fold, Picture, StatusLine, Tile, WrapCheck, level_tiles  # noqa: E402
 from new_gui.workspace_state import EXPERIMENTAL, FE  # noqa: E402
 from services import beam_analytical_estimation as bae  # noqa: E402
+from services import registered_ritz_estimation as rre  # noqa: E402
+from services import research_frequency_tuning as rft  # noqa: E402
 
 SIZES = ((900, 680), (1366, 768), (1920, 1080))
 
@@ -123,6 +133,105 @@ class WidgetTests(unittest.TestCase):
         self.assertEqual(len({tile.height() for tile in tiles}), 1)
         self.assertEqual(tiles[0].note.text(), "RESEARCH ESTIMATE, DIAGNOSTIC ONLY")  # never cut short
         level_tiles([])
+
+
+class NarrowWidgetTests(unittest.TestCase):
+    """WINDOWS-PREVIEW-03-F1: the controls that used to widen the page."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = _app()
+
+    def holder(self, widget, width):
+        holder = QWidget()
+        layout = QVBoxLayout(holder)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(widget)
+        layout.addStretch(1)
+        holder.resize(width, 600)
+        holder.show()
+        self.addCleanup(holder.close)
+        for _ in range(5):
+            self.app.processEvents()
+        return holder
+
+    def test_a_statement_beside_a_check_box_wraps_and_is_still_the_check_box(self):
+        said = ("The coordinates were recorded in the session of these records, on this plate, and nothing was moved "
+                "between the two; I state this and it is not verified by the program.")
+        check = WrapCheck(said)
+        check.setObjectName("someStatement")
+        self.assertIsInstance(check, QCheckBox)
+        self.assertEqual(check.text(), said)  # to the letter
+        plain = QCheckBox(said)
+        self.assertGreater(plain.minimumSizeHint().width(), 400)  # the plain box asks for the whole line
+        self.assertLessEqual(check.minimumSizeHint().width(), WrapCheck.LEAST)
+        holder = self.holder(check, 320)
+        self.assertLessEqual(check.width(), 320)
+        self.assertGreater(check.lines(), 1)  # the statement continues on the next lines
+        self.assertGreaterEqual(check.height(), check.lines() * check.fontMetrics().lineSpacing())  # none of them is cut
+        self.assertEqual(check.height(), check.heightForWidth(check.width()))
+        one = check.height()
+        holder.resize(3000, 600)
+        for _ in range(5):
+            self.app.processEvents()
+        self.assertEqual(check.lines(), 1)
+        self.assertLess(check.height(), one)
+        seen = []
+        check.toggled.connect(seen.append)
+        self.assertFalse(check.isChecked())  # never ticked by the program
+        QTest.mouseClick(check, Qt.MouseButton.LeftButton, pos=QPoint(check.width() // 2, check.height() // 2))
+        self.assertTrue(check.isChecked())  # a press on the words is a press on the box
+        check.setChecked(False)
+        self.assertEqual(seen, [True, False])
+        self.assertFalse(check.grab().toImage().isNull())  # it draws
+
+    def test_a_caption_without_room_ends_in_an_ellipsis_and_is_whole_in_the_tooltip(self):
+        caption = "What the point-coordinate document must hold for the plate"
+        button = Button(caption)
+        self.assertIsInstance(button, QPushButton)
+        self.assertLessEqual(button.minimumSizeHint().width(), Button.LEAST)
+        self.assertGreater(QPushButton(caption).minimumSizeHint().width(), Button.LEAST)
+        holder = self.holder(button, 140)
+        self.assertLessEqual(button.width(), 140)
+        self.assertEqual(button.text(), caption)  # what it is called is unchanged
+        self.assertTrue(button.shown_text().endswith("…"))
+        self.assertEqual(button.toolTip(), caption)
+        holder.resize(1600, 600)
+        for _ in range(5):
+            self.app.processEvents()
+        self.assertEqual(button.shown_text(), caption)
+        self.assertEqual(button.toolTip(), "")
+        short = Button("Run")
+        self.assertEqual(short.minimumSizeHint().width(), QPushButton("Run").sizeHint().width())
+        told = Button(caption)
+        told.setToolTip("its own words")
+        self.holder(told, 140)
+        self.assertEqual(told.toolTip(), "its own words")  # a tooltip that was given is never replaced
+        self.assertFalse(told.grab().toImage().isNull())
+
+    def test_the_title_of_the_mac_picture_is_never_cut_by_the_edge_of_the_picture(self):
+        class View:
+            def __init__(self, count):
+                self.mac_fe_modes = tuple(range(7, 7 + count))
+                self.mac_experimental_modes = tuple(range(1, count + 1))
+                self.mac_values = tuple(tuple(1.0 if i == j else None if (i + j) % 5 == 4 else 0.1 for j in range(count))
+                                        for i in range(count))
+                self.assigned_cells = ((0, 0),)
+
+        lines = set()
+        for count in (1, 2, 4, 8, 12, 20, 30):
+            figure = rv.mac_figure(View(count))
+            title = figure.axes[0]._left_title
+            box = title.get_window_extent()
+            self.assertGreaterEqual(box.x0, 0.0, count)
+            self.assertLessEqual(box.x1, figure.bbox.x1, count)  # the whole title is inside the picture
+            self.assertGreaterEqual(box.y0, 0.0, count)
+            self.assertLessEqual(box.y1, figure.bbox.y1, count)
+            self.assertGreaterEqual(title.get_fontsize(), 7.0, count)  # and it stays readable
+            self.assertEqual(title.get_text().replace(";\n", "; "), "; ".join(rv.MAC_TITLE))  # every word of it
+            lines.add(title.get_text().count("\n") + 1)
+            self.assertTrue(rv.mac_plot(View(count)).startswith(b"\x89PNG"))
+        self.assertEqual(lines, {1, 2})  # two lines in a narrow picture, one in a wide one
 
 
 class ComparisonPageTests(r2._Project):
@@ -375,6 +484,146 @@ class TuningPageTests(_Tuning):
         self.assertEqual(tiles["E (Young's modulus)"].property("state"), rm.WARN)
         self.assertEqual(panel.beam_presentation.text(), rm.beam_presentation_text(panel.beam_block))
         self.assertIn(tiles["E (Young's modulus)"].note.text(), [n for _c, _v, n, _s in rm.beam_tiles(panel.beam_block)])
+
+    # ------------------------------------------------------------------------------------------ WINDOWS-PREVIEW-03-F1
+    def no_sideways_scroll(self, window, what):
+        area = window.stack.currentWidget()
+        for width, height in SIZES + tuple(reversed(SIZES)):  # made wider and made narrower
+            window.resize(width, height)
+            for _ in range(8):
+                self.app.processEvents()
+            self.assertEqual(area.horizontalScrollBar().maximum(), 0, (what, width))
+            self.assertLessEqual(area.widget().minimumSizeHint().width(), area.viewport().width(), (what, width))
+
+    def test_a_beam_result_fits_the_three_window_sizes(self):
+        window, panel = self.window()
+        self.beam(panel)
+        self.no_sideways_scroll(window, "beam, loaded")
+        self.assertTrue(panel.run_beam(), panel.beam_message.text())
+        self.app.processEvents()
+        self.assertIsNotNone(panel.beam_block)
+        self.no_sideways_scroll(window, "beam, result")
+        for fold in panel.findChildren(Fold):  # and with every part of the page opened
+            fold.expand()
+        self.no_sideways_scroll(window, "beam, result, all parts opened")
+
+    def test_an_isotropic_result_fits_the_three_window_sizes(self):
+        window, panel = self.window()
+        panel.set_workflow(rm.WORKFLOW_ISOTROPIC)
+        g = self.given["isotropic_plate"]
+        self.assertTrue(panel.choose_plate_file(g["unv"]))
+        self.wait(panel)
+        panel.set_quick(**{key: g["plate"][key] for key in ("length", "width", "thickness", "mass")})
+        self.no_sideways_scroll(window, "isotropic, loaded")
+        roles = [combo.currentData() for combo in panel.quick_role_combos.values()]
+        panel.set_quick(confirmed=True, fixed=True)
+        self.assertTrue(panel.run_quick(), panel.message.text())
+        self.wait(panel)
+        self.assertIsNotNone(panel.iso_block)
+        self.assertEqual([combo.currentData() for combo in panel.quick_role_combos.values()], roles)
+        self.no_sideways_scroll(window, "isotropic, result")
+        for fold in panel.findChildren(Fold):
+            fold.expand()
+        self.no_sideways_scroll(window, "isotropic, result, all parts opened")
+
+    def orthotropic(self, panel):
+        """A shape-tracked fit of the synthetic orthotropic plate, as the portable build's self-check makes it."""
+        panel.set_workflow(rm.WORKFLOW_ORTHOTROPIC)
+        g = self.given["orthotropic_plate"]
+        self.assertTrue(panel.choose_plate_file(g["unv"]))
+        self.wait(panel)
+        categories = dict(zip(rre.INPUT_NAMES, (rre.MEASURED,) * 4 + (rre.DECLARED,)))
+        panel.set_plate(source="synthetic sheet", categories=categories, **g["plate"],
+                        **dict(zip(("E1", "E2", "G12"), g["reference_mpa"])))
+        panel.choose_points_file(g["points"])
+        panel.set_mapping(evidence="synthetic grid sheet", frame=True, normal=True, session=True)
+        panel.parameterization.setCurrentIndex(panel.parameterization.findData(rft.FREE))
+        panel.review_shapes()
+        self.wait(panel)
+        most = {row["record"]: row["best_rank"] for row in panel.review["records_review"]}
+        panel.declared.setText(", ".join(f"{r}:{k}" for r, k in most.items() if r != k))
+        panel.track_check.setChecked(True)
+        panel.reg_fixed.setChecked(True)
+        self.assertTrue(panel.run(), panel.message.text())
+        self.wait(panel)
+        self.assertIsNotNone(panel.result, panel.message.text())
+        self.assertIsNotNone(panel.block)
+        return g
+
+    def test_an_orthotropic_result_is_compact_and_opening_its_parts_shows_every_table(self):
+        window, panel = self.window()
+        self.orthotropic(panel)
+        block, page = panel.block, window.stack.currentWidget().widget()
+        self.no_sideways_scroll(window, "orthotropic, result")
+        window.resize(1366, 768)
+        for _ in range(8):
+            self.app.processEvents()
+        # in view without a press: the status statement with its codes, the tiles, the verdict, the residuals, the export
+        self.assertTrue(panel.presentation.isVisible())
+        self.assertIn(block["label"], panel.presentation.text())  # the machine-readable label, unchanged
+        self.assertEqual(panel.presentation.text(), rm.presentation_text(block) + " | " + block["label"])
+        tiles = [panel.plate_tiles.layout().itemAt(i).widget() for i in range(panel.plate_tiles.layout().count())]
+        self.assertEqual([(t.caption.text(), t.value.text(), t.note.text()) for t in tiles],
+                         [(c, v, n) for c, v, n, _s in rm.plate_tiles(block)])  # every tile says what the model gave
+        self.assertTrue(all(tile.isVisible() for tile in tiles))
+        in_view = ["reg_statements", "frequencies", "plate_mac_change"]
+        for key in in_view:
+            self.assertTrue(panel._tables[key].isVisible(), key)
+        self.assertTrue(panel.plot.isVisible() and panel.plot.shown_width() > 100.0)  # the frequency error drawing
+        for widget in (panel.status, panel.quality, panel.validity, panel.reasons, panel.accuracy, panel.constants_note,
+                       panel.identity_statement, panel.uncertainty_note, panel.mac_change_title, panel.export_button,
+                       panel.summary_button, panel.uncertainty_button, panel.stability_button):
+            self.assertTrue(widget.isVisible(), widget.objectName() or widget.text()[:40])  # no warning is folded away
+        self.assertTrue(panel.export_button.isEnabled() and panel.summary_button.isEnabled())
+
+        def top(widget):
+            return widget.mapTo(page, QPoint(0, 0)).y()
+
+        # the export is beside the verdict: above the drawing and above every folded part, not at the end of the page
+        self.assertLess(top(panel.export_button), top(panel.plot))
+        self.assertLess(top(panel.export_button) - top(panel.presentation), 900)
+        folds = [panel.stiffness_fold, panel.identity_fold, panel.uncertainty_fold, panel.summary_fold, panel.branch_fold,
+                 panel.fit_fold, panel.diagnostics_fold]
+        for fold in folds:
+            self.assertTrue(fold.isVisible() and fold.toggle.isVisible(), fold.toggle.text())  # one press away
+            self.assertFalse(fold.toggle.isChecked(), fold.toggle.text())  # closed until asked
+            self.assertGreater(top(fold), top(panel._tables["frequencies"]), fold.toggle.text())
+        folded = sorted(key for key, table in panel._tables.items() if panel.results_card.isAncestorOf(table)
+                        and not table.isVisible())
+        self.assertEqual(folded, sorted(["assumptions", "correspondence", "diagnostics", "first_mode", "fit_quality", "minima",
+                                         "plate_identities", "plate_minima", "quantities", "reg_branch", "reg_constants",
+                                         "reg_fitted", "reg_fitted_groups", "reg_reference", "reg_result_frame",
+                                         "reg_stiffness", "reg_summary", "sensitivity", "surrogate"]))
+        cells = {key: panel.table_cells(key) for key in folded if key != "reg_summary"}  # a closed part keeps its numbers
+        self.assertEqual(cells["reg_stiffness"], [list(row) for row in rm.stiffness_rows(block)])
+        self.assertEqual(cells["reg_constants"], [list(row) for row in rm.constant_rows(block)])
+        self.assertEqual(cells["plate_identities"], [list(row) for row in rm.identity_rows(block)])
+        self.assertEqual(cells["reg_branch"], [list(row) for row in rm.branch_rows(block)])
+        self.assertEqual(len(panel.summary_points()), 10)
+        compact = page.height()
+        for fold in folds:
+            fold.toggle.click()  # the press a user makes
+        for _ in range(8):
+            self.app.processEvents()
+        result = sorted(key for key, table in panel._tables.items() if panel.results_card.isAncestorOf(table))
+        self.assertEqual(sorted(folded + in_view), result)
+        for key in result:
+            self.assertTrue(panel._tables[key].isVisible(), key)  # every table of the result is shown again
+        for label in panel.results_card.findChildren(QLabel, "sectionTitle"):
+            if label.text() in ("Input uncertainty: what was stated", "Local sensitivity of the estimates to each input",
+                                "Bending stiffness of the plate (in its edge axes)", "Convergence, rank and coupling"):
+                self.assertTrue(label.isVisible(), label.text())
+        self.assertEqual({key: panel.table_cells(key) for key in cells}, cells)  # and holds what it held
+        self.assertGreater(page.height(), compact + 2500)  # what the folding saves
+        self.no_sideways_scroll(window, "orthotropic, result, all parts opened")
+        # the exports are what they were: the document of the service and the readable summary
+        out = Path(self.folder.name) / "f1_plate.json"
+        self.assertTrue(panel.export(str(out)), panel.message.text())
+        self.assertEqual(json.loads(out.read_text(encoding="utf-8")),
+                         json.loads(json.dumps(rtp.spe.export_document(panel.result, block, panel.stability))))
+        text = Path(self.folder.name) / "f1_plate.txt"
+        self.assertTrue(panel.export_summary(str(text)))
+        self.assertEqual(text.read_text(encoding="utf-8"), panel.summary_document())
 
     def test_the_plate_result_parts_are_folded_not_removed(self):
         window, panel = self.window()

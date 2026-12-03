@@ -22,7 +22,8 @@ from new_gui import analyze_model as am
 from new_gui import research_tuning_model as rm
 from new_gui.diagnostic_panel import DiagnosticTable
 from new_gui.shape_panel import _label
-from new_gui.tuning_widgets import AssignmentGrid, Details, Fold, Picture, PointGrid, StatusLine, Tile, level_tiles
+from new_gui.tuning_widgets import (AssignmentGrid, Button, Details, Fold, Picture, PointGrid, StatusLine, Tile, WrapCheck,
+                                     level_tiles)
 from services import registered_ritz_estimation as rre
 from services import research_frequency_stability as rfs
 from services import research_frequency_tuning as rft
@@ -78,9 +79,8 @@ class _RoleChooser(QWidget):
         super().__init__()
         self.setObjectName(f"{prefix}_{record}")
         self.setStyleSheet(ROLE_STYLE)
-        row = QHBoxLayout(self)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(0)
+        row = _WrapRow(0)  # WINDOWS-PREVIEW-03-F1: the three buttons go to the next line before they widen the page
+        self.setLayout(row)
         self._group = QButtonGroup(self)
         self._group.setExclusive(True)
         self.buttons = []
@@ -94,7 +94,6 @@ class _RoleChooser(QWidget):
             self._group.addButton(button, index)
             row.addWidget(button)
             self.buttons.append(button)
-        row.addStretch(1)
         self.buttons[0].setChecked(True)
         self._group.idToggled.connect(lambda index, on: self.currentIndexChanged.emit(index) if on else None)
 
@@ -430,7 +429,7 @@ class ResearchTuningPanel(QWidget):
             field.setPlaceholderText("not chosen")
             field.setMinimumWidth(80)
             grid.addWidget(field, 2 * row + 1, 0, 1, 2)
-            button = QPushButton("Choose file...")
+            button = Button("Choose file...")
             button.setObjectName(f"tuningChoose_{key}")
             button.clicked.connect(lambda _c=False, k=key: self.choose_file(k))
             grid.addWidget(button, 2 * row + 1, 2)
@@ -454,7 +453,7 @@ class ResearchTuningPanel(QWidget):
         self.inputs_box = QVBoxLayout()
         inner.addLayout(self.inputs_box)
         row = QHBoxLayout()
-        self.open_button = QPushButton("Open result...")
+        self.open_button = Button("Open result...")
         self.open_button.setObjectName("tuningOpenResult")
         self.open_button.clicked.connect(lambda: self.open_result())
         row.addWidget(self.open_button)
@@ -483,11 +482,11 @@ class ResearchTuningPanel(QWidget):
         self.beam_file_field.setMinimumWidth(80)
         inner.addWidget(self.beam_file_field)
         row = _WrapRow()  # two wide buttons: the second goes below the first on a narrow page
-        self.beam_choose_button = QPushButton(rm.BEAM_CHOOSE)
+        self.beam_choose_button = Button(rm.BEAM_CHOOSE)
         self.beam_choose_button.setObjectName("beamChooseFile")
         self.beam_choose_button.clicked.connect(lambda: self.choose_beam_file())
         row.addWidget(self.beam_choose_button)
-        self.beam_open_button = QPushButton("Open beam result...")
+        self.beam_open_button = Button("Open beam result...")
         self.beam_open_button.setObjectName("beamOpen")
         self.beam_open_button.clicked.connect(lambda: self.open_beam_result())
         row.addWidget(self.beam_open_button)
@@ -579,7 +578,7 @@ class ResearchTuningPanel(QWidget):
             field.setMaximumWidth(width)
             take.addWidget(field)
             self.beam_fields[key] = field
-        self.beam_take_button = QPushButton("Take positions from the file")
+        self.beam_take_button = Button("Take positions from the file")
         self.beam_take_button.setObjectName("beamTakePositions")
         self.beam_take_button.setToolTip(rm.BEAM_TAKE_NOTE)
         self.beam_take_button.clicked.connect(lambda: self.take_beam_positions())
@@ -594,14 +593,14 @@ class ResearchTuningPanel(QWidget):
             self.beam_fields[key].textChanged.connect(lambda _t: self.beam_points.set_texts(
                 self.beam_fields["positions"].text(), self.beam_fields["signs"].text()))
         part.addWidget(self.beam_points_fold)
-        self.beam_applied = _Choice("beamSignsApplied", rm.BEAM_APPLIED_CHOICES, "Directions and the file's values")
+        self.beam_applied = _Choice("beamSignsApplied", rm.BEAM_APPLIED_CHOICES, "Directions and the file's values", wrap=True)
         self.beam_applied.changed.connect(self._beam_changed)
         part.addWidget(_label("Directions and the file's values"))
         part.addWidget(self.beam_applied)
         part.addWidget(Details(rm.BEAM_APPLIED_NOTE, "What the two options mean", "Hide"))
-        self.beam_transverse = QCheckBox(rm.BEAM_TRANSVERSE_CHECK)
+        self.beam_transverse = WrapCheck(rm.BEAM_TRANSVERSE_CHECK)
         self.beam_transverse.setObjectName("beamTransverse")
-        self.beam_reciprocity = QCheckBox(rm.BEAM_RECIPROCITY_CHECK)
+        self.beam_reciprocity = WrapCheck(rm.BEAM_RECIPROCITY_CHECK)
         self.beam_reciprocity.setObjectName("beamReciprocity")
         for check in (self.beam_transverse, self.beam_reciprocity):
             check.toggled.connect(lambda _on: self._beam_changed())
@@ -613,13 +612,13 @@ class ResearchTuningPanel(QWidget):
         self.beam_check.setVisible(False)
         form.addWidget(self.beam_check)
         row = _WrapRow()
-        self.beam_run_button = QPushButton("Estimate (analytical)")
+        self.beam_run_button = Button("Estimate (analytical)")
         self.beam_run_button.setObjectName("beamRun")
         self.beam_run_button.setProperty("kind", "primary")
         self.beam_run_button.setMinimumHeight(36)
         self.beam_run_button.clicked.connect(lambda: self.run_beam())
         row.addWidget(self.beam_run_button)
-        self.beam_export_button = QPushButton("Export beam result...")
+        self.beam_export_button = Button("Export beam result...")
         self.beam_export_button.setObjectName("beamExport")
         self.beam_export_button.setMinimumHeight(36)
         self.beam_export_button.clicked.connect(lambda: self.export_beam())
@@ -958,11 +957,11 @@ class ResearchTuningPanel(QWidget):
         self.solid_resources = _label("", "hint")
         inner.addWidget(self.solid_resources)
         row = _WrapRow()  # two wide buttons and the progress bar
-        self.solid_run_button = QPushButton("Calculate frequencies (one FE solve)...")
+        self.solid_run_button = Button("Calculate frequencies (one FE solve)...")
         self.solid_run_button.setObjectName("primary")
         self.solid_run_button.setMinimumHeight(36)
         self.solid_run_button.clicked.connect(lambda: self.run_solid())
-        self.solid_cancel_button = QPushButton("Stop calculation")
+        self.solid_cancel_button = Button("Stop calculation")
         self.solid_cancel_button.setMinimumHeight(36)
         self.solid_cancel_button.clicked.connect(lambda: self.cancel_solid())
         row.addWidget(self.solid_run_button)
@@ -1023,7 +1022,7 @@ class ResearchTuningPanel(QWidget):
         self.whatif_parameters_box = QVBoxLayout()
         inner.addLayout(self.whatif_parameters_box)
         row = QHBoxLayout()
-        self.whatif_button = QPushButton("Calculate What-If points...")
+        self.whatif_button = Button("Calculate What-If points...")
         self.whatif_button.setMinimumHeight(36)
         self.whatif_button.clicked.connect(lambda: self.run_whatif())
         row.addWidget(self.whatif_button)
@@ -1058,11 +1057,11 @@ class ResearchTuningPanel(QWidget):
         inner.addWidget(Details(rm.SANDWICH_INTRO, "About this trial and its limits", "Hide"))
         inner.addWidget(_label(rm.SANDWICH_STEPS, "hint"))
         row = _WrapRow()  # two wide buttons: the second goes below the first on a narrow page
-        self.sandwich_read_button = QPushButton(rm.SANDWICH_READ)
+        self.sandwich_read_button = Button(rm.SANDWICH_READ)
         self.sandwich_read_button.setObjectName("sandwichRead")
         self.sandwich_read_button.setMinimumHeight(32)
         self.sandwich_read_button.clicked.connect(lambda: self.read_sandwich())
-        self.sandwich_folder_button = QPushButton(rm.SANDWICH_FOLDER)
+        self.sandwich_folder_button = Button(rm.SANDWICH_FOLDER)
         self.sandwich_folder_button.setObjectName("sandwichArchiveFolder")
         self.sandwich_folder_button.setToolTip("The folder of the carbon project archive that holds fe_shapes (the validated "
                                                "FE shape packs of the +/-5 % states). Every pack is verified by content.")
@@ -1108,7 +1107,7 @@ class ResearchTuningPanel(QWidget):
         self.sandwich_records_box = QVBoxLayout()
         body.addLayout(self.sandwich_records_box)
         row = QHBoxLayout()
-        self.sandwich_run_button = QPushButton(rm.SANDWICH_CALCULATE)
+        self.sandwich_run_button = Button(rm.SANDWICH_CALCULATE)
         self.sandwich_run_button.setObjectName("sandwichCalculate")
         self.sandwich_run_button.setMinimumHeight(36)
         self.sandwich_run_button.clicked.connect(lambda: self.run_sandwich())
@@ -1140,7 +1139,7 @@ class ResearchTuningPanel(QWidget):
         self.sandwich_warnings.setObjectName("sandwichWarnings")
         result.addWidget(self.sandwich_warnings)
         row = QHBoxLayout()
-        self.sandwich_export_button = QPushButton(rm.SANDWICH_EXPORT)
+        self.sandwich_export_button = Button(rm.SANDWICH_EXPORT)
         self.sandwich_export_button.setObjectName("sandwichExport")
         self.sandwich_export_button.clicked.connect(lambda: self.export_sandwich())
         row.addWidget(self.sandwich_export_button)
@@ -1209,11 +1208,11 @@ class ResearchTuningPanel(QWidget):
         inner.addWidget(self.inp_fixed_note)
         self._build_isotropic_controls(inner)
         row = QHBoxLayout()
-        self.run_button = QPushButton("Run tuning")
+        self.run_button = Button("Run tuning")
         self.run_button.setObjectName("primary")
         self.run_button.setMinimumHeight(36)
         self.run_button.clicked.connect(lambda: self.run())
-        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button = Button("Cancel")
         self.cancel_button.setMinimumHeight(36)
         self.cancel_button.clicked.connect(lambda: self.cancel())
         row.addWidget(self.run_button)
@@ -1274,32 +1273,57 @@ class ResearchTuningPanel(QWidget):
         inner.addWidget(self.candidate_none)
         self.candidate_box = QVBoxLayout()
         inner.addLayout(self.candidate_box)
+        row = _WrapRow()  # three wide buttons; F1: beside the estimates, not at the end of the page
+        self.export_button = Button("Export proposal (JSON)...")
+        self.export_button.setObjectName("tuningExport")
+        self.export_button.clicked.connect(lambda: self.export())
+        row.addWidget(self.export_button)
+        self.summary_button = Button("Export readable summary (.txt)...")  # ABM-AUD-6: a registered result only
+        self.summary_button.setObjectName("tuningExportSummary")
+        self.summary_button.clicked.connect(lambda: self.export_summary())
+        row.addWidget(self.summary_button)
+        self.abaqus_button = Button(rm.ABAQUS_EXPORT)  # ABM-RITZ-EXPORT-1: every candidate, for a manual run
+        self.abaqus_button.setObjectName("tuningExportAbaqus")
+        self.abaqus_button.clicked.connect(lambda: self.export_abaqus())
+        row.addWidget(self.abaqus_button)
+        inner.addLayout(row)
+        self.abaqus_note = _label("", "hint")
+        self.abaqus_note.setObjectName("tuningExportAbaqusNote")
+        inner.addWidget(self.abaqus_note)
+        self.export_note = _label("", "hint")
+        inner.addWidget(self.export_note)
         self.plot = Picture("tuningPlot")  # WINDOWS-PREVIEW-03: never cut in a narrower window
         inner.addWidget(self.plot)
         self.result_boxes = {}
+        # WINDOWS-PREVIEW-03-F1: the frequency residuals (drawing and table) stay in view; every other table of the fit
+        # is one press away, in a part that opens with a click. No table is removed.
+        self.fit_fold = Fold("Fit details: spectral fit quality, fitted correspondence, measured / assumed / fitted quantities",
+                             name="Result: fit details")
         self.diagnostics_fold = Fold("Diagnostics: lowest record, fixed inputs, minima, convergence, sensitivity, surrogate",
                                      name="Result diagnostics")
-        shown_first = ("fit_quality", "correspondence", "quantities", "frequencies")
-        for key, title in (("fit_quality", "Spectral fit quality (separate from the optimizer status)"),
+        folded = {"fit_quality": self.fit_fold, "correspondence": self.fit_fold, "quantities": self.fit_fold}
+        for key, title in (("frequencies", "Frequencies: FIT and HOLDOUT"),
+                           ("fit_quality", "Spectral fit quality (separate from the optimizer status)"),
                            ("correspondence", "Frequency correspondence that was fitted (a hypothesis, not mode identity)"),
                            ("quantities", "What is measured, assumed, fitted and fixed"),
-                           ("frequencies", "Frequencies: FIT and HOLDOUT"),
                            ("first_mode", "Dependence on the lowest experimental record (it stays in the fit)"),
                            ("assumptions", "What the fixed inputs carry: factor on the estimated moduli"),
                            ("minima", "Minima reached from the starts"),
                            ("diagnostics", "Convergence, rank and coupling"),
                            ("sensitivity", "Sensitivity d ln f / d ln p (FIT rows, at the fitted point)"),
                            ("surrogate", "Surrogate check: Ritz against the stored Abaqus frequencies at the INP values")):
-            target = inner if key in shown_first else self.diagnostics_fold.inner
+            target = inner if key == "frequencies" else folded.get(key, self.diagnostics_fold).inner
             target.addWidget(_label(title, "sectionTitle"))
             box = QVBoxLayout()
             target.addLayout(box)
             self.result_boxes[key] = box
+        inner.addWidget(self.registered_details)  # the plate's own folded tables and the notes that stay in view
+        inner.addWidget(self.fit_fold)
         inner.addWidget(self.diagnostics_fold)
         inner.addWidget(_label("4. Stability: leave one FIT record out", "sectionTitle"))
         inner.addWidget(Details(rm.STABILITY_NOTE, "What the stability check does", "Hide"))
         row = QHBoxLayout()
-        self.stability_button = QPushButton("Check stability")
+        self.stability_button = Button("Check stability")
         self.stability_button.setObjectName("tuningStability")
         self.stability_button.setMinimumHeight(32)
         self.stability_button.clicked.connect(lambda: self.run_stability())
@@ -1324,25 +1348,6 @@ class ResearchTuningPanel(QWidget):
         self.influence_note = _label("", "hint")
         self.influence_note.setVisible(False)
         self.stability_boxes["stability_influence"][1].addWidget(self.influence_note)
-        row = _WrapRow()  # three wide buttons
-        self.export_button = QPushButton("Export proposal (JSON)...")
-        self.export_button.setObjectName("tuningExport")
-        self.export_button.clicked.connect(lambda: self.export())
-        row.addWidget(self.export_button)
-        self.summary_button = QPushButton("Export readable summary (.txt)...")  # ABM-AUD-6: a registered result only
-        self.summary_button.setObjectName("tuningExportSummary")
-        self.summary_button.clicked.connect(lambda: self.export_summary())
-        row.addWidget(self.summary_button)
-        self.abaqus_button = QPushButton(rm.ABAQUS_EXPORT)  # ABM-RITZ-EXPORT-1: every candidate, for a manual run
-        self.abaqus_button.setObjectName("tuningExportAbaqus")
-        self.abaqus_button.clicked.connect(lambda: self.export_abaqus())
-        row.addWidget(self.abaqus_button)
-        inner.addLayout(row)
-        self.abaqus_note = _label("", "hint")
-        self.abaqus_note.setObjectName("tuningExportAbaqusNote")
-        inner.addWidget(self.abaqus_note)
-        self.export_note = _label("", "hint")
-        inner.addWidget(self.export_note)
         self.results_card.setVisible(False)
         return self.results_card
 
@@ -1354,7 +1359,7 @@ class ResearchTuningPanel(QWidget):
         inner.addWidget(_label(rm.REGISTERED_TITLE, "cardTitle"))
         inner.addWidget(Details(rm.REGISTERED_INTRO, "About this route", "Hide"))
         row = QHBoxLayout()
-        self.use_registered_button = QPushButton("Use the comparison shown on Analyze")
+        self.use_registered_button = Button("Use the comparison shown on Analyze")
         self.use_registered_button.setObjectName("tuningUseRegistered")
         self.use_registered_button.clicked.connect(lambda: self.use_registered())
         row.addWidget(self.use_registered_button)
@@ -1395,15 +1400,15 @@ class ResearchTuningPanel(QWidget):
         self.plate_field.setMinimumWidth(80)
         inner.addWidget(self.plate_field)
         row = _WrapRow()  # two wide buttons: the second goes below the first on a narrow page
-        self.plate_button = QPushButton(rm.STANDALONE_CHOOSE)
+        self.plate_button = Button(rm.STANDALONE_CHOOSE)
         self.plate_button.setObjectName("tuningChoosePlateFile")
         self.plate_button.clicked.connect(lambda: self.choose_plate_file())
         row.addWidget(self.plate_button)
-        self.iso_open_button = QPushButton("Open isotropic result...")  # ISOTROPIC-PLATE-ESTIMATION-01
+        self.iso_open_button = Button("Open isotropic result...")  # ISOTROPIC-PLATE-ESTIMATION-01
         self.iso_open_button.setObjectName("isoOpen")
         self.iso_open_button.clicked.connect(lambda: self.open_isotropic_result())
         row.addWidget(self.iso_open_button)
-        self.plate_open_button = QPushButton("Open result...")  # the saved result of an orthotropic plate
+        self.plate_open_button = Button("Open result...")  # the saved result of an orthotropic plate
         self.plate_open_button.setObjectName("tuningOpenPlateResult")
         self.plate_open_button.clicked.connect(lambda: self.open_result())
         row.addWidget(self.plate_open_button)
@@ -1448,7 +1453,7 @@ class ResearchTuningPanel(QWidget):
         self.quick_statement = _label(rm.QUICK_STATEMENT)
         self.quick_statement.setObjectName("quickStatement")
         box.addWidget(self.quick_statement)
-        self.quick_confirm = QCheckBox(rm.QUICK_CONFIRM)  # never ticked by the program
+        self.quick_confirm = WrapCheck(rm.QUICK_CONFIRM)  # never ticked by the program
         self.quick_confirm.setObjectName("quickConfirm")
         self.quick_confirm.toggled.connect(lambda _on: self._refresh())
         box.addWidget(self.quick_confirm)
@@ -1481,7 +1486,7 @@ class ResearchTuningPanel(QWidget):
         modes.addWidget(Details(rm.QUICK_RANK_TEXT, "How ranks and roles are used", "Hide"))
         self.quick_records_box = QVBoxLayout()
         modes.addLayout(self.quick_records_box)
-        self.quick_fixed = QCheckBox(rm.QUICK_FIX)  # never ticked by the program
+        self.quick_fixed = WrapCheck(rm.QUICK_FIX)  # never ticked by the program
         self.quick_fixed.setObjectName("quickFixed")
         self.quick_fixed.toggled.connect(lambda _on: self._refresh())
         modes.addWidget(self.quick_fixed)
@@ -1489,13 +1494,13 @@ class ResearchTuningPanel(QWidget):
         box.addWidget(self.quick_modes)
         self.quick_rank_fields, self.quick_role_combos = {}, {}
         row = QHBoxLayout()
-        self.quick_run_button = QPushButton(rm.QUICK_RUN)
+        self.quick_run_button = Button(rm.QUICK_RUN)
         self.quick_run_button.setObjectName("quickCalculate")
         self.quick_run_button.setProperty("kind", "primary")
         self.quick_run_button.setMinimumHeight(36)
         self.quick_run_button.clicked.connect(lambda: self.run_quick())
         row.addWidget(self.quick_run_button)
-        self.quick_cancel_button = QPushButton("Cancel")
+        self.quick_cancel_button = Button("Cancel")
         self.quick_cancel_button.setObjectName("quickCancel")
         self.quick_cancel_button.setMinimumHeight(36)
         self.quick_cancel_button.clicked.connect(lambda: self.cancel())
@@ -1590,7 +1595,7 @@ class ResearchTuningPanel(QWidget):
         grid.setContentsMargins(10, 8, 10, 8)
         grid.setHorizontalSpacing(10)  # the table stays inside a 900 px window with any font
         grid.setVerticalSpacing(4)
-        for column, (text, width) in enumerate((("Record", 50), ("Frequency (Hz)", 95), ("Plate mode rank", 95), ("Role", 250))):
+        for column, (text, width) in enumerate((("Record", 50), ("Frequency (Hz)", 95), ("Plate mode rank", 95), ("Role", 0))):
             grid.addWidget(_label(text, "gridHead"), 0, column)
             grid.setColumnMinimumWidth(column, width)
         grid.setColumnStretch(4, 1)
@@ -1754,13 +1759,13 @@ class ResearchTuningPanel(QWidget):
             self.reg_axes[key] = choice
         form.addLayout(axes)
         row = QHBoxLayout()
-        self.take_fe_button = QPushButton("Take length and width from the FE model")
+        self.take_fe_button = Button("Take length and width from the FE model")
         self.take_fe_button.setObjectName("regTakeFe")
         self.take_fe_button.clicked.connect(lambda: self.take_fe_dimensions())
         row.addWidget(fe_only(self.take_fe_button))
         row.addStretch(1)
         form.addLayout(row)
-        self.reg_linked = QCheckBox(rm.LINK_CHECK)  # a short caption: a check box does not wrap its text
+        self.reg_linked = WrapCheck(rm.LINK_CHECK)
         self.reg_linked.setObjectName("regLinked")
         self.reg_linked.toggled.connect(lambda _on: self._registered_changed())
         form.addWidget(fe_only(self.reg_linked))
@@ -1783,15 +1788,15 @@ class ResearchTuningPanel(QWidget):
         self.reference_captions = {}
         for column, key in enumerate(("E1", "E2", "G12")):
             self.reference_captions[key] = _label(f"Reference {key} (MPa)")
-            reference.addWidget(self.reference_captions[key], 0, 2 * column)
+            reference.addWidget(self.reference_captions[key], 0, column)  # F1: the caption above its field
             field = QLineEdit()
             field.setObjectName(f"reg_{key}")
             field.setAccessibleName(f"Reference {key} (MPa)")
             field.setMinimumWidth(70)
             field.textChanged.connect(lambda _t: self._registered_changed())
-            reference.addWidget(field, 0, 2 * column + 1)
-            reference.setColumnStretch(2 * column + 1, 1)
-            reference.setColumnMinimumWidth(2 * column, 120)  # a wrapping caption asks for no width of its own
+            reference.addWidget(field, 1, column)
+            reference.setColumnStretch(column, 1)
+            reference.setColumnMinimumWidth(column, 110)  # a wrapping caption asks for no width of its own
             self.reg_fields[key] = field
         form.addLayout(reference)
         form = outer
@@ -1807,7 +1812,7 @@ class ResearchTuningPanel(QWidget):
         outer.addWidget(self.review_area)
         form.addWidget(_label("Shape review", "sectionTitle"))
         row = QHBoxLayout()
-        self.review_button = QPushButton("Review Ritz shapes")
+        self.review_button = Button("Review Ritz shapes")
         self.review_button.setObjectName("regReview")
         self.review_button.setMinimumHeight(32)
         self.review_button.clicked.connect(lambda: self.review_shapes())
@@ -1843,7 +1848,7 @@ class ResearchTuningPanel(QWidget):
         self.shape_limits.setVisible(False)
         form.addWidget(self.shape_limits)
         row = QHBoxLayout()
-        self.shape_export_button = QPushButton("Export shape review...")
+        self.shape_export_button = Button("Export shape review...")
         self.shape_export_button.setObjectName("tuningExportShapeReview")
         self.shape_export_button.clicked.connect(lambda: self.export_shape_review())
         self.shape_export_button.setVisible(False)
@@ -1854,7 +1859,7 @@ class ResearchTuningPanel(QWidget):
         self.shape_export_note.setObjectName("tuningShapeExportNote")
         self.shape_export_note.setVisible(False)
         form.addWidget(self.shape_export_note)
-        self.track_check = QCheckBox(rm.TRACK_CHECK)  # PLATE-DIRECT-TRACKED-FIT-01; never ticked by the program
+        self.track_check = WrapCheck(rm.TRACK_CHECK)  # PLATE-DIRECT-TRACKED-FIT-01; never ticked by the program
         self.track_check.setObjectName("tuningTrackBranches")
         self.track_check.toggled.connect(lambda _on: self._track_toggled())
         self.track_note = Details(rm.TRACK_TEXT, "What this statement means", "Hide")
@@ -1863,7 +1868,7 @@ class ResearchTuningPanel(QWidget):
             form.addWidget(widget)
         form = outer
         form.addWidget(_label("Correspondence", "sectionTitle"))
-        self.reg_fixed = QCheckBox(rm.FIX_CHECK)
+        self.reg_fixed = WrapCheck(rm.FIX_CHECK)
         self.reg_fixed.setObjectName("regFixed")
         self.reg_fixed.toggled.connect(lambda on: self._fix_toggled(on))
         form.addWidget(self.reg_fixed)
@@ -1882,7 +1887,7 @@ class ResearchTuningPanel(QWidget):
         self.iso_mode.setToolTip("Declared and held: the nu entered with the plate is used as it is. Estimated on a profile: "
                                  "nu is looked for over the whole admissible range, and the nu entered with the plate is only "
                                  "the reference at which the ranks name the Ritz modes.")
-        self.iso_run_button = QPushButton(rm.ISO_RUN)
+        self.iso_run_button = Button(rm.ISO_RUN)
         self.iso_run_button.setObjectName("isoRun")
         self.iso_run_button.setProperty("kind", "primary")
         self.iso_run_button.setMinimumHeight(36)
@@ -1937,7 +1942,7 @@ class ResearchTuningPanel(QWidget):
         self.iso_notes.setObjectName("isoNotes")
         inner.addWidget(self.iso_notes)
         row = QHBoxLayout()
-        self.iso_export_button = QPushButton("Export isotropic result...")
+        self.iso_export_button = Button("Export isotropic result...")
         self.iso_export_button.setObjectName("isoExport")
         self.iso_export_button.clicked.connect(lambda: self.export_isotropic())
         row.addWidget(self.iso_export_button)
@@ -2113,11 +2118,11 @@ class ResearchTuningPanel(QWidget):
         self.points_field.setMinimumWidth(80)
         form.addWidget(only(self.points_field))
         row = QHBoxLayout()
-        self.points_button = QPushButton(rm.MAPPING_CHOOSE)
+        self.points_button = Button(rm.MAPPING_CHOOSE)
         self.points_button.setObjectName("tuningChoosePoints")
         self.points_button.clicked.connect(lambda: self.choose_points_file())
         row.addWidget(only(self.points_button))
-        self.points_clear_button = QPushButton("Remove the document")
+        self.points_clear_button = Button("Remove the document")
         self.points_clear_button.setObjectName("tuningClearPoints")
         self.points_clear_button.clicked.connect(lambda: self.clear_points())
         row.addWidget(only(self.points_clear_button))
@@ -2139,7 +2144,7 @@ class ResearchTuningPanel(QWidget):
         for key, caption, hint in (("frame", rm.MAPPING_FRAME_CHECK, rm.MAPPING_FRAME_TEXT),
                                    ("normal", rm.MAPPING_NORMAL_CHECK, ""),
                                    ("session", rm.MAPPING_SESSION_CHECK, rm.MAPPING_SESSION_TEXT)):
-            check = QCheckBox(caption)
+            check = WrapCheck(caption)
             check.setObjectName(f"tuningMap_{key}")
             check.toggled.connect(lambda _on: self._mapping_edited())
             check.setToolTip(hint)
@@ -2150,7 +2155,7 @@ class ResearchTuningPanel(QWidget):
 
     def _build_shape_view(self, form) -> None:
         """One measured shape beside one Ritz shape, chosen by the reader. A drawing of the review; it selects nothing."""
-        row = QHBoxLayout()
+        row = _WrapRow()  # F1: the two drop-downs go to the next line before they widen the page
         self.shape_record = QComboBox()
         self.shape_record.setObjectName("tuningShapeRecord")
         self.shape_record.setAccessibleName("Shape drawing: experimental record")
@@ -2161,7 +2166,6 @@ class ResearchTuningPanel(QWidget):
         self.shape_rank_caption = QLabel("beside Ritz mode")
         for widget in (self.shape_caption, self.shape_record, self.shape_rank_caption, self.shape_rank):
             row.addWidget(widget)
-        row.addStretch(1)
         form.addLayout(row)
         self.shape_record.currentIndexChanged.connect(lambda _i: self._shape_record_changed())
         self.shape_rank.currentIndexChanged.connect(lambda _i: self._show_shape_plot())
@@ -2216,7 +2220,12 @@ class ResearchTuningPanel(QWidget):
         self.review_note.setText(rm.STANDALONE_RANK_NOTE if standalone else rm.RANK_ONLY_NOTE)
 
     def _build_registered_results(self) -> QFrame:
-        """The registered route's own statements, above the common tables; hidden for an INP result."""
+        """The registered route's own statements, above the common tables; hidden for an INP result.
+
+        WINDOWS-PREVIEW-03-F1: the verdict (status statement, tiles, the seven statements) is the part returned here.
+        Everything else of the plate result is in ``registered_details``, placed under the frequency residuals: the
+        notes and warnings stay in view, and each group of tables opens with a click. No table, note or value is
+        removed; ``registered_result_boxes`` holds the same boxes under the same keys."""
         frame = QFrame()
         inner = QVBoxLayout(frame)
         inner.setContentsMargins(0, 0, 0, 0)
@@ -2225,76 +2234,90 @@ class ResearchTuningPanel(QWidget):
         inner.addWidget(self.presentation)
         self.plate_tiles = self._tile_row("tuningPlateTiles")
         inner.addWidget(self.plate_tiles)
-        self.registered_result_boxes = {}
+        self.registered_result_boxes = boxes = {}
         self._registered_titles, self._standalone_titles = [], []  # shown for one route only
-        for key, title in (("reg_summary", "Research summary in ten points (the same facts as the tables below)"),
-                           ("reg_statements", "Seven separate statements (none implies another)"),
-                           ("reg_stiffness", "Bending stiffness of the plate (in its edge axes)"),
-                           ("reg_constants", "Engineering constants, conditional"),
-                           ("plate_minima", "Minima reached from the starts: competing hypotheses, none is chosen"),
-                           ("plate_identities", "Mode identities and ambiguity: every identity is unresolved"),
-                           ("reg_unc_inputs", "Input uncertainty: what was stated"),
-                           ("reg_unc_sensitivity", "Local sensitivity of the estimates to each input"),
-                           ("reg_unc_ranges", "Estimates at the ends of the stated ranges (one input at a time)")):
-            box = QVBoxLayout()
-            self.registered_result_boxes[key] = box
-            if key == "reg_summary":  # WINDOWS-PREVIEW-03: the tiles and tables come first; the summary opens with a click
-                self.summary_fold = Fold(title, name="Plate result: research summary")
-                self.summary_fold.inner.addLayout(box)
-                inner.addWidget(self.summary_fold)
-                continue
+
+        def part(target, key, title, only=None):
             caption = _label(title, "sectionTitle")
-            inner.addWidget(caption)
-            if key.startswith("plate_"):
-                self._standalone_titles.append(caption)
-            inner.addLayout(box)
+            target.addWidget(caption)
+            if only is not None:
+                only.append(caption)
+            boxes[key] = QVBoxLayout()
+            target.addLayout(boxes[key])
+            return caption
+
+        part(inner, "reg_statements", "Seven separate statements (none implies another)")
+        self.registered_details = QFrame()
+        inner = QVBoxLayout(self.registered_details)
+        inner.setContentsMargins(0, 0, 0, 0)
+        inner.setSpacing(8)
+        # a tracked fit: how each measured shape agrees before and after it (PLATE-DIRECT-TRACKED-FIT-01), in view
+        self.mac_change_title = _label(rm.MAC_CHANGE_TITLE, "sectionTitle")
+        self.mac_change_title.setVisible(False)
+        inner.addWidget(self.mac_change_title)
+        boxes["plate_mac_change"] = QVBoxLayout()
+        inner.addLayout(boxes["plate_mac_change"])
+        # stiffness and constants: the condition of the constants stays in view
+        self.constants_note = _label("", "warnings")
+        self.constants_note.setObjectName("tuningConstantsNote")
+        inner.addWidget(self.constants_note)
+        self.stiffness_fold = Fold("Bending stiffness and engineering constants (tables)", name="Plate result: stiffness and constants")
+        inner.addWidget(self.stiffness_fold)
+        part(self.stiffness_fold.inner, "reg_stiffness", "Bending stiffness of the plate (in its edge axes)")
+        self.stiffness_note = _label("", "hint")
+        boxes["reg_stiffness"].addWidget(self.stiffness_note)
+        part(self.stiffness_fold.inner, "reg_constants", "Engineering constants, conditional")
+        # minima and identities of a standalone plate: the ambiguity statement stays in view
         self.identity_statement = _label("", "warnings")
         self.identity_statement.setObjectName("tuningIdentityStatement")
-        self.registered_result_boxes["plate_identities"].addWidget(self.identity_statement)
-        self._standalone_titles.append(self.identity_statement)
-        self.uncertainty_note = _label(rm.UNCERTAINTY_NONE, "warnings")
-        self.uncertainty_note.setObjectName("tuningUncertaintyNote")
-        self.registered_result_boxes["reg_unc_inputs"].addWidget(_label(rm.UNCERTAINTY_NOTE, "hint"))
+        inner.addWidget(self.identity_statement)
+        self.identity_fold = Fold("Minima reached from the starts and mode identities (tables)", name="Plate result: minima and identities")
+        inner.addWidget(self.identity_fold)
+        self._standalone_titles += [self.identity_statement, self.identity_fold]
+        part(self.identity_fold.inner, "plate_minima", "Minima reached from the starts: competing hypotheses, none is chosen",
+             self._standalone_titles)
+        part(self.identity_fold.inner, "plate_identities", "Mode identities and ambiguity: every identity is unresolved",
+             self._standalone_titles)
+        # input uncertainty: its command and its state stay in view
         row = QHBoxLayout()
-        self.uncertainty_button = QPushButton("Assess input sensitivity and ranges")
+        self.uncertainty_button = Button("Assess input sensitivity and ranges")
         self.uncertainty_button.setObjectName("tuningUncertainty")
         self.uncertainty_button.setMinimumHeight(32)
         self.uncertainty_button.clicked.connect(lambda: self.run_uncertainty())
         row.addWidget(self.uncertainty_button)
         row.addStretch(1)
-        self.registered_result_boxes["reg_unc_inputs"].addLayout(row)
-        self.registered_result_boxes["reg_unc_inputs"].addWidget(self.uncertainty_note)
-        self.stiffness_note = _label("", "hint")
-        self.registered_result_boxes["reg_stiffness"].addWidget(self.stiffness_note)
-        self.constants_note = _label("", "warnings")
-        self.constants_note.setObjectName("tuningConstantsNote")
-        self.registered_result_boxes["reg_constants"].addWidget(self.constants_note)
-        self.branch_fold = Fold("Branch tracking and shape tables at the fitted values", expanded=True,
-                                name="Plate result: shape tables")
+        inner.addLayout(row)
+        self.uncertainty_note = _label(rm.UNCERTAINTY_NONE, "warnings")
+        self.uncertainty_note.setObjectName("tuningUncertaintyNote")
+        inner.addWidget(self.uncertainty_note)
+        self.uncertainty_fold = Fold("Input uncertainty: what was stated, local sensitivity, ends of the stated ranges (tables)",
+                                     name="Plate result: input uncertainty")
+        inner.addWidget(self.uncertainty_fold)
+        self.uncertainty_fold.inner.addWidget(_label(rm.UNCERTAINTY_NOTE, "hint"))
+        part(self.uncertainty_fold.inner, "reg_unc_inputs", "Input uncertainty: what was stated")
+        part(self.uncertainty_fold.inner, "reg_unc_sensitivity", "Local sensitivity of the estimates to each input")
+        part(self.uncertainty_fold.inner, "reg_unc_ranges", "Estimates at the ends of the stated ranges (one input at a time)")
+        # WINDOWS-PREVIEW-03: the ten-point summary repeats the tables; it opens with a click
+        self.summary_fold = Fold("Research summary in ten points (the same facts as the tables)", name="Plate result: research summary")
+        boxes["reg_summary"] = QVBoxLayout()
+        self.summary_fold.inner.addLayout(boxes["reg_summary"])
+        inner.addWidget(self.summary_fold)
+        self.branch_fold = Fold("Branch tracking and shape tables at the fitted values", name="Plate result: shape tables")
         inner.addWidget(self.branch_fold)
         inner = self.branch_fold.inner
-        self.mac_change_title = _label(rm.MAC_CHANGE_TITLE, "sectionTitle")  # PLATE-DIRECT-TRACKED-FIT-01
-        self.mac_change_title.setVisible(False)
-        inner.addWidget(self.mac_change_title)
-        self.registered_result_boxes["plate_mac_change"] = QVBoxLayout()
-        inner.addLayout(self.registered_result_boxes["plate_mac_change"])
         for key, title in (("reg_branch", "Fixed branches: from the reviewed reference to the fitted values"),
                            ("reg_fitted", "The fixed correspondence against the Ritz shapes at the fitted values"),
                            ("reg_fitted_groups", "Close Ritz modes at the fitted values"),
                            ("reg_reference", "The fixed correspondence against the reviewed shapes (reference constants)"),
                            ("reg_result_frame", "How the Ritz rectangle was tied to the registered frame")):
-            caption = _label(title, "sectionTitle")
-            inner.addWidget(caption)
-            self._registered_titles.append(caption)
-            box = QVBoxLayout()
-            inner.addLayout(box)
-            self.registered_result_boxes[key] = box
+            caption = part(inner, key, title, self._registered_titles)
         self.result_frame_title = caption
         self.branch_statement = _label("", "hint")
         self.branch_statement.setObjectName("tuningBranchStatement")
-        self.registered_result_boxes["reg_branch"].addWidget(self.branch_statement)
+        boxes["reg_branch"].addWidget(self.branch_statement)
         self._registered_titles.append(self.branch_statement)
         frame.setVisible(False)
+        self.registered_details.setVisible(False)
         return frame
 
     def _plate(self) -> tuple:
@@ -2921,6 +2944,7 @@ class ResearchTuningPanel(QWidget):
         """The registered route's statements, stiffnesses, constants, branches and correspondence of a result."""
         self.block = block
         self.registered_results.setVisible(True)
+        self.registered_details.setVisible(True)
         verdict = block["presentation"]["verdict"]
         standalone = rm.is_standalone(block)
         self.presentation.setText(rm.presentation_text(block) + " | " + (block["label"] if standalone else rre.LABEL))
@@ -3027,6 +3051,7 @@ class ResearchTuningPanel(QWidget):
         self.uncertainty = uncertainty
         boxes = self.registered_result_boxes
         if uncertainty:
+            self.uncertainty_fold.expand()  # an assessment that was just made or reopened is shown, not hidden
             self._table("reg_unc_inputs", boxes["reg_unc_inputs"], rm.UNCERTAINTY_INPUT_HEADERS,
                         rm.uncertainty_input_rows(uncertainty), 2)
             self._table("reg_unc_sensitivity", boxes["reg_unc_sensitivity"], rm.SENSITIVITY_HEADERS,
@@ -3123,7 +3148,7 @@ class ResearchTuningPanel(QWidget):
         grid.setHorizontalSpacing(16)
         grid.setVerticalSpacing(4)
         # WINDOWS-PREVIEW-02: the widths leave the page inside a 900 px window (the rank text wraps)
-        for column, (text, share, width) in enumerate(zip(RECORD_HEADERS, (0, 0, 0, 1), (80, 110, 250, 150))):
+        for column, (text, share, width) in enumerate(zip(RECORD_HEADERS, (0, 0, 0, 1), (60, 90, 0, 110))):
             grid.addWidget(_label(text, "sectionTitle"), 0, column)
             grid.setColumnStretch(column, share)
             grid.setColumnMinimumWidth(column, width)  # the labels wrap and never ask for a width of their own
@@ -3999,6 +4024,7 @@ class ResearchTuningPanel(QWidget):
             self._table(key, None, (), (), 0)
         self.uncertainty_note.setText(rm.UNCERTAINTY_NONE)
         self.registered_results.setVisible(False)
+        self.registered_details.setVisible(False)
         for label in (self.status, self.quality, self.validity, self.reasons, self.accuracy):
             label.setText("")
         self._clear_stability()
@@ -4025,6 +4051,7 @@ class ResearchTuningPanel(QWidget):
             self._show_registered(block)
         else:
             self.registered_results.setVisible(False)
+            self.registered_details.setVisible(False)
         for label, state in ((self.status, head["state"]), (self.quality, head["fit_state"]), (self.validity, "blocked")):
             label.setProperty("state", state)  # never the success colour for a HIGH MISFIT or a HOLDOUT disagreement
             label.style().unpolish(label)

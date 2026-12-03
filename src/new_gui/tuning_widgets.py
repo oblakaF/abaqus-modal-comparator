@@ -5,16 +5,122 @@ from __future__ import annotations
 
 import html
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QRect, QSize, Qt, Signal
 from PySide6.QtGui import QFont, QFontMetrics, QPixmap
-from PySide6.QtWidgets import (QComboBox, QFrame, QGridLayout, QLabel, QLineEdit, QPushButton, QSizePolicy, QToolButton,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QGridLayout, QLabel, QLineEdit, QPushButton, QSizePolicy, QStyle,
+                               QStyleOptionButton, QStylePainter, QToolButton, QVBoxLayout, QWidget)
 
 from new_gui.shape_panel import _label
 
 SHOW, HIDE = "Show details", "Hide details"
 NOT_SET = "—"
 MODES = 12  # bending modes offered by the assignment grid (a higher one is written in the text entry)
+
+
+class Button(QPushButton):
+    """WINDOWS-PREVIEW-03-F1: a button whose caption never widens the page. With room it is the plain button; where the
+    page is narrower than the caption (a narrow window, a wide font) the caption ends in an ellipsis and is whole in the
+    tooltip. ``text()`` is always the whole caption."""
+
+    LEAST = 96  # a button is never narrower than this, or than its caption if that is shorter
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, self.sizePolicy().verticalPolicy())
+        self._own_tip = False
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        hint = super().sizeHint()
+        return QSize(min(hint.width(), self.LEAST), hint.height())
+
+    def _missing(self) -> int:
+        return super().sizeHint().width() - self.width()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        cut = self._missing() > 0
+        if cut and (self._own_tip or not self.toolTip()):
+            self.setToolTip(self.text())
+            self._own_tip = True
+        elif not cut and self._own_tip:
+            self.setToolTip("")
+            self._own_tip = False
+
+    def shown_text(self) -> str:
+        """The caption as it is drawn at the present width."""
+        missing = self._missing()
+        if missing <= 0:
+            return self.text()
+        metrics = self.fontMetrics()
+        return metrics.elidedText(self.text(), Qt.TextElideMode.ElideRight,
+                                  max(0, metrics.horizontalAdvance(self.text()) - missing))
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        option.text = self.shown_text()
+        QStylePainter(self).drawControl(QStyle.ControlElement.CE_PushButton, option)
+
+
+class WrapCheck(QCheckBox):
+    """WINDOWS-PREVIEW-03-F1: a check box whose statement continues on the next line instead of widening the page. It
+    is the check box it replaces in every other respect: the same text, state, signals and name; a press anywhere on
+    the box or its words toggles it."""
+
+    LEAST = 160  # the words wrap down to this width
+
+    def __init__(self, text: str = ""):
+        super().__init__(text)
+        policy = QSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+
+    def _parts(self) -> tuple:
+        """(option, indicator size, left edge of the words)"""
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        style = self.style()
+        box = style.subElementRect(QStyle.SubElement.SE_CheckBoxIndicator, option, self).size()
+        gap = style.pixelMetric(QStyle.PixelMetric.PM_CheckBoxLabelSpacing, option, self)
+        return option, box, box.width() + max(gap, 6)
+
+    FLAGS = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap)
+
+    def _words(self, width: int, left: int) -> QRect:
+        return self.fontMetrics().boundingRect(0, 0, max(1, width - left), 100000, self.FLAGS, self.text())
+
+    def hasHeightForWidth(self) -> bool:  # noqa: N802
+        return True
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802
+        _option, box, left = self._parts()
+        return max(box.height(), self._words(width, left).height()) + 4
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        _option, box, left = self._parts()
+        words = self._words(100000, left)
+        return QSize(left + words.width() + 4, max(box.height(), words.height()) + 4)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        hint = self.sizeHint()
+        return QSize(min(hint.width(), self.LEAST), hint.height())
+
+    def hitButton(self, pos) -> bool:  # noqa: N802
+        return self.rect().contains(pos)
+
+    def lines(self) -> int:
+        """How many lines the statement takes at the present width."""
+        _option, _box, left = self._parts()
+        return max(1, round(self._words(self.width(), left).height() / max(1, self.fontMetrics().lineSpacing())))
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        option, box, left = self._parts()
+        painter = QStylePainter(self)
+        line = max(box.height(), self.fontMetrics().lineSpacing())
+        option.rect = QRect(0, 2 + (line - box.height()) // 2, box.width(), box.height())
+        painter.drawPrimitive(QStyle.PrimitiveElement.PE_IndicatorCheckBox, option)
+        painter.setPen(self.palette().color(self.foregroundRole()))
+        painter.drawText(QRect(left, 2, max(1, self.width() - left), max(1, self.height() - 2)), self.FLAGS, self.text())
 
 
 class Details(QWidget):
@@ -27,7 +133,7 @@ class Details(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(2)
-        self.toggle = QPushButton(show)
+        self.toggle = Button(show)  # a long caption never widens the page
         self.toggle.setObjectName("detailsToggle")
         self.toggle.setCheckable(True)
         self.toggle.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -128,7 +234,7 @@ class AssignmentGrid(QFrame):
         self.setObjectName("entryGrid")
         self.grid = QGridLayout(self)
         self.grid.setContentsMargins(10, 8, 10, 8)
-        self.grid.setHorizontalSpacing(14)
+        self.grid.setHorizontalSpacing(10)
         self.grid.setVerticalSpacing(4)
         self.rows: dict = {}
         self._quiet = False
@@ -136,7 +242,7 @@ class AssignmentGrid(QFrame):
     def set_records(self, records) -> None:
         _clear(self.grid)
         self.rows = {}
-        _head(self.grid, (("Record", 60, 0), ("Frequency (Hz)", 110, 0), ("Bending mode", 110, 0), ("Role", 130, 0), ("", 1, 1)))
+        _head(self.grid, (("Record", 40, 0), ("Frequency (Hz)", 90, 0), ("Bending mode", 90, 0), ("Role", 100, 0), ("", 1, 1)))
         for line, (record, hz) in enumerate(records, start=1):
             self.grid.addWidget(QLabel(str(record)), line, 0)
             self.grid.addWidget(QLabel(f"{hz:.4f}"), line, 1)
@@ -206,7 +312,7 @@ class PointGrid(QFrame):
         self.setObjectName("entryGrid")
         self.grid = QGridLayout(self)
         self.grid.setContentsMargins(10, 8, 10, 8)
-        self.grid.setHorizontalSpacing(14)
+        self.grid.setHorizontalSpacing(10)
         self.grid.setVerticalSpacing(4)
         self.rows: dict = {}
         self._quiet = False
@@ -215,8 +321,8 @@ class PointGrid(QFrame):
         """``points``: ((point id, "file coordinate text"), ...)."""
         _clear(self.grid)
         self.rows = {}
-        _head(self.grid, (("Point", 60, 0), ("File coordinate", 130, 0), ("Distance from clamp (mm)", 150, 0),
-                          ("Direction", 80, 0), ("", 1, 1)))
+        _head(self.grid, (("Point", 40, 0), ("File coordinate", 100, 0), ("Distance from clamp (mm)", 110, 0),
+                          ("Direction", 60, 0), ("", 1, 1)))
         for line, (point, where) in enumerate(points, start=1):
             self.grid.addWidget(QLabel(str(point)), line, 0)
             self.grid.addWidget(QLabel(where), line, 1)
@@ -407,4 +513,5 @@ class Tile(QFrame):
         self.setAccessibleName(f"{caption}: {value}" + (f" ({note})" if note else ""))
 
 
-__all__ = ["AssignmentGrid", "Details", "Fold", "Picture", "PointGrid", "StatusLine", "Tile", "level_tiles"]
+__all__ = ["AssignmentGrid", "Button", "Details", "Fold", "Picture", "PointGrid", "StatusLine", "Tile", "WrapCheck",
+           "level_tiles"]

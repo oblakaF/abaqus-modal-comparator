@@ -631,7 +631,26 @@ def frf_missing(dataset, saved: bool) -> str:
     return FRF_NOT_IN_FILE
 
 
-def mac_plot(view) -> bytes:
+MAC_TITLE = ("MAC over the mapped measured DOFs", "outlined: assigned pairs")
+
+
+def fit_title(figure, axis, parts=MAC_TITLE, size: float = 10.0):
+    """WINDOWS-PREVIEW-03-F1: a title that is never cut by the edge of its picture. It is one line where the picture is
+    wide enough for it, two lines where it is not, and smaller type only if two lines are still too wide. Every word of
+    it is kept. Returns the title as it is drawn."""
+    title = None
+    one, two = "; ".join(parts), ";\n".join(parts)
+    for text, points in ((one, size), (two, size), (two, size - 1.5), (two, size - 3.0)):
+        title = axis.set_title(text, fontsize=points, color=_INK, loc="left")
+        with sm._RENDER:
+            figure.canvas.draw()
+        box = title.get_window_extent()
+        if box.x0 >= 0.0 and box.x1 <= figure.bbox.x1 - 2.0:
+            break
+    return title
+
+
+def mac_figure(view) -> Figure:
     """The comparator's MAC matrix as computed or saved; a value not computed stays blank, assigned pairs are outlined."""
     fe, experimental = view.mac_fe_modes, view.mac_experimental_modes
     values = np.array([[np.nan if value is None else float(value) for value in row] for row in view.mac_values], dtype=float)
@@ -642,14 +661,18 @@ def mac_plot(view) -> bytes:
     axis.set_yticks(range(len(fe)), [str(mode) for mode in fe], fontsize=8)
     axis.set_xlabel("EXP mode", fontsize=9, color=_MUTED)
     axis.set_ylabel("FE mode", fontsize=9, color=_MUTED)
-    axis.set_title("MAC over the mapped measured DOFs; outlined: assigned pairs", fontsize=10, color=_INK, loc="left")
     for row, column in view.assigned_cells:
         axis.add_patch(Rectangle((column - 0.5, row - 0.5), 1, 1, fill=False, edgecolor=_MANUAL, linewidth=1.6))
     figure.colorbar(image, ax=axis, label="MAC")
-    return _png(figure)
+    fit_title(figure, axis)  # after the colour bar: the room for the title is what is left beside it
+    return figure
+
+
+def mac_plot(view) -> bytes:
+    return _png(mac_figure(view))
 
 
 __all__ = ["DuplicateSelection", "FRF_NEEDS_SOURCE", "FRF_NOT_IN_FILE", "HEADERS", "LIMIT_TEXT", "PROVISIONAL_EXPLANATION",
            "ReviewRow", "ReviewState", "SAVED_PLOTS_TEXT", "SESSION_ONLY_TEXT", "TITLE", "USER_HYPOTHESIS", "difference_plot",
-           "frequency_plot", "frf_plot", "frf_series", "mac_plot", "Chart", "frequency_chart", "difference_chart",
+           "frequency_plot", "frf_plot", "frf_series", "mac_plot", "mac_figure", "fit_title", "MAC_TITLE", "Chart", "frequency_chart", "difference_chart",
            "frf_chart", "rows_at", "CONFLICT_TEXT", "MANUAL_TINT_TEXT", "DETAIL_LIMIT", "RowStatements", "row_statements"]
