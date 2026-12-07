@@ -16,7 +16,7 @@ from pathlib import Path
 import threading
 from typing import Callable, Optional
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLineEdit, QPushButton, QStackedWidget, QTabBar, QVBoxLayout, QWidget
 
 from new_gui import analyze_model as am
@@ -24,6 +24,7 @@ from new_gui import materials_workspace_model as mw
 from new_gui.materials_study_panel import MaterialsStudyPanel, Section, TAB_TITLES, scrolled
 from new_gui.diagnostic_panel import DiagnosticTable
 from new_gui.shape_panel import _label
+from new_gui.tuning_widgets import Button
 from new_gui.workspace_state import EXPERIMENTAL, FE
 
 CAPTIONS = {FE: "FE results: ODB", EXPERIMENTAL: "Experiment: UNV/UFF"}
@@ -50,10 +51,17 @@ class _Bridge(QObject):
     done = Signal(str, int, object)
 
 
+# MANUAL-USER-UX-01: where a measured modal file is estimated (the Calculation tab is a method test on synthetic data)
+GUIDE_BUTTON = "Measured modal file? Open Research Tuning"
+GUIDE_TEXT = ("A measured modal file (.unv / .uff) is estimated on Research Tuning, by sample type. The Calculation tab of "
+              "this page is a method test on synthetic data: it does not estimate your material.")
+
+
 class MaterialsWorkspace(QWidget):
     """``status`` is the fixed state panel; ``ask_path(kind, start)`` is replaced in tests."""
 
     experimental_kind = EXPERIMENTAL
+    tuning_wanted = Signal()  # MANUAL-USER-UX-01: the study's guide asks for the estimation page
 
     def __init__(self, analyze, status: QWidget, ask_path: Optional[Callable[[str, str], str]] = None):
         super().__init__()
@@ -78,7 +86,17 @@ class MaterialsWorkspace(QWidget):
         self.tabs.setUsesScrollButtons(True)
         for title in ALL_TAB_TITLES:
             self.tabs.addTab(title)
-        layout.addWidget(self.tabs)
+        # MANUAL-USER-UX-01: in the row of the tabs (no height taken), the way to the estimation of a measured file
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(self.tabs, 1)
+        self.tuning_button = Button(GUIDE_BUTTON)  # never widens the page: without room its caption ends in "..."
+        self.tuning_button.setObjectName("materialsOpenTuning")
+        self.tuning_button.setToolTip(GUIDE_TEXT + " The button only opens that page; nothing is started or read.")
+        self.tuning_button.setAccessibleDescription(GUIDE_TEXT)
+        self.tuning_button.clicked.connect(self.tuning_wanted.emit)
+        row.addWidget(self.tuning_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addLayout(row)
         self.pages = QStackedWidget()
         self.pages.setMinimumHeight(420)  # only a very short window scrolls the whole page
         self.pages.addWidget(self.study)
@@ -91,6 +109,7 @@ class MaterialsWorkspace(QWidget):
         outer.addWidget(self.pages, 1)
         self.tabs.currentChanged.connect(self._tab_changed)
         self.study.tab_wanted.connect(self.select_tab)
+
         layout.addWidget(self._build_inputs())
         layout.addWidget(self.study.real_card)
         self.fact_boxes: dict = {}

@@ -582,31 +582,73 @@ def assessment_rows(stability: dict) -> tuple:
     return tuple(rows)
 
 
-def error_plot(result: rft.TuningResult, width: int = 900, height: int = 420, scale: float = 1.0,
-               before: str = "Ritz at INP values") -> Optional[bytes]:
+FIT_LABEL, HOLDOUT_LABEL = "FIT (fitted)", "HOLDOUT (predicted, not fitted)"
+REFERENCE_SHOW = "Also show the error at the reference values (before the fit)"
+
+
+def error_line_text(statements) -> str:
+    """MANUAL-USER-UX-01: the FIT and HOLDOUT frequency errors of a plate result in one line, from its own statements 3
+    and 4 (their basis as written, their verdict in words). Nothing is computed here."""
+    parts = []
+    for prefix, name in (("3.", "FIT"), ("4.", "HOLDOUT")):
+        row = next((r for r in statements if str(r[0]).startswith(prefix)), None)
+        if row is not None:
+            parts.append(f"{name} frequency errors: {row[2]} ({str(row[1]).replace('_', ' ').lower()}).")
+    return " ".join(parts)
+
+
+def error_figure(result: rft.TuningResult, width: int = 900, height: int = 420, scale: float = 1.0,
+                 before: str = "Ritz at INP values", reference: bool = False) -> Optional[Figure]:
+    """MANUAL-USER-UX-01: the signed frequency error of the fitted model against every FIT and HOLDOUT record, FIT and
+    HOLDOUT in their own colours and named in the legend. ``reference``: the error at the reference values is drawn
+    beside it, named by ``before`` (the legend used to show the residual values in its place). The numbers are the
+    result's own ln residuals, as before."""
     rows = [r for r in result.rows if r["role"] != rft.EXCLUDED and r["ln_after"] is not None]
     if not rows:
         return None
     figure = Figure(figsize=(width / DPI, height / DPI), dpi=DPI * scale, layout="constrained", facecolor="#ffffff")
     axis = figure.add_subplot(111)
     places = np.arange(len(rows))
-    before = [100 * (np.exp(r["ln_before"]) - 1) for r in rows]
     after = [100 * (np.exp(r["ln_after"]) - 1) for r in rows]
-    for index, r in enumerate(rows):
-        if r["role"] == rft.HOLDOUT:
-            axis.axvspan(index - 0.5, index + 0.5, color="#fdf3e7", zorder=0, linewidth=0)
-    axis.bar(places - 0.2, before, 0.38, color="#9aa5b1", label=before)
-    axis.bar(places + 0.2, after, 0.38, color="#2563eb", label="Ritz at fitted values")
+    shown = list(after)
+    width_bar, offset = (0.38, 0.2) if reference else (0.56, 0.0)
+    if reference:
+        errors_before = [100 * (np.exp(r["ln_before"]) - 1) for r in rows]
+        shown += errors_before
+        axis.bar(places - offset, errors_before, width_bar, color="#cbd2d9", label=f"{before} (before the fit)")
+    for role, colour, label in ((rft.FIT, "#2563eb", FIT_LABEL), (rft.HOLDOUT, "#c27803", HOLDOUT_LABEL)):
+        chosen = [i for i, r in enumerate(rows) if r["role"] == role]
+        if chosen:
+            axis.bar([places[i] + offset for i in chosen], [after[i] for i in chosen], width_bar, color=colour,
+                     label=label if not reference else f"{label}, after the fit")
+    for place, error in zip(places, after):
+        axis.annotate(f"{error:+.2f} %", (place + offset, error), xytext=(0, 4 if error >= 0 else -4),
+                      textcoords="offset points", ha="center", va="bottom" if error >= 0 else "top", fontsize=8,
+                      color="#3e4c59")
+    span = max(max(abs(e) for e in shown), 0.5)
+    axis.set_ylim(-1.35 * span, 1.35 * span)
     axis.axhline(0.0, color="#3e4c59", linewidth=1.0)
-    axis.set_xticks(places, [f"{r['record']}" + ("\nHOLDOUT" if r["role"] == rft.HOLDOUT else "") for r in rows], fontsize=9)
-    axis.set_xlabel("Experimental record (shaded: HOLDOUT, not fitted)", fontsize=10, color="#52606d")
-    axis.set_ylabel("Error, %", fontsize=10, color="#52606d")
-    axis.set_title("Frequency error against PolyMAX (surrogate, not Abaqus)", fontsize=11, loc="left", color="#3e4c59")
+    axis.set_xticks(places, [f"rec {r['record']}" + (f"\n{r['exp_hz']:.1f} Hz" if r.get("exp_hz") else "")
+                             + ("\nHOLDOUT" if r["role"] == rft.HOLDOUT else "") for r in rows], fontsize=8)
+    axis.set_xlabel("Experimental record", fontsize=10, color="#52606d")
+    axis.set_ylabel("Model / EXP − 1, %", fontsize=10, color="#52606d")
+    title = ("Frequency error of the fitted Ritz model" + (" and at the reference values" if reference else "")
+             + " (surrogate, not Abaqus)")
+    axis.set_title(textwrap.fill(title, max(24, int((width - 90) / 8.4))), fontsize=11, loc="left", color="#3e4c59")
     axis.grid(True, axis="y", color="#e4e7eb")
     axis.set_axisbelow(True)
+    axis.tick_params(colors="#52606d")
     for side in ("top", "right"):
         axis.spines[side].set_visible(False)
-    axis.legend(fontsize=9, frameon=False)
+    axis.legend(fontsize=9, frameon=False, loc="upper right", ncols=1 if reference else 2)
+    return figure
+
+
+def error_plot(result: rft.TuningResult, width: int = 900, height: int = 420, scale: float = 1.0,
+               before: str = "Ritz at INP values", reference: bool = False) -> Optional[bytes]:
+    figure = error_figure(result, width, height, scale, before, reference)
+    if figure is None:
+        return None
     FigureCanvasAgg(figure)
     out = io.BytesIO()
     figure.savefig(out, format="png", dpi=figure.dpi)
@@ -653,6 +695,61 @@ REGISTERED_NONE = ("No registered set. Finish a mode-shape comparison on the Ana
                    "registration), then take it here.")
 PLATE_FIELDS = (("length", "Length a (mm)"), ("width", "Width b (mm)"), ("thickness", "Thickness (mm)"), ("mass", "Mass (g)"),
                 ("nu12", "nu12 (held fixed)"))
+# MANUAL-USER-UX-01: the plate form of the orthotropic plate, its optional parts and what a refusal says beside a value
+SOURCE_CAPTION = "Source of these values (required): where the dimensions, thickness, mass and nu12 come from"
+SOURCE_PLACEHOLDER = "required, for example: measurement sheet of 12 Nov, caliper and scale"
+REFERENCE_FOLD = "Reference constants (optional): for the shape review and the comparison column"
+MAPPING_FOLD = "Measurement points for a shape check (optional)"
+FIX_MARK = "Tick this statement to fix the correspondence shown above."
+MARK_ORDER = ("length", "width", "thickness", "mass", "nu12", "source", "E1", "E2", "G12", "reference", "fixed")
+_MARK_NAMES = {"length": "Length", "width": "Width", "thickness": "Thickness", "mass": "Mass"}
+
+
+def plate_marks(problems, texts: dict, categories: dict) -> dict:
+    """{key: what to say beside the value} for the problems of ``parse_plate``. It only reads those problems (and
+    whether a field is empty, to say "missing" rather than "invalid"); it adds no check of its own."""
+    marks = {}
+    problems = [str(p) for p in problems]
+
+    def said(*starts) -> bool:
+        return any(p.startswith(starts) for p in problems)
+
+    for key, caption in PLATE_FIELDS:
+        word = []
+        if said(caption):
+            word.append("missing: enter a number" if not str(texts.get(key, "")).strip() else "not a number")
+        elif key in _MARK_NAMES and said(f"{_MARK_NAMES[key]} must be a positive number"):
+            word.append("must be a positive number")
+        elif key == "nu12" and said("nu12 must be a number"):
+            word.append("must be a number")
+        if said("State for each of length") and not categories.get(key):
+            word.append("choose Measured or Declared")
+        elif said("There is no FE model in the standalone route") and categories.get(key) == rre.IMPORTED_FE:
+            word.append("Measured or Declared: there is no FE model here")
+        elif key == "mass" and said("The mass cannot be imported"):
+            word.append("Measured or Declared: not from the FE results")
+        if word:
+            text = "; ".join(word)
+            marks[key] = text[:1].upper() + text[1:]
+    if said("State where the dimensions"):
+        marks["source"] = "Required: say where these values come from."
+    reference = [key for key in ("E1", "E2", "G12") if said(f"Reference {key}")]
+    if reference or said("The reference constants", "These constants are not admissible", "The form E1 = E2"):
+        for key in reference or ("E1", "E2", "G12"):
+            marks[key] = "invalid"
+        marks["reference"] = next((p for p in problems if p.startswith(("Reference ", "The reference constants",
+                                                                          "These constants are not admissible",
+                                                                          "The form E1 = E2"))), "")
+    return marks
+
+
+def mark_targets(mark: str) -> tuple:
+    """(the value is wrong, the category is wrong) for a mark of ``plate_marks``."""
+    lower = mark.lower()
+    return (any(word in lower for word in ("number", "missing", "required", "invalid")),
+            "measured or declared" in lower)
+
+
 CATEGORY_CHOICES = ((rre.MEASURED, "Measured"), (rre.DECLARED, "Declared"), (rre.IMPORTED_FE, "From FE"))  # short: a narrow window
 CATEGORY_NOTE = ("For each value say what it is: Measured (on the plate itself), Declared (an engineering assumption) or "
                  "From FE (taken from the FE model). The category is shown with every result.")

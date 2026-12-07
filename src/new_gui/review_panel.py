@@ -10,12 +10,12 @@ import html
 import threading
 from typing import Callable, Optional
 
-from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics
+from PySide6.QtCore import QEvent, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QPainter
 from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QMenu, QMessageBox,
                                QPushButton,
-                               QScrollArea, QSizePolicy, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout,
-                               QWidget)
+                               QScrollArea, QSizePolicy, QSplitter, QSplitterHandle, QTableWidget, QTableWidgetItem, QTabWidget,
+                               QVBoxLayout, QWidget)
 
 from new_gui import analyze_model as am
 from new_gui import review_model as rv
@@ -56,6 +56,12 @@ ROWS_IN_VIEW = 3  # frequency rows the table shows whole at any window size (the
 FRAMES_NOTE = ("The EXPERIMENT and ABAQUS FE views are drawn in independent coordinate frames and are not aligned to each "
                "other. Visual similarity of the two pictures is not a validated modal correspondence.")
 FE_CHOICE_WIDTH = (64, 104)  # the FE mode selector is as wide as a mode number needs, within these limits (pixels)
+# MANUAL-USER-UX-01
+SHARED_COLUMNS = (2, 4, 5, _FE_COLUMN)  # EXP Hz, FE Hz, Δf and the FE choice share the width (no one column takes it all)
+HANDLE_WIDTH = 8  # the bar between two panes: a grip that can be seen and dragged, in no more height than before
+HANDLE_TIP = "Drag to give more room to the table or to the shapes and plots"
+REGISTRATION_HINT = ("Registration required: the program does not yet know where each FE node lies on the measured points; "
+                     "set it up and confirm it on the MAC / Points page (Set up registration...) to get mode pairs and MAC.")
 
 
 def _title_width(title: str, metrics, lines: int = 3) -> int:
@@ -78,12 +84,21 @@ def _title_width(title: str, metrics, lines: int = 3) -> int:
 class _RowsTable(QTableWidget):
     """The frequency table is never made lower than its title row and ``ROWS_IN_VIEW`` of its rows."""
 
-    def minimumSizeHint(self) -> QSize:
+    def _height(self, rows: int) -> int:
         header = self.horizontalHeader()
-        rows = min(self.rowCount(), ROWS_IN_VIEW)
-        height = (max(header.height(), header.sizeHint().height()) + rows * self.verticalHeader().defaultSectionSize()
-                  + 2 * self.frameWidth())
-        return QSize(super().minimumSizeHint().width(), height)
+        return (max(header.height(), header.sizeHint().height()) + rows * self.verticalHeader().defaultSectionSize()
+                + 2 * self.frameWidth())
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(super().minimumSizeHint().width(), self._height(min(self.rowCount(), ROWS_IN_VIEW)))
+
+    def full_height(self) -> int:
+        """MANUAL-USER-UX-01: the height that shows every row; the pane gives no more than this to the table."""
+        return self._height(self.rowCount()) + (self.horizontalScrollBar().sizeHint().height()
+                                                if self.horizontalScrollBar().maximum() > 0 else 0)
+
+    def sizeHint(self) -> QSize:
+        return QSize(super().sizeHint().width(), self.full_height())
 
 
 class _TablePane(QWidget):
@@ -100,7 +115,17 @@ class _TablePane(QWidget):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         if event.size().width() != event.oldSize().width():
+            self.cap()
             self.updateGeometry()  # the splitter asks for the least height again
+
+    def cap(self) -> None:
+        """MANUAL-USER-UX-01: the pane is never higher than its notes and every row of its table: what is left goes to
+        the shapes and plots below, instead of an empty strip under the last row."""
+        layout = self.layout()
+        if layout is None:
+            return
+        width = max(self.width(), self.minimumSizeHint().width())
+        self.setMaximumHeight(max(self.minimumSizeHint().height(), layout.totalHeightForWidth(width)))
 
 
 class _OneLine(QLabel):
@@ -158,6 +183,43 @@ class _OneLine(QLabel):
         self.elided = shown != full
         cut = min(len(self.lead), len(shown))
         self.setText(f"<b>{html.escape(shown[:cut])}</b>{html.escape(shown[cut:])}")
+
+
+class _Grip(QSplitterHandle):
+    """MANUAL-USER-UX-01: a pane divider that can be seen and found: a bar with a grip in the middle, darker under the
+    mouse, with the resize cursor and a tooltip."""
+
+    def __init__(self, orientation, parent):
+        super().__init__(orientation, parent)
+        self.setToolTip(HANDLE_TIP)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        hover = self.underMouse()
+        rect = QRectF(self.rect()).adjusted(0, 3, 0, -3) if self.orientation() == Qt.Orientation.Vertical else \
+            QRectF(self.rect()).adjusted(3, 0, -3, 0)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#bcd0f7" if hover else "#e4e7eb"))
+        painter.drawRoundedRect(rect, 3, 3)
+        painter.setBrush(QColor("#2563eb" if hover else "#7b8794"))
+        centre = rect.center()
+        for step in (-12, -6, 0, 6, 12):
+            if self.orientation() == Qt.Orientation.Vertical:
+                painter.drawEllipse(centre.x() + step - 1.5, centre.y() - 1.5, 3, 3)
+            else:
+                painter.drawEllipse(centre.x() - 1.5, centre.y() + step - 1.5, 3, 3)
+
+    def event(self, event) -> bool:
+        if event.type() in (QEvent.Type.HoverEnter, QEvent.Type.HoverLeave):
+            self.update()
+        return super().event(event)
+
+
+class _Panes(QSplitter):
+    def createHandle(self):  # noqa: N802
+        return _Grip(self.orientation(), self)
 
 
 def _scrolled(content: QWidget) -> QScrollArea:
@@ -232,23 +294,31 @@ class ReviewPanel(QWidget):
         top.addWidget(self.saved_note)
         self.provisional_note = _label(rv.PROVISIONAL_EXPLANATION, "warnings")
         top.addWidget(self.provisional_note)
+
         layout.addWidget(self.top)
-        self.splitter = QSplitter(Qt.Orientation.Vertical)
+        self.splitter = _Panes(Qt.Orientation.Vertical)
         self.splitter.setObjectName("reviewPanes")
         self.splitter.setChildrenCollapsible(False)
+        self.splitter.setHandleWidth(HANDLE_WIDTH)
         layout.addWidget(self.splitter, 1)
         self.header = QWidget()
         head = QVBoxLayout(self.header)
         head.setContentsMargins(0, 0, 0, 0)
         head.setSpacing(6)
         head.addWidget(analyze.result_box)
+        # MANUAL-USER-UX-01: what "Registration required" asks for, beside that status in its card (no page height)
+        self.registration_hint = _label(REGISTRATION_HINT, "hint")
+        self.registration_hint.setObjectName("reviewRegistrationHint")
+        self.registration_hint.setVisible(False)
+        head.addWidget(self.registration_hint)
         head.addStretch(1)
         self.header_area = _scrolled(self.header)
         self.header_area.setMinimumHeight(70)  # the status card stays visible: registration outcome and warning count
         self.splitter.addWidget(self.header_area)
-        self.splitter.addWidget(self._build_table_pane())
+        self.table_pane = self._build_table_pane()
+        self.splitter.addWidget(self.table_pane)
         self.splitter.addWidget(self._build_views())
-        for index, stretch in enumerate((0, 1, 1)):
+        for index, stretch in enumerate((0, 1, 1)):  # MANUAL-USER-UX-01: what the capped table leaves goes below
             self.splitter.setStretchFactor(index, stretch)
         self.splitter.setSizes([70, 330, 330])  # several table rows and the chosen row's shapes, both without page scrolling
         analyze.result_shown.connect(self.rebuild)
@@ -284,6 +354,7 @@ class ReviewPanel(QWidget):
         self.table = _RowsTable(0, len(rv.HEADERS) + 1)
         self.table.setObjectName("reviewFrequencyTable")
         self.table.setMinimumWidth(240)  # its columns stretch to any width; its rows must not widen the page
+        self.table.horizontalHeader().setMinimumSectionSize(64)
         self.table.setHorizontalHeaderLabels(list(rv.HEADERS) + [ACTIONS])
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(30)
@@ -292,8 +363,9 @@ class ReviewPanel(QWidget):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)  # ABM-UX5: widths follow the contents (_size_columns)
-        header.setSectionResizeMode(_FE_COLUMN, QHeaderView.ResizeMode.Stretch)  # the FE choice takes the rest: no sideways
-        header.setSectionResizeMode(len(rv.HEADERS), QHeaderView.ResizeMode.ResizeToContents)  # scrolling
+        for column in SHARED_COLUMNS:  # MANUAL-USER-UX-01: the width is shared, the FE choice no longer takes it all
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(len(rv.HEADERS), QHeaderView.ResizeMode.ResizeToContents)  # no sideways scrolling
         header.setStretchLastSection(False)
         for visual, logical in enumerate(VISUAL_ORDER):
             header.moveSection(header.visualIndex(logical), visual)
@@ -470,8 +542,31 @@ class ReviewPanel(QWidget):
         self.table_title.setText(rv.table_title(analysis))
         self.saved_note.setVisible(has_result and self.analyze.snapshot is not None)
         self.provisional_note.setVisible(has_result and self.state.provisional)
+        self.registration_hint.setVisible(analysis is not None and analysis.status == am.REGISTRATION_REQUIRED
+                                          and analysis.registration_outcome != am.PROVISIONAL)
         self._fill_table()
         self._selected_changed()
+        QTimer.singleShot(0, self._fit_status_pane)
+
+    def _fit_status_pane(self) -> None:
+        """MANUAL-USER-UX-01: with a new result the status pane is as high as its card needs (its registration sentence
+        included), within 30 % of the panes; the person's own dragging is kept until the next result."""
+        sizes = self.splitter.sizes()
+        total = sum(sizes)
+        if total <= 0 or len(sizes) != 3:
+            return
+        width = self.header_area.viewport().width() or self.header_area.width()
+        wanted = self.header.layout().totalHeightForWidth(max(1, width)) + 2
+        header = max(self.header_area.minimumHeight(), min(wanted, int(0.3 * total)))
+        if header <= sizes[0]:
+            return
+        moved = header - sizes[0]
+        rest = sizes[2] - moved
+        table = sizes[1]
+        if rest < self.views.minimumSizeHint().height():
+            table = max(self.table_pane.minimumSizeHint().height(), table - (self.views.minimumSizeHint().height() - rest))
+            rest = total - header - table
+        self.splitter.setSizes([header, table, max(0, rest)])
 
     def _fill_table(self) -> None:
         self._building = True
@@ -510,6 +605,7 @@ class ReviewPanel(QWidget):
                 self.swap_buttons.append(swap)
         self._size_columns(rows)
         self.table.updateGeometry()  # its least height follows the number of rows
+        self.table_pane.cap()
         self._building = False
         self._show_rows()
 
@@ -556,6 +652,7 @@ class ReviewPanel(QWidget):
         self.colour_legend.setVisible(bool(legend))
         self.session_label.setVisible(bool(text))
         self.reset_all_button.setEnabled(bool(state and state.manual))
+        self.table_pane.cap()  # MANUAL-USER-UX-01: its notes changed
         self._buttons()
 
     def _buttons(self) -> None:

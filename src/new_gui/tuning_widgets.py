@@ -4,11 +4,13 @@ chooses anything. An entry grid writes the same text the page's text entry holds
 from __future__ import annotations
 
 import html
+import re
 
 from PySide6.QtCore import QRect, QSize, Qt, Signal
 from PySide6.QtGui import QFont, QFontMetrics, QPixmap
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QGridLayout, QLabel, QLineEdit, QPushButton, QSizePolicy, QStyle,
-                               QStyleOptionButton, QStylePainter, QToolButton, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFrame, QGridLayout, QLabel, QLineEdit,
+                               QPlainTextEdit, QPushButton, QSizePolicy, QStyle, QStyleOptionButton, QStylePainter,
+                               QToolButton, QVBoxLayout, QWidget)
 
 from new_gui.shape_panel import _label
 
@@ -371,17 +373,23 @@ class PointGrid(QFrame):
 
 
 class StatusLine(QLabel):
-    """WINDOWS-PREVIEW-03: the status of a result, read first in words and then as its codes. ``text()`` is the whole
-    statement exactly as it was set (headline, explanation, " | ", the machine-readable codes): nothing of it is dropped
-    or reworded. Only the drawing differs: the headline in bold, the codes on a line of their own in small type."""
+    """The status of a result in words. ``text()`` is the whole statement exactly as it was set (headline, explanation,
+    "Reasons: ...", " | ", the machine-readable codes): nothing of it is dropped or reworded, and it is the accessible
+    name of the line.
+
+    MANUAL-USER-UX-01: the line draws the verdict only: the headline in bold and its explanation, which holds every
+    limitation of the verdict. The reasons and the status codes are ``detail()``, shown word for word in the result's
+    expandable "why this verdict" part (``detail_label``, when the page gives one)."""
 
     CODES = "Status codes: "
+    REASONS = " Reasons: "
 
     def __init__(self, name: str = ""):
         super().__init__()
         if name:
             self.setObjectName(name)
         self._plain = ""
+        self.detail_label: QLabel | None = None
         self.setTextFormat(Qt.TextFormat.RichText)
         self.setWordWrap(True)
         self.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -395,16 +403,27 @@ class StatusLine(QLabel):
         self._plain = str(text)
         super().setText(self.drawn(self._plain))
         self.setAccessibleName(self._plain)
+        if self.detail_label is not None:
+            self.detail_label.setText(self.detail())
+
+    @classmethod
+    def parts(cls, text: str) -> tuple:
+        """(headline, explanation, reasons, codes) of a statement; joined as written they give the statement again."""
+        words, _bar, codes = text.partition(" | ")
+        verdict, said, reasons = words.partition(cls.REASONS)
+        headline, dash, explanation = verdict.partition(" — ")
+        return headline, (dash + explanation) if dash else "", (cls.REASONS.strip() + " " + reasons) if said else "", codes
 
     @classmethod
     def drawn(cls, text: str) -> str:
-        """The rich text of a statement. Every word of ``text`` is in it, in the same order."""
-        words, bar, codes = text.partition(" | ")
-        headline, dash, rest = words.partition(" — ")
-        out = f"<b>{html.escape(headline)}</b>" + (f" — {html.escape(rest)}" if dash else "")
-        if bar:
-            out += f'<br><span style="font-size:8pt;">{cls.CODES}{html.escape(codes)}</span>'
-        return out
+        """The rich text of the verdict: the headline in bold and its explanation, in the words of ``text``."""
+        headline, explanation, _reasons, _codes = cls.parts(text)
+        return f"<b>{html.escape(headline)}</b>{html.escape(explanation)}"
+
+    def detail(self) -> str:
+        """The reasons and the codes of the statement shown, word for word ("" when it has neither)."""
+        _headline, _explanation, reasons, codes = self.parts(self._plain)
+        return "\n".join(part for part in (reasons, (self.CODES + codes) if codes else "") if part)
 
 
 class Picture(QLabel):
@@ -513,5 +532,99 @@ class Tile(QFrame):
         self.setAccessibleName(f"{caption}: {value}" + (f" ({note})" if note else ""))
 
 
-__all__ = ["AssignmentGrid", "Button", "Details", "Fold", "Picture", "PointGrid", "StatusLine", "Tile", "WrapCheck",
-           "level_tiles"]
+SUMMARY_PREFIXES = ("Modal file:", "Beam:", "Plate:", "Fixed inputs:", "Source of these values:", "FE model:", "INP:",
+                    "Solver:", "Points:")  # the lines a confirmation summary shows, as the statement words them
+RECORD_LINE = re.compile(r"^\s+record\s+\d+\s+\([^)]*\):\s+(FIT|HOLDOUT|EXCLUDED)\b")
+SHOW_ALL, HIDE_ALL = "Show every input and assumption", "Hide the full statement"
+
+
+def confirmation_summary(text: str) -> tuple:
+    """MANUAL-USER-UX-01: (question, summary lines, closing statement) of a confirmation text. Every line shown is a line
+    of ``text`` as written, except one count of the records by role; nothing is reworded. The whole text stays in the
+    dialog's details."""
+    lines = text.splitlines()
+    question = next((line for line in lines if line.strip()), "")
+    summary = [line for line in lines if line.startswith(SUMMARY_PREFIXES)]
+    roles = [match.group(1) for match in (RECORD_LINE.match(line) for line in lines) if match]
+    if roles:
+        count = ", ".join(f"{roles.count(role)} {role}" for role in ("FIT", "HOLDOUT", "EXCLUDED") if role in roles)
+        summary.append(f"Records: {count} (each record with its rank and role is in the full statement).")
+    summary += [line for line in lines if line.startswith(("Lowest measured record", "Shapes:"))]
+    paragraphs = [block.strip() for block in text.split("\n\n") if block.strip()]
+    closing = paragraphs[-1] if len(paragraphs) > 1 else ""
+    return question, tuple(summary), closing
+
+
+class ConfirmDialog(QDialog):
+    """MANUAL-USER-UX-01: a confirmation that fits the screen. The question, the main inputs and the closing statement
+    are in view; the whole statement, word for word, is one press away and can be read before answering. No is the
+    default answer: nothing starts unless the person presses Yes."""
+
+    def __init__(self, title: str, text: str, parent=None):
+        super().__init__(parent)
+        self.setObjectName("tuningConfirm")
+        self.setWindowTitle(title)
+        self.text = text
+        question, summary, closing = confirmation_summary(text)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 12)
+        layout.setSpacing(8)
+        self.question = _label(question, "sectionTitle")
+        self.question.setObjectName("tuningConfirmQuestion")
+        layout.addWidget(self.question)
+        self.summary = _label("\n".join(summary), "")
+        self.summary.setObjectName("tuningConfirmSummary")
+        self.summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.summary.setVisible(bool(summary))
+        layout.addWidget(self.summary)
+        self.closing = _label(closing, "warnings")
+        self.closing.setObjectName("tuningConfirmClosing")
+        self.closing.setVisible(bool(closing))
+        layout.addWidget(self.closing)
+        self.toggle = QPushButton(SHOW_ALL)
+        self.toggle.setObjectName("detailsToggle")
+        self.toggle.setCheckable(True)
+        self.toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        layout.addWidget(self.toggle, 0, Qt.AlignmentFlag.AlignLeft)
+        self.details = QPlainTextEdit(text)
+        self.details.setObjectName("tuningConfirmText")
+        self.details.setReadOnly(True)
+        self.details.setVisible(False)
+        layout.addWidget(self.details, 1)
+        self.toggle.toggled.connect(self._toggled)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Yes | QDialogButtonBox.StandardButton.No)
+        self.yes = self.buttons.button(QDialogButtonBox.StandardButton.Yes)
+        self.no = self.buttons.button(QDialogButtonBox.StandardButton.No)
+        self.yes.setAutoDefault(False)
+        self.no.setDefault(True)
+        self.no.setFocus()
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+        self._fit(False)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self.yes.setDefault(False)  # the button box makes Yes the default as it is shown: No stays the default answer
+        self.no.setDefault(True)
+        self.no.setFocus()
+
+    def _toggled(self, shown: bool) -> None:
+        self.toggle.setText(HIDE_ALL if shown else SHOW_ALL)
+        self.details.setVisible(shown)
+        self._fit(shown)
+
+    def _fit(self, full: bool) -> None:
+        screen = self.screen()
+        free = screen.availableGeometry() if screen is not None else None
+        width = min(640, int(free.width() * 0.9)) if free is not None else 640
+        self.setMinimumWidth(min(420, width))
+        if full:
+            height = min(620, int(free.height() * 0.85)) if free is not None else 620
+        else:  # as high as the question, the summary and the buttons need at this width
+            height = self.layout().totalHeightForWidth(width)
+        self.resize(width, height)
+
+
+__all__ = ["AssignmentGrid", "Button", "ConfirmDialog", "Details", "Fold", "Picture", "PointGrid", "StatusLine", "Tile", "WrapCheck",
+           "confirmation_summary", "level_tiles"]

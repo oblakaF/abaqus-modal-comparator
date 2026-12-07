@@ -79,13 +79,19 @@ class WidgetTests(unittest.TestCase):
         said = ("DIAGNOSTIC ONLY — not a supported estimate. nu: NU_NOT_RESOLVED. | STANDALONE_ISOTROPIC_PLATE_RESEARCH_ESTIMATE"
                 " — NOT_A_MATERIAL_PROPERTY — NOT_PRODUCTION_AUTO_ID")
         line = StatusLine("isoPresentation")
+        detail = QLabel()
+        line.detail_label = detail
         line.setText(said)
         self.assertEqual(line.text(), said)  # what the page states is unchanged, to the letter
         drawn = QLabel.text(line)
         self.assertTrue(drawn.startswith("<b>DIAGNOSTIC ONLY</b>"))
-        self.assertIn(StatusLine.CODES + "STANDALONE_ISOTROPIC_PLATE_RESEARCH_ESTIMATE", drawn)
-        for word in said.replace(" | ", " ").split():  # nothing is dropped by the drawing
-            self.assertIn(word, drawn, word)
+        self.assertIn("nu: NU_NOT_RESOLVED", drawn)  # the verdict and its limitation are in view
+        # MANUAL-USER-UX-01 (owner-authorised change): the codes are in the line's detail, one press away
+        self.assertNotIn(StatusLine.CODES, drawn)
+        self.assertEqual(detail.text(), line.detail())
+        self.assertIn(StatusLine.CODES + "STANDALONE_ISOTROPIC_PLATE_RESEARCH_ESTIMATE", line.detail())
+        for word in said.replace(" | ", " ").split():  # nothing is dropped: every word is drawn or in the detail
+            self.assertTrue(word in drawn or word in line.detail(), word)
         self.assertTrue(line.wordWrap())
         plain = StatusLine()
         plain.setText("A statement without codes & with a sign")
@@ -455,8 +461,10 @@ class TuningPageTests(_Tuning):
         said = panel.beam_presentation
         self.assertIsInstance(said, StatusLine)
         self.assertEqual(said.text(), rm.beam_presentation_text(block))  # the statement, unchanged
-        self.assertIn(StatusLine.CODES, QLabel.text(said))
-        self.assertIn("NO_MATERIAL_PROPERTY_ASSUMED", QLabel.text(said))
+        # MANUAL-USER-UX-01 (owner-authorised change): the codes are in the "why this verdict" part, one press away
+        self.assertIn(StatusLine.CODES, panel.beam_detail_label.text())
+        self.assertIn("NO_MATERIAL_PROPERTY_ASSUMED", panel.beam_detail_label.text())
+        self.assertTrue(panel.beam_verdict_fold.isAncestorOf(panel.beam_detail_label))
         self.assertTrue(said.isVisible())
         tiles = [panel.beam_tiles.layout().itemAt(i).widget() for i in range(panel.beam_tiles.layout().count())]
         self.assertEqual(len({tile.height() for tile in tiles}), 1)
@@ -471,7 +479,10 @@ class TuningPageTests(_Tuning):
                 self.assertTrue(picture.isVisible(), key)
                 self.assertGreater(picture.shown_width(), 100.0, key)
                 self.assertLessEqual(picture.shown_width(), picture.width() + 1.0, (key, width))
-        self.assertTrue(panel._tables["beam_statements"].isVisible())  # the separate statements stay in view
+        # MANUAL-USER-UX-01 (owner-authorised change): the separate statements are one press away, not removed
+        self.assertFalse(panel._tables["beam_statements"].isVisible())
+        panel.beam_verdict_fold.toggle.click()
+        self.assertTrue(panel._tables["beam_statements"].isVisible())
         self.assertTrue(panel.beam_export_button.isEnabled())
 
     def test_a_quantity_that_cannot_be_given_stays_a_warning(self):
@@ -566,14 +577,17 @@ class TuningPageTests(_Tuning):
         self.assertEqual([(t.caption.text(), t.value.text(), t.note.text()) for t in tiles],
                          [(c, v, n) for c, v, n, _s in rm.plate_tiles(block)])  # every tile says what the model gave
         self.assertTrue(all(tile.isVisible() for tile in tiles))
-        in_view = ["reg_statements", "frequencies", "plate_mac_change"]
+        in_view = ["frequencies", "plate_mac_change"]  # MANUAL-USER-UX-01: the seven statements are folded
         for key in in_view:
             self.assertTrue(panel._tables[key].isVisible(), key)
         self.assertTrue(panel.plot.isVisible() and panel.plot.shown_width() > 100.0)  # the frequency error drawing
-        for widget in (panel.status, panel.quality, panel.validity, panel.reasons, panel.accuracy, panel.constants_note,
+        for widget in (panel.accuracy, panel.constants_note, panel.error_line,
                        panel.identity_statement, panel.uncertainty_note, panel.mac_change_title, panel.export_button,
                        panel.summary_button, panel.uncertainty_button, panel.stability_button):
             self.assertTrue(widget.isVisible(), widget.objectName() or widget.text()[:40])  # no warning is folded away
+        # MANUAL-USER-UX-01 (owner-authorised change): the three statements of the fit are in the verdict part
+        for widget in (panel.status, panel.quality, panel.validity, panel.reasons):
+            self.assertTrue(panel.verdict_fold.isAncestorOf(widget) and not widget.isVisible())
         self.assertTrue(panel.export_button.isEnabled() and panel.summary_button.isEnabled())
 
         def top(widget):
@@ -583,7 +597,7 @@ class TuningPageTests(_Tuning):
         self.assertLess(top(panel.export_button), top(panel.plot))
         self.assertLess(top(panel.export_button) - top(panel.presentation), 900)
         folds = [panel.stiffness_fold, panel.identity_fold, panel.uncertainty_fold, panel.summary_fold, panel.branch_fold,
-                 panel.fit_fold, panel.diagnostics_fold]
+                 panel.verdict_fold, panel.fit_fold, panel.diagnostics_fold]
         for fold in folds:
             self.assertTrue(fold.isVisible() and fold.toggle.isVisible(), fold.toggle.text())  # one press away
             self.assertFalse(fold.toggle.isChecked(), fold.toggle.text())  # closed until asked
@@ -593,7 +607,7 @@ class TuningPageTests(_Tuning):
         self.assertEqual(folded, sorted(["assumptions", "correspondence", "diagnostics", "first_mode", "fit_quality", "minima",
                                          "plate_identities", "plate_minima", "quantities", "reg_branch", "reg_constants",
                                          "reg_fitted", "reg_fitted_groups", "reg_reference", "reg_result_frame",
-                                         "reg_stiffness", "reg_summary", "sensitivity", "surrogate"]))
+                                         "reg_statements", "reg_stiffness", "reg_summary", "sensitivity", "surrogate"]))
         cells = {key: panel.table_cells(key) for key in folded if key != "reg_summary"}  # a closed part keeps its numbers
         self.assertEqual(cells["reg_stiffness"], [list(row) for row in rm.stiffness_rows(block)])
         self.assertEqual(cells["reg_constants"], [list(row) for row in rm.constant_rows(block)])

@@ -94,6 +94,10 @@ QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
 #tuningPresentation[state="chosen"] { background: #f8f9fb; border-color: #d9dee5; border-left: 3px solid #2563eb; }
 #statusWords { font-weight: 600; }
 #emptyTitle { font-size: 16pt; font-weight: 600; }
+/* MANUAL-USER-UX-01: a value a refusal is about, the page guide of Materials and its source banner */
+QLineEdit[invalid="true"] { border: 2px solid #b42318; background: #fff5f5; }
+#materialsSourceBanner { background: #fffaf0; border-left: 3px solid #c27803; padding: 1px 8px; font-weight: 600; }
+#tuningConfirmSummary { background: #f8f9fb; border: 1px solid #e4e7eb; border-radius: 6px; padding: 8px 10px; }
 """
 
 

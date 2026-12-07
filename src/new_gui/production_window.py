@@ -90,6 +90,7 @@ class ProductionWindow(QMainWindow):
         self.review = ReviewPanel(self.analyze)
         self.mac_points = MacPointsPanel(self.analyze)
         self.materials_workspace = MaterialsWorkspace(self.analyze, self.materials)
+        self.materials_workspace.tuning_wanted.connect(lambda: self.show_page(TUNING_PAGE))  # MANUAL-USER-UX-01
         self.research_tuning = ResearchTuningPanel(registered_source=self._registered_source)  # ABM-AUD-5
         self.research_dialog = None  # made on the first Help > Research Results; nothing of it is read before
         self.analyze.route_project = self._route_project

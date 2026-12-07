@@ -45,6 +45,7 @@ NO_DIAGNOSTICS_TEXT = "Diagnostics appear after a calculation or after a saved r
 PARAMETER_KEYS = ("truth", "start", "lower", "upper")
 PARAMETER_CAPTIONS = ("Known synthetic", "Start", "Lower bound", "Upper bound")
 SYNTHETIC_CHOICE, REAL_CHOICE = "Built-in synthetic example", "Real file: view only"
+GEOMETRY_FIELD_WIDTH, GEOMETRY_UNIT_WIDTH = 110, 76
 BUILT_IN_PACKAGE, CHOSEN_PACKAGE = "Built-in synthetic package", "Package folder chosen here"
 REAL_VIEW_TEXT = ("Real files are inspected on the FE / Experiment tab. The synthetic test inputs are hidden: the actual "
                   "specimen geometry and physical material properties are not taken from them or inferred here. "
@@ -315,6 +316,7 @@ class MaterialsStudyPanel(QStackedWidget):
         self.source_banner = _label("", "warnings")  # ABM-UX5: which data the page uses, unmistakably
         self.source_banner.setObjectName("materialsSourceBanner")
         inner.addWidget(self.source_banner)
+
         grid = QGridLayout()
         grid.setHorizontalSpacing(10)
         self.method_combo = _combo(tuple((sm.METHOD_NAMES[key], key) for key in (sm.RITZ, sm.STAGE_A)), "materialsMethod")
@@ -326,8 +328,10 @@ class MaterialsStudyPanel(QStackedWidget):
         grid.addWidget(self.method_combo, 0, 1)
         grid.addWidget(_caption("Data"), 1, 0)
         grid.addWidget(self.source_combo, 1, 1)
+
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 5)
+
         inner.addLayout(grid)
         self.method_text = _label("", "hint")
         inner.addWidget(self.method_text)
@@ -341,19 +345,31 @@ class MaterialsStudyPanel(QStackedWidget):
         inner.addWidget(self.geometry_title)
         form = sm.default_form()["geometry"]
         self.geometry_grid = QGridLayout()
+        self.geometry_grid.setHorizontalSpacing(8)
         self.a_field, self.b_field = _field(form["a"], "materialsA"), _field(form["b"], "materialsB")
         self.length_unit = _combo((("mm", "mm"), ("m", "m")), "materialsLengthUnit")
         self.mass_field = _field(form["mass"], "materialsMass")
         self.mass_unit = _combo((("g", "g"), ("kg", "kg")), "materialsMassUnit")
         self.mass_caption = _caption("Mass")
-        rows = ((("Length a", self.a_field), ("Width b", self.b_field), ("Unit", self.length_unit)),
-                ((self.mass_caption, self.mass_field), ("Unit", self.mass_unit)))
-        for row, pairs in enumerate(rows):
-            for index, (text, widget) in enumerate(pairs):
-                self.geometry_grid.addWidget(text if isinstance(text, QLabel) else _caption(text), row, 2 * index)
-                self.geometry_grid.addWidget(widget, row, 2 * index + 1)
-        for column, share in enumerate((2, 3, 2, 3, 2, 3)):
-            self.geometry_grid.setColumnStretch(column, share)
+        # MANUAL-USER-UX-01: short fields, each with its unit right beside it; the length unit is chosen once, beside
+        # the width, and repeated beside the length
+        self.a_unit = QLabel(self.length_unit.currentText())
+        self.a_unit.setObjectName("materialsAUnit")
+        self.length_unit.currentTextChanged.connect(self.a_unit.setText)
+        for field in (self.a_field, self.b_field, self.mass_field):
+            field.setMaximumWidth(GEOMETRY_FIELD_WIDTH)
+        for combo in (self.length_unit, self.mass_unit):
+            combo.setMinimumContentsLength(3)
+            combo.setMaximumWidth(GEOMETRY_UNIT_WIDTH)
+        rows = (((_caption("Length a"), self.a_field, self.a_unit), (_caption("Width b"), self.b_field, self.length_unit)),
+                ((self.mass_caption, self.mass_field, self.mass_unit),))
+        for row, groups in enumerate(rows):
+            for index, (caption, field, unit) in enumerate(groups):
+                self.geometry_grid.setColumnMinimumWidth(3 * index, 70)  # a caption keeps its words
+                self.geometry_grid.addWidget(caption, row, 3 * index)
+                self.geometry_grid.addWidget(field, row, 3 * index + 1)
+                self.geometry_grid.addWidget(unit, row, 3 * index + 2)
+        self.geometry_grid.setColumnStretch(6, 1)
         inner.addLayout(self.geometry_grid)
         self.geometry_note = _label("", "hint")
         inner.addWidget(self.geometry_note)

@@ -144,9 +144,16 @@ class SampleTypeTests(_Page):
         self.plate(panel)
         panel.set_workflow(rm.WORKFLOW_ORTHOTROPIC)
         self.app.processEvents()
-        for widget in (panel.run_button, panel.parameterization, panel.search, panel.review_button, panel.reg_fields["E1"],
-                       panel.plate_open_button):
+        for widget in (panel.run_button, panel.parameterization, panel.review_button, panel.plate_open_button):
             self.assertTrue(widget.isVisible())
+        # MANUAL-USER-UX-01 (owner-authorised change): the search range and the optional reference constants are in
+        # sections that are closed by default and open with one press
+        for widget, fold in ((panel.search, panel.numeric_fold), (panel.reg_fields["E1"], panel.reference_fold)):
+            self.assertFalse(fold.toggle.isChecked())
+            self.assertFalse(widget.isVisible())
+            fold.toggle.click()
+            self.assertTrue(widget.isVisible())
+            fold.toggle.click()
         for widget in (panel.iso_run_button, panel.iso_mode, panel.iso_open_button):
             self.assertFalse(widget.isVisible())
         panel.set_workflow(rm.WORKFLOW_ISOTROPIC)
@@ -277,7 +284,10 @@ class ResultTests(_Page):
         for key in ("frequency", "mac", "shape"):
             self.assertTrue(panel.beam_plot_data[key].startswith(PNG), key)
             self.assertTrue(panel.beam_plots[key].isVisible(), key)
-        self.assertTrue(panel.table_cells("beam_statements"))  # the separate statements stay in view
+        self.assertTrue(panel.table_cells("beam_statements"))  # the separate statements are kept
+        # MANUAL-USER-UX-01 (owner-authorised change): they are one press away, in the "why this verdict" part
+        self.assertFalse(panel._tables["beam_statements"].isVisible())
+        panel.beam_verdict_fold.toggle.click()
         self.assertTrue(panel._tables["beam_statements"].isVisible())
         self.assertFalse(panel.beam_detail_fold.body.isVisible())  # diagnostics open with a click and are not lost
         self.assertTrue(panel.table_cells("beam_sensitivity"))
