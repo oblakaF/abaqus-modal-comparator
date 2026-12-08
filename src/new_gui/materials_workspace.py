@@ -52,8 +52,8 @@ class _Bridge(QObject):
 
 
 # MANUAL-USER-UX-01: where a measured modal file is estimated (the Calculation tab is a method test on synthetic data)
-GUIDE_BUTTON = "Measured modal file? Open Research Tuning"
-GUIDE_TEXT = ("A measured modal file (.unv / .uff) is estimated on Research Tuning, by sample type. The Calculation tab of "
+GUIDE_BUTTON = "Measured modal file? Open Material Estimation"  # WORKSPACE-UX-02: the page's new name
+GUIDE_TEXT = ("A measured modal file (.unv / .uff) is estimated on Material Estimation, by sample type. The Calculation tab of "
               "this page is a method test on synthetic data: it does not estimate your material.")
 
 

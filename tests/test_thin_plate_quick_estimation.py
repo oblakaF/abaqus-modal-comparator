@@ -173,49 +173,49 @@ class PageTests(AbaqusForbiddenMixin, unittest.TestCase):
     def test_the_isotropic_plate_opens_with_the_quick_form_and_keeps_the_detailed_workflow(self):
         panel = self.panel()
         self.assertEqual(panel.iso_view, rm.ISO_VIEW_QUICK)
-        self.assertTrue(panel.quick_area.isVisible() and panel.iso_view_choice.isVisible())
+        self.assertTrue(panel.shown(panel.quick_area) and panel.shown(panel.iso_view_choice))
         self.assertEqual(list(panel.quick_fields), ["length", "width", "thickness", "mass"])  # nothing else is asked for
         for field in panel.quick_fields.values():
             self.assertTrue(field.isVisible())
             self.assertEqual(field.text(), "")
         self.assertEqual((panel.quick_nu.text(), panel.quick_degree.text()), ("0.3", "14"))
-        self.assertFalse(panel.quick_nu.isVisible() or panel.quick_degree.isVisible())  # in Advanced settings, closed
+        self.assertFalse(panel.shown(panel.quick_nu) or panel.shown(panel.quick_degree))  # in Advanced settings, closed
         for part in ("Numerical settings, not material values", "default 0.3", "default 14"):
             self.assertIn(part, rm.QUICK_ADVANCED_TEXT)
         self.assertEqual((panel.quick_run_button.text(), panel.quick_run_button.property("kind")), ("Calculate", "primary"))
         self.assertFalse(panel.quick_run_button.isEnabled())  # no file yet
         self.assertEqual(panel.quick_state.text(), rm.QUICK_STATE_NONE)
         self.assertFalse(panel.quick_confirm.isChecked() or panel.quick_fixed.isChecked())
-        self.assertTrue(panel.quick_statement.isVisible())  # what is confirmed is in view, in one sentence
+        self.assertTrue(panel.shown(panel.quick_statement))  # what is confirmed is in view, in one sentence
         for part in ("measured on this plate", "thin, homogeneous, isotropic", "rectangular", "free on all edges"):
             self.assertIn(part, panel.quick_statement.text())
         for hidden in (panel.iso_run_button, panel.run_button, panel.iso_mode, panel.declared, panel.degree,
                        panel.quick_modes):
-            self.assertFalse(hidden.isVisible())
+            self.assertFalse(panel.shown(hidden))
         for part in ("thin isotropic rectangular plate", "no modulus, density or Poisson ratio is entered or assumed",
                      "not a material property", "detailed workflow"):
             self.assertIn(part, panel.standalone_intro.text())
         length, width, thickness, mass, _E, _nu = self.entered(panel, "polymer")
-        self.assertTrue(panel.quick_modes.isVisible() and panel.quick_run_button.isEnabled())
+        self.assertTrue(panel.shown(panel.quick_modes) and panel.quick_run_button.isEnabled())
         self.assertEqual(panel.quick_state.text(), rm.QUICK_STATE_READ)
-        self.assertFalse(panel.registered_form.isVisible())  # the long form belongs to the detailed workflow
+        self.assertFalse(panel.shown(panel.registered_form))  # the long form belongs to the detailed workflow
         with self.assertRaises(ValueError):
             panel.set_isotropic_view("OTHER")
         panel.set_isotropic_view(rm.ISO_VIEW_DETAILED)  # the detailed workflow, as it was
         self.app.processEvents()
         for shown in (panel.iso_run_button, panel.iso_mode, panel.declared, panel.degree, panel.reg_fixed,
                       panel.points_button, panel.registered_form):
-            self.assertTrue(shown.isVisible())
-        self.assertFalse(panel.quick_area.isVisible())
+            self.assertTrue(panel.shown(shown))  # WORKSPACE-UX-02: on its tab
+        self.assertFalse(panel.shown(panel.quick_area))
         self.assertEqual([panel.reg_fields[key].text() for key in ("length", "width", "thickness", "mass")],
                          [f"{value:g}" for value in (length, width, thickness, mass)])  # carried, not retyped
         self.assertEqual(panel.reg_fields["nu12"].text(), "")  # nothing else is filled for the user
         panel.set_workflow(rm.WORKFLOW_ORTHOTROPIC)
-        self.assertFalse(panel.iso_view_choice.isVisible() or panel.quick_area.isVisible())
-        self.assertTrue(panel.run_button.isVisible() and panel.registered_form.isVisible())
+        self.assertFalse(panel.shown(panel.iso_view_choice) or panel.shown(panel.quick_area))
+        self.assertTrue(panel.shown(panel.run_button) and panel.shown(panel.registered_form))
         panel.set_workflow(rm.WORKFLOW_ISOTROPIC)
         panel.set_isotropic_view(rm.ISO_VIEW_QUICK)
-        self.assertTrue(panel.quick_area.isVisible())
+        self.assertTrue(panel.shown(panel.quick_area))
         self.assertEqual(panel.quick_fields["length"].text(), f"{length:g}")
 
     def test_missing_values_and_a_missing_confirmation_start_nothing(self):
@@ -250,7 +250,7 @@ class PageTests(AbaqusForbiddenMixin, unittest.TestCase):
         self.assertEqual(rows[1], ("1", rft.FIT))  # the first record is in the estimate
         for part in ("frequency order", "UNVERIFIED hypothesis", "no shape was compared"):
             self.assertIn(part, panel.quick_rank_note.text())
-        self.assertTrue(panel.quick_rank_note.isVisible())
+        self.assertTrue(panel.shown(panel.quick_rank_note))
         self.assertFalse(panel.quick_fixed.isChecked())
         self.assertFalse(panel.run_quick())
         self.assertIn("a proposal until you confirm them", panel.quick_message.text())
@@ -366,7 +366,7 @@ class PageTests(AbaqusForbiddenMixin, unittest.TestCase):
         self.assertFalse(panel.iso_export_button.isEnabled())
         for key in SAVED_KEYS:
             self.assertEqual(plain(panel.iso_block[key]), plain(block[key]), key)
-        self.assertTrue(panel.quick_area.isVisible())  # the form stays, for the next calculation
+        self.assertTrue(panel.shown(panel.quick_area))  # the form stays, for the next calculation
 
     def test_the_form_stays_inside_a_900_px_window(self):
         panel = self.panel(900, 680)
@@ -378,7 +378,11 @@ class PageTests(AbaqusForbiddenMixin, unittest.TestCase):
         panel.quick_advanced.expand()
         for _ in range(5):
             self.app.processEvents()
-        self.assertTrue(panel.quick_modes.isVisible() and panel.quick_nu.isVisible())
+        self.assertTrue(panel.shown(panel.quick_modes) and panel.shown(panel.quick_nu))
+        self.assertEqual(area.horizontalScrollBar().maximum(), 0)
+        panel.reveal(panel.quick_modes)  # WORKSPACE-UX-02: the records table is on the Frequencies tab; it fits too
+        for _ in range(5):
+            self.app.processEvents()
         self.assertEqual(area.horizontalScrollBar().maximum(), 0)
 
 

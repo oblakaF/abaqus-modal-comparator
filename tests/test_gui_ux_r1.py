@@ -568,7 +568,7 @@ class NavigationTests(_Flow):
     def test_four_pages_and_review_after_an_analysis(self):
         window = self.window()
         self.assertEqual([b.text() for b in window.sidebar.findChildren(QPushButton)],
-                         ["Analyze", "Review", "MAC / Points", "Materials", "Research Tuning"])
+                         ["Analyze", "Review", "MAC / Points", "Material Estimation"])
         self.assertEqual(window.stack.currentIndex(), pw.ANALYZE_PAGE)
         _window, panel = self.analysed()
         self.assertEqual(_window.stack.currentIndex(), pw.REVIEW_PAGE)
@@ -634,6 +634,8 @@ class NavigationTests(_Flow):
             for row in rows:
                 for button in row:
                     name = (size, button.text())
+                    tuning.reveal(button)  # WORKSPACE-UX-02: the button is on its tab of Material Estimation
+                    self.app.processEvents()
                     self.assertTrue(button.isVisibleTo(window), name)
                     self.assertGreaterEqual(button.width(), button.sizeHint().width(), name)  # its whole text
                     self.assertGreaterEqual(button.height(), button.sizeHint().height(), name)
@@ -762,7 +764,7 @@ class ReviewPageTests(_Flow):
         review = window.review
         review.select_row(1)
         self.wait(panel)
-        self.assertIs(review.views.currentWidget(), review.shapes_area)
+        self.assertIs(review.views.currentWidget(), review.comparison)  # WORKSPACE-UX-02: the Comparison tab holds the shapes
         area, views = review.shapes_area, (panel.saved_shapes if saved else panel.shape_panels)
         others = panel.shape_panels if saved else panel.saved_shapes
         row = panel.shapes_layout.parentWidget()
@@ -781,8 +783,8 @@ class ReviewPageTests(_Flow):
             direction = QBoxLayout.Direction.LeftToRight if room >= need else QBoxLayout.Direction.TopToBottom
             if size == (1600, 900):
                 self.assertGreaterEqual(room, need, (size, saved))  # a wide window: room for both, live or saved
-            elif size == (900, 700) and not saved:
-                self.assertLess(room, need, (size, saved))  # the reported case: the live views do not fit side by side
+            # WORKSPACE-UX-02: at 900 x 700 the table stands above the shapes, so the live views may now fit side by
+            # side there too; the rule below decides, as before
             self.assertEqual(panel.shapes_layout.direction(), direction, (size, pane, room, need, saved))
             if direction == QBoxLayout.Direction.LeftToRight:  # side by side only where both really fit
                 for view in views.values():
@@ -850,8 +852,16 @@ class ReviewPageTests(_Flow):
             widths.append((review.combos[0].width(), table.columnWidth(3)))
             self.assertGreaterEqual(table.height(), table.minimumSizeHint().height())  # its rows stay whole
         self.assertEqual(widths[0][0], widths[1][0])  # a wider window widens the column, never the selector
-        self.assertGreater(widths[1][1], widths[0][1])
-        self.assertGreater(widths[1][1], 2 * widths[1][0])
+        # WORKSPACE-UX-02: at 1366 the table stands beside the shapes; a wider table pane (the divider dragged) widens
+        # the column, never the selector
+        sizes = review.splitter.sizes()
+        review.splitter.moveSplitter(sizes[0] + 300, 1)
+        for _ in range(5):
+            self.app.processEvents()
+        widths.append((review.combos[0].width(), table.columnWidth(3)))
+        self.assertEqual(widths[2][0], widths[1][0])
+        self.assertGreater(widths[2][1], widths[1][1])
+        self.assertGreater(widths[2][1], 2 * widths[2][0])
         self.assertEqual(table.rowCount(), len(panel.analysis.nearest_rows))
         before = review.state.selected(0)
         other = next(number for number, _text in review.state.options
@@ -904,7 +914,7 @@ class ReviewPageTests(_Flow):
         review.views.setCurrentWidget(panel.tables_box)
         review.select_row(3)
         self.wait(panel)
-        self.assertIs(review.views.currentWidget(), review.shapes_area)
+        self.assertIs(review.views.currentWidget(), review.comparison)  # WORKSPACE-UX-02: the Comparison tab holds the shapes
         row = panel.analysis.nearest_rows[3]
         fe = panel.shape_panels[FE]
         self.assertEqual(fe.preview.modes[fe.chosen_index()].number, int(row[3]))
@@ -1045,7 +1055,7 @@ class ReviewPageTests(_Flow):
         self.run_analysis(panel)  # a new result
         self.wait(panel)
         self.app.processEvents()
-        self.assertIs(review.views.currentWidget(), review.shapes_area)
+        self.assertIs(review.views.currentWidget(), review.comparison)  # WORKSPACE-UX-02: the Comparison tab holds the shapes
         self.assertEqual(bar.value(), 0)
         self.assertTrue(review.shapes_area.widget().isAncestorOf(panel.shape_panels[FE].view_combo))
         bar.setValue(min(120, bar.maximum()))
@@ -1436,7 +1446,7 @@ class SavedResultTests(_Flow):
         self.saved(panel)
         window, _again = self.reopened()
         self.app.processEvents()
-        self.assertIs(window.review.views.currentWidget(), window.review.shapes_area)
+        self.assertIs(window.review.views.currentWidget(), window.review.comparison)  # WORKSPACE-UX-02
         self.assertEqual(window.review.shapes_area.verticalScrollBar().value(), 0)
 
     def test_old_project_files_still_open_and_the_format_is_unchanged(self):

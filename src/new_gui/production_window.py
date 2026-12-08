@@ -2,6 +2,9 @@
 
 GUI-UX-R1: four pages: Analyze, Review, MAC / Points and Materials, each with its own scrolling.
 
+WORKSPACE-UX-02: the four pages are Analyze, Review, MAC / Points and Material Estimation (the former Research Tuning);
+the former Materials page is Tools > Method Validation, with all it held.
+
 It imports none of the earlier pages, so nothing of them can appear here. ``new_gui.window.MainWindow`` keeps them and
 opens only with an explicit command-line option (``new_gui.__main__``).
 
@@ -32,8 +35,12 @@ from new_gui.review_panel import ReviewPanel
 from services import analysis_project as ap
 from new_gui.workspace_state import EXPERIMENTAL, FE
 
-PAGES = ("Analyze", "Review", "MAC / Points", "Materials", "Research Tuning")
-ANALYZE_PAGE, REVIEW_PAGE, MAC_PAGE, MATERIALS_PAGE, TUNING_PAGE = 0, 1, 2, 3, 4
+# WORKSPACE-UX-02: four pages in the list on the left; the synthetic method test is in Tools > Method Validation
+PAGES = ("Analyze", "Review", "MAC / Points", "Material Estimation")
+ANALYZE_PAGE, REVIEW_PAGE, MAC_PAGE, ESTIMATION_PAGE, METHOD_PAGE = 0, 1, 2, 3, 4
+TUNING_PAGE, MATERIALS_PAGE = ESTIMATION_PAGE, METHOD_PAGE  # the names the earlier pages had
+METHOD_TITLE = "Method Validation"
+TOOLS_MENU, METHOD_ACTION = "&Tools", "Method Validation"
 TUNING_SUBTITLE = "Compare modal data and explore structural stiffness."
 MAC_SUBTITLE = "Mode pairs and MAC of the registered comparison. Nothing here is computed from a manual choice."
 MATERIALS_PAGE_SUBTITLE = "Synthetic method test and a read-only view of ODB and UNV/UFF files. No material value is issued."
@@ -109,8 +116,8 @@ class ProductionWindow(QMainWindow):
         review.setWidget(self.review)
         self.stack.addWidget(review)
         self.stack.addWidget(_page(PAGES[MAC_PAGE], MAC_SUBTITLE, self.mac_points))
-        self.stack.addWidget(_page(PAGES[MATERIALS_PAGE], MATERIALS_PAGE_SUBTITLE, self.materials_workspace, fill=True))
-        self.stack.addWidget(_page(PAGES[TUNING_PAGE], TUNING_SUBTITLE, self.research_tuning))
+        self.stack.addWidget(_page(PAGES[ESTIMATION_PAGE], TUNING_SUBTITLE, self.research_tuning))
+        self.stack.addWidget(_page(METHOD_TITLE, MATERIALS_PAGE_SUBTITLE, self.materials_workspace, fill=True))
         root.addWidget(self.stack, 1)
         self.setCentralWidget(central)
         self._build_menu()
@@ -126,8 +133,9 @@ class ProductionWindow(QMainWindow):
     def _build_sidebar(self) -> QWidget:
         bar = QFrame()
         bar.setObjectName("sidebar")
-        bar.setMinimumWidth(160)
-        bar.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        # WORKSPACE-UX-02: a fixed width that holds "Material Estimation" whole in the program's font (a font without
+        # Segoe UI, such as the offscreen one, does not widen the list and narrow the pages); the name is the tooltip
+        bar.setFixedWidth(188)
         layout = QVBoxLayout(bar)
         layout.setContentsMargins(12, 16, 12, 12)
         layout.setSpacing(4)
@@ -141,6 +149,8 @@ class ProductionWindow(QMainWindow):
             button = QPushButton(text)
             button.setCheckable(True)
             button.setObjectName("nav" + "".join(c for c in text if c.isalnum()))
+            button.setToolTip(text)
+            button.setMinimumWidth(0)
             self.nav.addButton(button, index)
             layout.addWidget(button)
         self.nav.idClicked.connect(self.show_page)
@@ -174,6 +184,11 @@ class ProductionWindow(QMainWindow):
         close.setShortcut(QKeySequence.StandardKey.Quit)
         close.triggered.connect(self.close)
         menu.addAction(close)
+        tools = self.menuBar().addMenu(TOOLS_MENU)  # WORKSPACE-UX-02: the synthetic method test, out of the main list
+        self.method_action = QAction(METHOD_ACTION, self)
+        self.method_action.setToolTip(MATERIALS_PAGE_SUBTITLE)
+        self.method_action.triggered.connect(lambda: self.show_page(METHOD_PAGE))
+        tools.addAction(self.method_action)
         about = QAction("About", self)
         about.triggered.connect(lambda: QMessageBox.about(self, APP_NAME, f"{APP_NAME}\n\n{ABOUT}"))
         help_menu = self.menuBar().addMenu("&Help")
@@ -250,7 +265,14 @@ class ProductionWindow(QMainWindow):
         if index == MAC_PAGE:
             self.mac_points.refresh_evidence()  # the manual-choice count follows the Review page
         self.stack.setCurrentIndex(index)
-        self.nav.button(index).setChecked(True)
+        button = self.nav.button(index)
+        if button is not None:
+            button.setChecked(True)
+        else:  # a page of the Tools menu: no page of the list is marked
+            self.nav.setExclusive(False)
+            for item in self.nav.buttons():
+                item.setChecked(False)
+            self.nav.setExclusive(True)
 
     def busy(self) -> bool:
         return self.analyze.busy() or self.mac_points.busy() or self.materials_workspace.busy()
@@ -275,4 +297,4 @@ class ProductionWindow(QMainWindow):
         super().closeEvent(event)
 
 
-__all__ = ["ANALYZE_PAGE", "MAC_PAGE", "MATERIALS_PAGE", "PAGES", "ProductionWindow", "RESEARCH_ACTION", "REVIEW_PAGE", "TUNING_PAGE"]
+__all__ = ["ANALYZE_PAGE", "ESTIMATION_PAGE", "MAC_PAGE", "MATERIALS_PAGE", "METHOD_PAGE", "PAGES", "ProductionWindow", "RESEARCH_ACTION", "REVIEW_PAGE", "TUNING_PAGE"]

@@ -20,13 +20,15 @@ from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QFrame, QGridLayo
 from new_gui import analyze_model as am
 from new_gui import review_model as rv
 from new_gui.shape_panel import ImageActions, ImageView, ScrollSafeCombo, _label
+from new_gui.workspace_state import EXPERIMENTAL, FE
 
 TITLE = "Review"
 EMPTY_TEXT = "No result yet. Choose the two files on the Analyze page and click Analyze, or open a saved result."
 SWAP, KEEP, CANCEL = "swap", "keep", "cancel"
 RESET_ROW, RESET_ALL, SWAP_TEXT = "Reset Row", "Reset All", "Swap"
 ACTIONS = "Actions"
-TAB_SHAPES, TAB_PLOTS, TAB_FRF, TAB_TABLES = "Mode shapes", "Frequency plots", "FRF spectrum", "All tables"
+TAB_COMPARISON, TAB_PLOTS, TAB_FRF, TAB_TABLES = "Comparison", "Frequency plots", "FRF spectrum", "All tables"
+TAB_SHAPES = TAB_COMPARISON  # WORKSPACE-UX-02: the shapes are on Comparison, beside the table
 _MANUAL_TINT = QColor("#fff4d6")
 _CONFLICT_TINT = QColor("#fde8e8")
 _FE_COLUMN = 3
@@ -62,6 +64,22 @@ HANDLE_WIDTH = 8  # the bar between two panes: a grip that can be seen and dragg
 HANDLE_TIP = "Drag to give more room to the table or to the shapes and plots"
 REGISTRATION_HINT = ("Registration required: the program does not yet know where each FE node lies on the measured points; "
                      "set it up and confirm it on the MAC / Points page (Set up registration...) to get mode pairs and MAC.")
+# WORKSPACE-UX-02: one status line, the next step in one short sentence, the full status card one press away
+DETAILS_SHOW, DETAILS_HIDE = "Details", "Hide details"
+DETAILS_TIP = "Show the full status card of this result: registration outcome, warnings and the files it rests on."
+MAXIMIZE, RESTORE = "Maximize plots", "Restore layout"
+MAXIMIZE_TIP = "Give the shapes and plots the whole page: the status and the table are hidden until Restore layout."
+NAVIGATION = (("exp", -1, "‹ EXP", "Previous EXP record (only the drawing changes)"),
+              ("exp", +1, "EXP ›", "Next EXP record (only the drawing changes)"),
+              ("fe", -1, "‹ FE", "Previous FE mode (only the drawing changes)"),
+              ("fe", +1, "FE ›", "Next FE mode (only the drawing changes)"),
+              ("row", -1, "‹ Row", "Previous table row: its EXP record and its selected FE mode"),
+              ("row", +1, "Row ›", "Next table row: its EXP record and its selected FE mode"))
+INDEPENDENT_VIEW = ("Viewing EXP {exp} and FE {fe}, chosen with the arrows: a look at two shapes, not a candidate. No table "
+                    "row and no FE choice changed.")
+VIEW_SETTINGS = "View settings"
+VIEW_SETTINGS_TIP = "Show the view, rotation and mirror choices of both shape pictures."
+WIDE_COMPARISON = 860  # from this width the table stands beside the shapes, else above them
 
 
 def _title_width(title: str, metrics, lines: int = 3) -> int:
@@ -107,6 +125,8 @@ class _TablePane(QWidget):
     Its notes wrap into more lines in a narrow window. With one fixed least height they took the pane and left the table
     a strip with no row in it (a 1366 x 768 window at 150 % display scaling); now the pane's least height follows them."""
 
+    capped = True  # WORKSPACE-UX-02: only when the table stands above the shapes; beside them it takes the pane's height
+
     def minimumSizeHint(self) -> QSize:
         hint = super().minimumSizeHint()
         width = max(self.width(), hint.width())
@@ -124,6 +144,14 @@ class _TablePane(QWidget):
         layout = self.layout()
         if layout is None:
             return
+        table = getattr(self, "table", None)
+        if not self.capped:  # WORKSPACE-UX-02: beside the shapes the pane is as high as they are; the table keeps its rows
+            self.setMaximumHeight(16777215)
+            if table is not None:
+                table.setMaximumHeight(max(table.minimumSizeHint().height(), table.full_height()))
+            return
+        if table is not None:
+            table.setMaximumHeight(16777215)
         width = max(self.width(), self.minimumSizeHint().width())
         self.setMaximumHeight(max(self.minimumSizeHint().height(), layout.totalHeightForWidth(width)))
 
@@ -273,11 +301,23 @@ class ReviewPanel(QWidget):
         status_row = QHBoxLayout()  # ABM-UX4: the result is saved where it is read
         status_row.setSpacing(12)
         status_row.addWidget(self.status_sentence, 1)
+        # WORKSPACE-UX-02: the status card (registration outcome, warnings, files) is one press away, not a pane
+        self.details_toggle = QPushButton(DETAILS_SHOW)
+        self.details_toggle.setObjectName("detailsToggle")
+        self.details_toggle.setCheckable(True)
+        self.details_toggle.setToolTip(DETAILS_TIP)
+        self.details_toggle.toggled.connect(self._details_toggled)
+        status_row.addWidget(self.details_toggle, 0, Qt.AlignmentFlag.AlignTop)
         self.save_button = QPushButton(SAVE_RESULT)
         self.save_button.setObjectName("primary")
         self.save_button.clicked.connect(lambda: self.analyze.save_project())
         status_row.addWidget(self.save_button, 0, Qt.AlignmentFlag.AlignTop)
         top.addLayout(status_row)
+        # MANUAL-USER-UX-01 / WORKSPACE-UX-02: what the status asks for next, in one short sentence under it
+        self.registration_hint = _label("", "hint")
+        self.registration_hint.setObjectName("reviewRegistrationHint")
+        self.registration_hint.setVisible(False)
+        top.addWidget(self.registration_hint)
         self.save_feedback = _label("", "hint")
         self.save_feedback.setVisible(False)
         top.addWidget(self.save_feedback)
@@ -292,35 +332,26 @@ class ReviewPanel(QWidget):
         self.report_done.connect(self._report_done)
         self.saved_note = _label(rv.SAVED_PLOTS_TEXT, "warnings")
         top.addWidget(self.saved_note)
-        self.provisional_note = _label(rv.PROVISIONAL_EXPLANATION, "warnings")
-        top.addWidget(self.provisional_note)
-
-        layout.addWidget(self.top)
-        self.splitter = _Panes(Qt.Orientation.Vertical)
-        self.splitter.setObjectName("reviewPanes")
-        self.splitter.setChildrenCollapsible(False)
-        self.splitter.setHandleWidth(HANDLE_WIDTH)
-        layout.addWidget(self.splitter, 1)
         self.header = QWidget()
         head = QVBoxLayout(self.header)
         head.setContentsMargins(0, 0, 0, 0)
         head.setSpacing(6)
+        self.provisional_note = _label(rv.PROVISIONAL_EXPLANATION, "warnings")
+        head.addWidget(self.provisional_note)
         head.addWidget(analyze.result_box)
-        # MANUAL-USER-UX-01: what "Registration required" asks for, beside that status in its card (no page height)
-        self.registration_hint = _label(REGISTRATION_HINT, "hint")
-        self.registration_hint.setObjectName("reviewRegistrationHint")
-        self.registration_hint.setVisible(False)
-        head.addWidget(self.registration_hint)
         head.addStretch(1)
         self.header_area = _scrolled(self.header)
-        self.header_area.setMinimumHeight(70)  # the status card stays visible: registration outcome and warning count
-        self.splitter.addWidget(self.header_area)
+        self.header_area.setObjectName("reviewStatusDetails")
+        self.header_area.setVisible(False)
+        top.addWidget(self.header_area)
+        layout.addWidget(self.top)
+        self.splitter = _Panes(Qt.Orientation.Horizontal)  # WORKSPACE-UX-02: the table and the shapes, on Comparison
+        self.splitter.setObjectName("reviewPanes")
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setHandleWidth(HANDLE_WIDTH)
         self.table_pane = self._build_table_pane()
-        self.splitter.addWidget(self.table_pane)
-        self.splitter.addWidget(self._build_views())
-        for index, stretch in enumerate((0, 1, 1)):  # MANUAL-USER-UX-01: what the capped table leaves goes below
-            self.splitter.setStretchFactor(index, stretch)
-        self.splitter.setSizes([70, 330, 330])  # several table rows and the chosen row's shapes, both without page scrolling
+        self.maximized = False
+        layout.addWidget(self._build_views(), 1)
         analyze.result_shown.connect(self.rebuild)
         analyze.shapes_shown.connect(self._shapes_shown)
         analyze.analysis_ready.connect(self._ready)
@@ -336,8 +367,8 @@ class ReviewPanel(QWidget):
         it). Without this the page would grow to the panes' preferred heights and push the shapes below the window."""
         margins = self.layout().contentsMargins()
         inner = width - margins.left() - margins.right()
-        heights = [max(widget.heightForWidth(inner), widget.minimumSizeHint().height()) if widget is not self.splitter
-                   else widget.minimumSizeHint().height() for widget in (self.empty_title, self.empty, self.top, self.splitter)
+        heights = [max(widget.heightForWidth(inner), widget.minimumSizeHint().height()) if widget is not self.views
+                   else widget.minimumSizeHint().height() for widget in (self.empty_title, self.empty, self.top, self.views)
                    if not widget.isHidden()]
         return margins.top() + margins.bottom() + sum(heights) + self.layout().spacing() * max(0, len(heights) - 1)
 
@@ -410,6 +441,8 @@ class ReviewPanel(QWidget):
         inner.addWidget(self.hypothesis_label)
         self.session_label = _label(rv.SESSION_ONLY_TEXT, "hint")
         inner.addWidget(self.session_label)
+        inner.addStretch(0)  # beside the shapes, the room under the notes stays empty instead of under the last row
+        pane.table = self.table
         return pane
 
     def _build_views(self) -> QTabWidget:
@@ -417,19 +450,31 @@ class ReviewPanel(QWidget):
         self.views.setObjectName("reviewViews")
         self.views.setDocumentMode(True)
         # ABM-PLATE-EXPORT-1: the existing diagnostic report. In the corner of the tab row the button takes no height of
-        # the page and does not narrow the status sentence above.
+        # the page and does not narrow the status sentence above. WORKSPACE-UX-02: beside it, Maximize plots.
+        corner = QWidget()
+        corner.setObjectName("reviewCorner")
+        corner_row = QHBoxLayout(corner)
+        corner_row.setContentsMargins(0, 0, 0, 0)
+        corner_row.setSpacing(6)
+        self.maximize_button = QPushButton(MAXIMIZE)
+        self.maximize_button.setObjectName("reviewMaximize")
+        self.maximize_button.setCheckable(True)
+        self.maximize_button.setToolTip(MAXIMIZE_TIP)
+        self.maximize_button.toggled.connect(self.set_maximized)
+        corner_row.addWidget(self.maximize_button)
         self.export_button = QPushButton(EXPORT_REPORT)
         self.export_button.setObjectName("reviewExportReport")
         self.export_button.clicked.connect(lambda: self.export_report())
-        self.views.setCornerWidget(self.export_button, Qt.Corner.TopRightCorner)
+        corner_row.addWidget(self.export_button)
+        self.views.setCornerWidget(corner, Qt.Corner.TopRightCorner)
         self.views.setMinimumHeight(140)  # ABM-REAL-UX-1: the table pane keeps its rows; the page still fits a 900 x 700 window
         shapes = QWidget()
         inner = QVBoxLayout(shapes)
-        inner.setContentsMargins(0, 8, 0, 0)
-        inner.setSpacing(8)
+        inner.setContentsMargins(0, 4, 0, 0)
+        inner.setSpacing(6)
         self.selection_label = _label("", "sectionTitle")
         inner.addWidget(self.selection_label)
-        self.frames_note = _label(FRAMES_NOTE, "warnings")
+        self.frames_note = _label(FRAMES_NOTE, "hint")
         inner.addWidget(self.frames_note)
         inner.addWidget(self.analyze.shapes)
         inner.addStretch(1)
@@ -439,7 +484,22 @@ class ReviewPanel(QWidget):
         bar = self.shapes_area.verticalScrollBar()
         bar.rangeChanged.connect(self._restore_scroll)
         bar.actionTriggered.connect(lambda _action: setattr(self, "_kept_scroll", None))  # the person scrolled
-        self.views.addTab(self.shapes_area, TAB_SHAPES)
+        # WORKSPACE-UX-02: Comparison: the frequency table beside (or above) the two shapes, a grip between them, and one
+        # row of buttons that step through the EXP records, the FE modes or the table rows
+        self.comparison = QWidget()
+        self.comparison.setObjectName("reviewComparison")
+        box = QVBoxLayout(self.comparison)
+        box.setContentsMargins(0, 6, 0, 0)
+        box.setSpacing(6)
+        box.addWidget(self._build_navigation())
+        self.splitter.addWidget(self.table_pane)
+        self.splitter.addWidget(self.shapes_area)
+        self.splitter.setStretchFactor(0, 0)
+        self.splitter.setStretchFactor(1, 1)
+        box.addWidget(self.splitter, 1)
+        self.comparison.installEventFilter(self)
+        self.views.addTab(self.comparison, TAB_COMPARISON)
+        self._pictures_first()
         plots = QWidget()
         inner = QVBoxLayout(plots)
         inner.setContentsMargins(0, 8, 0, 0)
@@ -482,9 +542,166 @@ class ReviewPanel(QWidget):
         self.views.addTab(frf_area, TAB_FRF)
         self.views.addTab(self.analyze.tables_box, TAB_TABLES)  # the tables fill the pane and scroll by themselves
         self.views.currentChanged.connect(lambda _index: self._draw_plots())
+        self._orient(True)
         self.plots_area.viewport().installEventFilter(self)
         self.shapes_area.viewport().installEventFilter(self)
         return self.views
+
+    def _build_navigation(self) -> QWidget:
+        """WORKSPACE-UX-02: Previous / Next of the EXP record, of the FE mode and of the table row, and the view settings.
+        The EXP and FE arrows change only what is drawn; the row arrows select a row as a click does."""
+        bar = QWidget()
+        bar.setObjectName("reviewNavigation")
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(4)
+        self.nav_buttons = {}
+        for index, (kind, step, text, tip) in enumerate(NAVIGATION):
+            if index and index % 2 == 0:
+                row.addSpacing(10)
+            button = QPushButton(text)
+            button.setObjectName(f"reviewStep_{kind}_{'next' if step > 0 else 'previous'}")
+            button.setToolTip(tip)
+            button.setAccessibleName(tip)
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # the keyboard stays in the table
+            button.clicked.connect(lambda _checked=False, k=kind, d=step: self.step(k, d))
+            row.addWidget(button)
+            self.nav_buttons[(kind, step)] = button
+        row.addSpacing(10)
+        self.view_settings = QPushButton(VIEW_SETTINGS)
+        self.view_settings.setObjectName("detailsToggle")
+        self.view_settings.setCheckable(True)
+        self.view_settings.setToolTip(VIEW_SETTINGS_TIP)
+        self.view_settings.toggled.connect(self._view_settings_toggled)
+        row.addWidget(self.view_settings)
+        row.addStretch(1)
+        self._view_settings_toggled(False)
+        return bar
+
+    def _pictures_first(self) -> None:
+        """WORKSPACE-UX-02: in each shape view the picture and its Copy / Save buttons come right under the view's title,
+        before its choices and notes, so that the two pictures stand side by side at the same height and both are in
+        view. Only the order changes: every control and note stays in the view."""
+        for panels in (self.analyze.shape_panels, self.analyze.saved_shapes):
+            for panel in panels.values():
+                layout = panel.layout()
+                actions = getattr(panel, "image_actions", None)
+                for offset, widget in enumerate((panel.image, actions)):
+                    if widget is None or layout.indexOf(widget) < 0:
+                        continue
+                    layout.removeWidget(widget)
+                    layout.insertWidget(min(2, layout.count()) + offset, widget)
+
+    def _view_rows(self) -> list:
+        """The widgets of the view, rotation and mirror choices of the live shape views (they stay where the views put
+        them; here they are only shown or hidden)."""
+        widgets = []
+        for panel in self.analyze.shape_panels.values():
+            combo = getattr(panel, "view_combo", None)
+            if combo is None:
+                continue
+            layout = panel.layout()
+            for index in range(layout.count()):
+                item = layout.itemAt(index).layout()
+                if item is not None and item.indexOf(combo) >= 0:
+                    widgets += [item.itemAt(i).widget() for i in range(item.count()) if item.itemAt(i).widget() is not None]
+            if getattr(panel, "projection", None) is not None:
+                widgets.append(panel.projection)
+        return widgets
+
+    def _view_settings_toggled(self, shown: bool) -> None:
+        for widget in self._view_rows():
+            widget.setVisible(shown)
+
+    def view_settings_shown(self) -> bool:
+        return any(not widget.isHidden() for widget in self._view_rows())
+
+    def _details_toggled(self, shown: bool) -> None:
+        self.details_toggle.setText(DETAILS_HIDE if shown else DETAILS_SHOW)
+        self.header_area.setVisible(shown)
+        if shown:
+            self._fit_details()
+
+    def _fit_details(self) -> None:
+        """The status card takes the height it needs, within 40 % of the page; it scrolls inside beyond that."""
+        width = self.header_area.viewport().width() or self.width()
+        wanted = self.header.layout().totalHeightForWidth(max(200, width)) + 4
+        self.header_area.setMaximumHeight(max(80, min(wanted, int(0.4 * max(self.height(), 400)))))
+
+    def set_maximized(self, on: bool) -> None:
+        """WORKSPACE-UX-02: the shapes and plots take the whole page (status and table hidden), or the layout comes back."""
+        self.maximized = bool(on)
+        if self.maximize_button.isChecked() != self.maximized:
+            self.maximize_button.setChecked(self.maximized)
+            return
+        self.maximize_button.setText(RESTORE if self.maximized else MAXIMIZE)
+        has_result = self.state is not None
+        self.top.setVisible(has_result and not self.maximized)
+        self.table_pane.setVisible(not self.maximized)
+        self._redraw.start()
+
+    def _orient(self, wide: bool) -> None:
+        """The table beside the shapes in a wide pane, above them in a narrow one; the grip is between them in both."""
+        orientation = Qt.Orientation.Horizontal if wide else Qt.Orientation.Vertical
+        if self.splitter.orientation() == orientation and getattr(self, "_oriented", False):
+            return
+        self._oriented = True
+        self.splitter.setOrientation(orientation)
+        self.table_pane.capped = not wide
+        self.table_pane.cap()
+        if wide:
+            total = max(self.comparison.width(), 900)
+            table = max(self.table_pane.minimumSizeHint().width(), min(460, int(total * 0.36)))
+            self.splitter.setSizes([table, max(200, total - table)])
+        else:
+            total = max(self.comparison.height(), 400)
+            self.splitter.setSizes([min(self.table_pane.maximumHeight(), int(total * 0.45)), total])
+
+    def step(self, kind: str, step: int) -> bool:
+        """Show the previous or next EXP record (``exp``), FE mode (``fe``) or table row (``row``). The EXP and FE
+        steps change only the drawing: no table row, no FE choice and no candidate changes."""
+        if self.state is None:
+            return False
+        if kind == "row":
+            row = (self.current if self.current is not None else -1 if step > 0 else len(self.state)) + step
+            if not 0 <= row < len(self.state):
+                return False
+            if self.views.currentWidget() is not self.comparison:
+                self.views.setCurrentWidget(self.comparison)
+            self.select_row(row)
+            return True
+        panels = self.analyze.saved_shapes if self.analyze.snapshot is not None else self.analyze.shape_panels
+        panel = panels[EXPERIMENTAL if kind == "exp" else FE]
+        combo = panel.item_combo
+        index = combo.currentIndex() + step
+        if panel.isHidden() or not 0 <= index < combo.count():
+            return False
+        combo.setCurrentIndex(index)
+        if hasattr(panel, "show_shape"):
+            panel.show_shape()
+        if self.views.currentWidget() is not self.comparison:
+            self.views.setCurrentWidget(self.comparison)
+        exp, fe = panels[EXPERIMENTAL].item_combo.currentText(), panels[FE].item_combo.currentText()
+        self.selection_label.setText(INDEPENDENT_VIEW.format(exp=exp or "-", fe=fe or "-"))
+        self._nav_state()
+        return True
+
+    def _nav_state(self) -> None:
+        """Each arrow is enabled only when it has somewhere to go."""
+        if not hasattr(self, "nav_buttons"):
+            return
+        has = self.state is not None and len(self.state) > 0
+        panels = self.analyze.saved_shapes if self.analyze.snapshot is not None else self.analyze.shape_panels
+        for (kind, step), button in self.nav_buttons.items():
+            if not has:
+                button.setEnabled(False)
+            elif kind == "row":
+                current = -1 if self.current is None else self.current
+                button.setEnabled(0 <= current + step < len(self.state) if self.current is not None else True)
+            else:
+                panel = panels[EXPERIMENTAL if kind == "exp" else FE]
+                index = panel.item_combo.currentIndex() + step
+                button.setEnabled(not panel.isHidden() and 0 <= index < panel.item_combo.count())
 
     def _arrange_plots(self, side_by_side: bool) -> None:
         if side_by_side == self._side_by_side:
@@ -506,7 +723,9 @@ class ReviewPanel(QWidget):
     def eventFilter(self, watched, event) -> bool:
         """A changed width redraws the shown charts at their new size (the height a picture takes is not a change)."""
         if event.type() == QEvent.Type.Resize:
-            if watched is self.plots_area.viewport():
+            if watched is self.comparison:
+                self._orient(watched.width() >= WIDE_COMPARISON)
+            elif watched is self.plots_area.viewport():
                 self._arrange_plots(watched.width() >= SIDE_BY_SIDE_WIDTH)
             elif watched is self.shapes_area.viewport():
                 # REVIEW-UX-1: two views side by side can be wider than the pane (it then scrolls sideways); the two
@@ -529,8 +748,8 @@ class ReviewPanel(QWidget):
         self.current = None
         self.empty.setVisible(not has_result)
         self.empty_title.setVisible(not has_result)
-        self.splitter.setVisible(has_result)
-        self.top.setVisible(has_result)
+        self.views.setVisible(has_result)
+        self.top.setVisible(has_result and not self.maximized)
         self.save_feedback.setVisible(False)  # a new or opened result: an earlier save outcome is not about it
         self.export_feedback.setVisible(False)
         analysis = self.analyze.analysis if has_result else None
@@ -542,31 +761,14 @@ class ReviewPanel(QWidget):
         self.table_title.setText(rv.table_title(analysis))
         self.saved_note.setVisible(has_result and self.analyze.snapshot is not None)
         self.provisional_note.setVisible(has_result and self.state.provisional)
-        self.registration_hint.setVisible(analysis is not None and analysis.status == am.REGISTRATION_REQUIRED
-                                          and analysis.registration_outcome != am.PROVISIONAL)
+        hint = rv.next_step(analysis) if analysis is not None else ""
+        self.registration_hint.setText(hint)
+        self.registration_hint.setVisible(bool(hint))
+        if self.details_toggle.isChecked():
+            self._fit_details()
         self._fill_table()
         self._selected_changed()
-        QTimer.singleShot(0, self._fit_status_pane)
-
-    def _fit_status_pane(self) -> None:
-        """MANUAL-USER-UX-01: with a new result the status pane is as high as its card needs (its registration sentence
-        included), within 30 % of the panes; the person's own dragging is kept until the next result."""
-        sizes = self.splitter.sizes()
-        total = sum(sizes)
-        if total <= 0 or len(sizes) != 3:
-            return
-        width = self.header_area.viewport().width() or self.header_area.width()
-        wanted = self.header.layout().totalHeightForWidth(max(1, width)) + 2
-        header = max(self.header_area.minimumHeight(), min(wanted, int(0.3 * total)))
-        if header <= sizes[0]:
-            return
-        moved = header - sizes[0]
-        rest = sizes[2] - moved
-        table = sizes[1]
-        if rest < self.views.minimumSizeHint().height():
-            table = max(self.table_pane.minimumSizeHint().height(), table - (self.views.minimumSizeHint().height() - rest))
-            rest = total - header - table
-        self.splitter.setSizes([header, table, max(0, rest)])
+        self._nav_state()
 
     def _fill_table(self) -> None:
         self._building = True
@@ -688,7 +890,7 @@ class ReviewPanel(QWidget):
     def _ready(self) -> None:
         """A new result opens on Mode shapes, at the top. The row of what the panel has just drawn (the first pair, or else
         row 1) is marked without drawing it again."""
-        self.views.setCurrentWidget(self.shapes_area)
+        self.views.setCurrentWidget(self.comparison)
         self._shapes_to_top()
         QTimer.singleShot(0, self._shapes_to_top)  # after the window has shown the page and moved the keyboard focus
         if self.state is None or not len(self.state):
@@ -704,6 +906,7 @@ class ReviewPanel(QWidget):
         self.current = row
         self._buttons()
         self._draw_plots()
+        self._nav_state()
 
     # ---------------------------------------------------------------------------------------------- commands
 
@@ -800,9 +1003,9 @@ class ReviewPanel(QWidget):
         rows = self.table.selectionModel().selectedRows()
         if rows:
             if self.views.currentWidget() is self.analyze.tables_box:
-                self.views.setCurrentWidget(self.shapes_area)  # a chosen row shows its shapes; the plots mark it themselves
+                self.views.setCurrentWidget(self.comparison)  # a chosen row shows its shapes; the plots mark it themselves
             self.show_row(rows[0].row())
-            if self.views.currentWidget() is self.shapes_area:
+            if self.views.currentWidget() is self.comparison:
                 self._pictures_into_view()
 
     def show_row(self, row: int) -> bool:
@@ -947,6 +1150,7 @@ class ReviewPanel(QWidget):
 
     def _shapes_shown(self, text: str) -> None:
         self.selection_label.setText(text)
+        self._nav_state()
 
     def _draw_plots(self) -> None:
         """Only the shown tab is drawn: a table click stays quick."""

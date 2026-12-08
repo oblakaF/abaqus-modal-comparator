@@ -409,7 +409,8 @@ class PairStatementTests(_Flow):
             self.assertEqual(table.horizontalScrollBar().maximum(), 0, size)  # nor of the table
             self.assertGreaterEqual(ReviewTableTests.whole_rows_on_screen(self, window), rows, size)  # the rows, unscrolled
             # the Mode shapes area: its tab row, the row's caption and at least its least height, all inside the window
-            self.assertEqual(review.views.currentWidget(), review.shapes_area, size)
+            self.assertEqual(review.views.currentWidget(), review.comparison, size)  # WORKSPACE-UX-02: the Comparison tab
+            self.assertTrue(review.comparison.isAncestorOf(review.shapes_area), size)  # holds the shapes
             self.assertEqual(review.views.visibleRegion().boundingRect().height(), review.views.height(), size)
             self.assertGreaterEqual(review.views.height(), review.views.minimumHeight(), size)
             self.assertFalse(review.selection_label.visibleRegion().isEmpty(), size)
@@ -441,6 +442,10 @@ class PairStatementTests(_Flow):
             self.assertLessEqual(with_line - without, line + pane.layout().spacing() + 4, size)
         wide = sum(label.sizeHint().width() for label in labels) + 420  # a window wide enough: nothing is cut
         window.resize(wide, 768)
+        self.settle(0.3)
+        # WORKSPACE-UX-02: in a wide window the table stands beside the shapes; the divider gives its pane the width
+        total = sum(review.splitter.sizes())
+        review.splitter.setSizes([wide - 300, max(200, total - (wide - 300))])
         self.settle(0.3)
         said = review.statements
         for label, text in zip(labels, (said.candidate_short, said.pair_short)):
@@ -702,7 +707,7 @@ class MaterialsTests(_Flow):
         study.source_combo.setCurrentIndex(study.source_combo.findData(msm.REAL_SOURCE))
         self.assertEqual(study.source_banner.text(), msm.REAL_BANNER)
         self.assertFalse(study.real_next.isHidden())
-        self.assertIn("Research Tuning", study.real_next.text())
+        self.assertIn("Material Estimation", study.real_next.text())
         self.assertFalse(study.run_button.isEnabled())  # real data stays blocked
         self.assertIn(msm.RUN_BLOCKED, study.blocked.text())
 

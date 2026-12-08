@@ -40,6 +40,7 @@ QLineEdit { background: #ffffff; border: 1px solid #c4cdd5; border-radius: 4px; 
 QLineEdit[readOnly="true"] { background: #f8f9fb; }
 QPushButton { background: #ffffff; border: 1px solid #c4cdd5; border-radius: 4px; padding: 5px 12px; }
 QPushButton:hover { border-color: #2563eb; }
+#reviewNavigation QPushButton, #reviewCorner QPushButton { padding: 3px 8px; min-width: 0px; }
 QPushButton:disabled { color: #9aa5b1; border-color: #e4e7eb; }
 QPushButton#primary, QPushButton[kind="primary"] { background: #2563eb; border-color: #2563eb; color: #ffffff; }
 QPushButton#primary:hover, QPushButton[kind="primary"]:hover { background: #1d4ed8; }

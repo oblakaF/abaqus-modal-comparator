@@ -22,9 +22,8 @@ from new_gui import analyze_model as am
 from new_gui import research_tuning_model as rm
 from new_gui.diagnostic_panel import DiagnosticTable
 from new_gui.shape_panel import _label
-from new_gui.tuning_widgets import (AssignmentGrid, Button, ConfirmDialog, Details, Fold, Picture, PointGrid, StatusLine, Tile,
-                                     WrapCheck,
-                                     level_tiles)
+from new_gui.tuning_widgets import (AssignmentGrid, Button, ConfirmDialog, Details, Fold, Linked, PageTabs, Picture, PointGrid,
+                                     StatusLine, Tile, WrapCheck, level_tiles)
 from services import registered_ritz_estimation as rre
 from services import research_frequency_stability as rfs
 from services import research_frequency_tuning as rft
@@ -37,6 +36,22 @@ QUIET_JOBS = (None, "check", "solid_check")  # jobs that never hold the file cho
 # MANUAL-USER-UX-01: the expandable part of a result that holds what its verdict rests on
 VERDICT_FOLD = "Why this verdict: separate statements, reasons and status codes"
 TWO_FILES, ONE_FILE = "Choose the two files.", "Choose the modal file."  # the state line before anything is read
+# WORKSPACE-UX-02: the page is four tabs; every sample type puts its steps on the same four
+SETUP_TAB, FREQUENCIES_TAB, RESULTS_TAB, DIAGNOSTICS_TAB = "Setup", "Frequencies", "Results", "Diagnostics"
+TABS = (SETUP_TAB, FREQUENCIES_TAB, RESULTS_TAB, DIAGNOSTICS_TAB)
+TAB_TIPS = {SETUP_TAB: "The modal file, the dimensions, the mass and where each value comes from.",
+            FREQUENCIES_TAB: "The records with their roles, the proposed correspondence and Calculate.",
+            RESULTS_TAB: "The estimated quantities, the verdict in one line, the frequency errors and the export.",
+            DIAGNOSTICS_TAB: ("The separate statements, the optional shape review (also before a calculation), "
+                              "sensitivity, uncertainty and stability.")}
+NO_RESULT_YET = "No result yet. Calculate on the Frequencies tab: the result opens here."
+DIAGNOSTICS_NOTE = ("What a result rests on: separate statements, reasons and codes, sensitivity, uncertainty and stability. "
+                    "The optional shape review of a plate can be done here before a calculation.")
+GO_REVIEW = "Optional: review the shapes first (Diagnostics)"
+# the place of each group of the page: the area above the tabs ("top") or a tab
+PLACES = (("top", ("setup", "quick", "beam")), (SETUP_TAB, ("fe", "plate", "beam")),
+          (FREQUENCIES_TAB, ("setup", "quick", "beam")), (RESULTS_TAB, ("results", "isotropic", "beam")),
+          (DIAGNOSTICS_TAB, ("review", "results", "isotropic", "beam")))
 
 INTRO = ("The current exploratory workflow for real data: it refines the ASSUMED CFRP inputs (E1, E2, G12) of a supported "
          "shell FE model so that its Kirchhoff-Ritz plate surrogate matches fitted PolyMAX frequencies. Research only: no "
@@ -67,6 +82,24 @@ WORKFLOW_STYLE = ("QPushButton { padding: 7px 18px; border: 1px solid #c4cdd5; b
                   "color: #3e4c59; min-height: 24px; font-weight: 600; }"
                   "QPushButton:hover { border-color: #2563eb; }"
                   "QPushButton:checked { background: #2563eb; border-color: #2563eb; color: #ffffff; }")
+
+
+class _Group(list):
+    """WORKSPACE-UX-02: the parts of one group of controls, one on each tab that it uses, shown or hidden together.
+    ``isVisible`` says whether the group is shown for the chosen sample type, whichever tab is open."""
+
+    shown = False
+
+    def setVisible(self, shown: bool) -> None:
+        self.shown = bool(shown)
+        for part in self:
+            part.setVisible(self.shown)
+
+    def isVisible(self) -> bool:
+        return self.shown
+
+    def isHidden(self) -> bool:
+        return not self.shown
 
 
 class _RoleChooser(QWidget):
@@ -333,28 +366,106 @@ class ResearchTuningPanel(QWidget):
         # WINDOWS-PREVIEW-02: one sample type at a time; the cards of the other types are kept, not shown
         self.workflow = rm.WORKFLOW_ORTHOTROPIC
         layout.addWidget(self._build_workflow())
+        # WORKSPACE-UX-02: the state and the messages of the type above the tabs (in view on every tab), then four tabs.
+        # Each group of the page has one part per place; a part is shown with its group.
+        self.top_area = QWidget()
+        top = QVBoxLayout(self.top_area)
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(4)
+        layout.addWidget(self.top_area)
+        self.tabs = PageTabs("estimationTabs")
+        self.tab_pages = {}
+        for tab in TABS:
+            page = QWidget()
+            page.setObjectName(f"estimation{tab}")
+            box = QVBoxLayout(page)
+            box.setContentsMargins(0, 0, 0, 0)
+            box.setSpacing(10)
+            self.tabs.addTab(page, tab)
+            self.tabs.tabBar().setTabToolTip(self.tabs.indexOf(page), TAB_TIPS[tab])
+            self.tab_pages[tab] = page
+        self.no_result = _label(NO_RESULT_YET, "hint")
+        self.no_result.setObjectName("estimationNoResult")
+        self.tab_pages[RESULTS_TAB].layout().addWidget(self.no_result)
+        self.diagnostics_note = _label(DIAGNOSTICS_NOTE, "hint")
+        self.diagnostics_note.setObjectName("estimationDiagnosticsNote")
+        self.tab_pages[DIAGNOSTICS_TAB].layout().addWidget(self.diagnostics_note)
+        self._parts: dict = {}
+        self._groups = {}  # the groups of the sample types, as before; "quick" and "review" are parts of the tabs only
+        self._tab_groups = {}
+        for place, names in PLACES:
+            for name in names:
+                part = QWidget()
+                part.setObjectName(f"part_{name}_{place}")
+                box = QVBoxLayout(part)
+                box.setContentsMargins(0, 0, 0, 0)
+                box.setSpacing(4 if place == "top" else 10)
+                (top if place == "top" else self.tab_pages[place].layout()).addWidget(part)
+                self._parts[(name, place)] = box
+                kept = self._tab_groups if name in ("quick", "review") else self._groups
+                kept.setdefault(name, _Group()).append(part)
+        for page in self.tab_pages.values():
+            page.layout().addStretch(1)
+        layout.addWidget(self.tabs)
+        self.tabs.currentChanged.connect(lambda _index: self._tab_changed())
         cards = {"files": self._build_files(), "registered": self._build_registered(),
                  "standalone": self._build_standalone(), "beam": self._build_beam(), "solid": self._build_solid(),
                  "sandwich": self._build_sandwich(), "setup": self._build_setup(), "results": self._build_results(),
                  "isotropic": self._build_isotropic_card()}
-        self._groups = {}
-        for name, members in (("fe", ("files", "registered", "solid", "sandwich")), ("plate", ("standalone",)),
-                              ("beam", ("beam",)), ("setup", ("setup",)), ("results", ("results",)),
-                              ("isotropic", ("isotropic",))):
-            group = QWidget()
-            box = QVBoxLayout(group)
-            box.setContentsMargins(0, 0, 0, 0)
-            box.setSpacing(10)
-            if name == "fe":
-                box.addWidget(self.banner)
-                box.addWidget(Details(INTRO, "About the FE model routes", "Hide"))
+        fe = self._part("fe", SETUP_TAB)
+        fe.addWidget(self.banner)
+        fe.addWidget(Details(INTRO, "About the FE model routes", "Hide"))
+        for name, place, members in (("fe", SETUP_TAB, ("files", "registered", "solid", "sandwich")),
+                                     ("plate", SETUP_TAB, ("standalone",)), ("beam", SETUP_TAB, ("beam",)),
+                                     ("setup", FREQUENCIES_TAB, ("setup",)), ("results", RESULTS_TAB, ("results",)),
+                                     ("isotropic", RESULTS_TAB, ("isotropic",))):
             for member in members:
-                box.addWidget(cards[member])
-            layout.addWidget(group)
-            self._groups[name] = group
+                self._part(name, place).addWidget(cards[member])
         layout.addStretch(1)
         self._apply_workflow()
         self._refresh()
+
+    def _part(self, group: str, place: str) -> QVBoxLayout:
+        """The layout of ``group``'s part at ``place`` (the area above the tabs, or a tab)."""
+        return self._parts[(group, place)]
+
+    # ---------------------------------------------------------------------------------------------- the tabs
+
+    def show_tab(self, name: str) -> None:
+        """Choose a tab by its name; nothing entered, read or estimated changes."""
+        self.tabs.setCurrentIndex(TABS.index(name))
+
+    def current_tab(self) -> str:
+        return TABS[self.tabs.currentIndex()]
+
+    def reveal(self, widget: QWidget) -> None:
+        """Choose the tab that holds ``widget`` (nothing else changes)."""
+        index = self.tabs.page_of(widget)
+        if index >= 0 and index != self.tabs.currentIndex():
+            self.tabs.setCurrentIndex(index)
+
+    def shown(self, widget: QWidget) -> bool:
+        """Whether ``widget`` is shown on its tab: in view as soon as that tab is chosen (no fold to open)."""
+        index = self.tabs.page_of(widget)
+        if index < 0:
+            return widget.isVisible()
+        return self.tabs.isVisible() and widget.isVisibleTo(self.tabs.widget(index))
+
+    def _tab_changed(self) -> None:
+        self._show_no_result()
+
+    def has_result(self) -> bool:
+        """Whether a result of the shown sample type is on the Results tab."""
+        if self.workflow == rm.WORKFLOW_BEAM:
+            return getattr(self, "beam_block", None) is not None
+        if self.workflow == rm.WORKFLOW_ISOTROPIC:
+            return getattr(self, "iso_block", None) is not None
+        card = getattr(self, "results_card", None)
+        return self.result is not None or (card is not None and not card.isHidden())
+
+    def _show_no_result(self) -> None:
+        if hasattr(self, "no_result"):
+            self.no_result.setVisible(not self.has_result())
 
     # ---------------------------------------------------------------------------------------------- the sample type
 
@@ -395,8 +506,9 @@ class ResearchTuningPanel(QWidget):
             self.state.setText(ONE_FILE if plate else TWO_FILES)
         for name, shown in (("fe", now == rm.WORKFLOW_FE), ("plate", plate), ("beam", now == rm.WORKFLOW_BEAM),
                             ("setup", now != rm.WORKFLOW_BEAM and not quick),
-                            ("results", now in (rm.WORKFLOW_FE, rm.WORKFLOW_ORTHOTROPIC)), ("isotropic", iso)):
-            self._groups[name].setVisible(shown)
+                            ("results", now in (rm.WORKFLOW_FE, rm.WORKFLOW_ORTHOTROPIC)), ("isotropic", iso),
+                            ("quick", quick), ("review", now != rm.WORKFLOW_BEAM)):
+            (self._groups.get(name) or self._tab_groups[name]).setVisible(shown)
         for widget in self._orthotropic_setup:
             widget.setVisible(not iso)
         for widget in self._isotropic_setup:
@@ -417,6 +529,7 @@ class ResearchTuningPanel(QWidget):
             area.setVisible(not iso)
         self._open_for_type(iso)
         self._show_fix_area()
+        self._show_no_result()
 
     def _open_for_type(self, iso: bool) -> None:
         """MANUAL-USER-UX-01: the orthotropic plate's optional parts (point document, numerical settings) open with a
@@ -518,7 +631,7 @@ class ResearchTuningPanel(QWidget):
         self.beam_identity_fold.setVisible(False)
         self.beam_boxes = {"beam_identity": self.beam_identity_fold.inner}
         inner.addWidget(self.beam_identity_fold)
-        self.beam_form = QWidget()
+        self.beam_form = Linked()  # WORKSPACE-UX-02: the beam (Setup); its assignments and shape check on other tabs
         form = QVBoxLayout(self.beam_form)
         form.setContentsMargins(0, 0, 0, 0)
         form.setSpacing(8)
@@ -557,11 +670,23 @@ class ResearchTuningPanel(QWidget):
             return field
 
         form.addLayout(grid)
-        line_edit("source", "Source of these values (for example the measurement sheet)")
+        form.addWidget(_label(rm.BEAM_VALUE_KINDS_TEXT, "hint"))  # WORKSPACE-UX-02
+        form.addWidget(_label(rm.SOURCE_KIND_CAPTION))
+        self.beam_source_kind = _Choice("beamSourceKind", rm.SOURCE_KINDS, "Where these values come from", wrap=True)
+        self.beam_source_kind.changed.connect(self._beam_changed)
+        form.addWidget(self.beam_source_kind)
+        line_edit("source", rm.SOURCE_CAPTION)
         line_edit("note", "Note, optional (clamp, sensor; the model stays an ideal clamp)")
         self.beam_ranges_fold = Fold("Stated input ranges (optional)", name="Cantilever beam: stated input ranges")
         line_edit("ranges", rm.BEAM_RANGES_CAPTION, self.beam_ranges_fold.inner, "not stated")
         form.addWidget(self.beam_ranges_fold)
+        self.beam_freq = QWidget()  # the assignments, the check and Estimate: on Frequencies
+        self.beam_freq.setObjectName("beamFrequencies")
+        form = QVBoxLayout(self.beam_freq)
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setSpacing(8)
+        self._part("beam", FREQUENCIES_TAB).addWidget(self.beam_freq)
+        self.beam_form.linked.append(self.beam_freq)
         # ------------------------------------------------------------ step: the correspondence
         form.addWidget(_label("Mode assignment (every record: its bending mode and role)", "sectionTitle"))
         form.addWidget(Details(rm.BEAM_ASSIGN_NOTE, "How records are assigned", "Hide"))
@@ -575,7 +700,13 @@ class ResearchTuningPanel(QWidget):
         # ------------------------------------------------------------ step: the optional shape check
         self.beam_measurement_fold = Fold("Shape check (optional): where and how the shapes were measured",
                                           name="Cantilever beam: shape check")
-        form.addWidget(self.beam_measurement_fold)
+        self.beam_measure = QWidget()  # the optional shape check: on Diagnostics, before or after an estimate
+        self.beam_measure.setObjectName("beamShapeCheck")
+        measure = QVBoxLayout(self.beam_measure)
+        measure.setContentsMargins(0, 0, 0, 0)
+        measure.addWidget(self.beam_measurement_fold)
+        self._part("beam", DIAGNOSTICS_TAB).addWidget(self.beam_measure)
+        self.beam_form.linked.append(self.beam_measure)
         part = self.beam_measurement_fold.inner
         part.addWidget(Details(rm.BEAM_MEASUREMENT_NOTE + " " + rm.BEAM_KIND_NOTE, "What is needed for a shape check", "Hide"))
         self.beam_kind = _Choice("beamKind", rm.BEAM_KIND_CHOICES, "How the shapes were measured")
@@ -648,17 +779,19 @@ class ResearchTuningPanel(QWidget):
         self.beam_message = _label("", "error")
         self.beam_message.setObjectName("beamMessage")
         self.beam_message.setVisible(False)
-        inner.addWidget(self.beam_message)
-        # ------------------------------------------------------------ the result
+        self._part("beam", "top").addWidget(self.beam_message)
+        # ------------------------------------------------------------ the result: on Results; the statements and
+        # diagnostics on Diagnostics (WORKSPACE-UX-02)
+        res, diag = self._part("beam", RESULTS_TAB), self._part("beam", DIAGNOSTICS_TAB)
         self.beam_result_title = _label("2. Result: cantilever beam", "cardTitle")
         self.beam_result_title.setVisible(False)
-        inner.addWidget(self.beam_result_title)
+        res.addWidget(self.beam_result_title)
         self.beam_presentation = StatusLine("beamPresentation")  # WINDOWS-PREVIEW-03: words first, then the codes
         self.beam_presentation.setProperty("state", "blocked")
         self.beam_presentation.setVisible(False)
-        inner.addWidget(self.beam_presentation)
+        res.addWidget(self.beam_presentation)
         self.beam_tiles = self._tile_row("beamTiles")
-        inner.addWidget(self.beam_tiles)
+        res.addWidget(self.beam_tiles)
         self.beam_plots = {key: self._picture_label(name) for key, name in (("frequency", "beamFrequencyPlot"),
                                                                              ("mac", "beamMacPlot"), ("shape", "beamShapePlot"))}
         self.beam_plot_data = {}
@@ -674,7 +807,7 @@ class ResearchTuningPanel(QWidget):
                   "beam_shapes": self.beam_shape_fold, "beam_quantities": self.beam_detail_fold,
                   "beam_sensitivity": self.beam_detail_fold, "beam_ranges": self.beam_detail_fold}
         self.beam_titles = {}
-        inner.addWidget(self.beam_plots["frequency"])
+        res.addWidget(self.beam_plots["frequency"])
         for key, title in (("beam_frequencies", "Frequencies: FIT and HOLDOUT against the analytical beam"),
                            ("beam_statements", "Separate statements (none implies another)"),
                            ("beam_mac", "Shape check: MAC of the records with the analytical bending shapes (not an identity)"),
@@ -683,7 +816,7 @@ class ResearchTuningPanel(QWidget):
                            ("beam_sensitivity", "Sensitivity to the entered inputs (exact exponents)"),
                            ("beam_ranges", "Values at the ends of the stated ranges (one input at a time; not a confidence "
                                            "interval)")):
-            target = folded[key].inner if key in folded else inner
+            target = folded[key].inner if key in folded else res
             caption = _label(title, "sectionTitle")
             caption.setVisible(False)
             target.addWidget(caption)
@@ -694,20 +827,20 @@ class ResearchTuningPanel(QWidget):
                 row = QHBoxLayout()
                 row.addWidget(self.beam_export_button)
                 row.addStretch(1)
-                inner.addLayout(row)
+                res.addLayout(row)
                 for name in ("mac", "shape"):
-                    inner.addWidget(self.beam_plots[name])
+                    res.addWidget(self.beam_plots[name])
         for fold in (self.beam_verdict_fold, self.beam_shape_fold, self.beam_detail_fold):
             fold.setVisible(False)
-            inner.addWidget(fold)
+            diag.addWidget(fold)
         self.beam_notes = _label("", "hint")
         self.beam_notes.setObjectName("beamNotes")
         self.beam_notes.setVisible(False)
-        inner.addWidget(self.beam_notes)
+        res.addWidget(self.beam_notes)
         self.beam_export_note = _label("", "hint")
         self.beam_export_note.setObjectName("beamExportNote")
         self.beam_export_note.setVisible(False)
-        inner.addWidget(self.beam_export_note)
+        res.addWidget(self.beam_export_note)
         return card
 
     def _beam_points_edited(self, positions: str, signs: str) -> None:
@@ -784,6 +917,8 @@ class ResearchTuningPanel(QWidget):
             widget.setVisible(False)
         self._set_tiles(self.beam_tiles, ())
         self.beam_plot_data = {}
+        self._show_no_result()
+
 
     def _beam_changed(self) -> None:
         """An entry of the beam form was edited: a result of other entries is cleared at once."""
@@ -840,6 +975,8 @@ class ResearchTuningPanel(QWidget):
                     self.beam_categories[name].set_value(category)
             elif key in ("kind", "applied", "axis"):
                 {"kind": self.beam_kind, "applied": self.beam_applied, "axis": self.beam_axis}[key].set_value(value)
+            elif key == "source_kind":  # WORKSPACE-UX-02
+                self.beam_source_kind.set_value(value) if value else self.beam_source_kind.clear()
             elif key in ("transverse", "reciprocity"):
                 {"transverse": self.beam_transverse, "reciprocity": self.beam_reciprocity}[key].setChecked(bool(value))
             else:
@@ -866,6 +1003,7 @@ class ResearchTuningPanel(QWidget):
     def _beam_request(self) -> tuple:
         """(beam, declared, measurement, ranges) of what is entered now. Raises ValueError with what is wrong."""
         texts = {key: field.text() for key, field in self.beam_fields.items()}
+        texts["source"] = rm.compose_source(self.beam_source_kind.value(), texts["source"])  # WORKSPACE-UX-02
         beam, problems = rm.parse_beam(texts, {key: choice.value() for key, choice in self.beam_categories.items()})
         if problems:
             raise ValueError(" ".join(problems))
@@ -927,6 +1065,9 @@ class ResearchTuningPanel(QWidget):
         self.beam_verdict_fold.setVisible(True)
         self.beam_notes.setText(rm.beam_notes_text(block))
         self.beam_notes.setVisible(True)
+        self._show_no_result()
+        self.show_tab(RESULTS_TAB)  # WORKSPACE-UX-02: a completed or opened result is shown
+
 
     def export_beam(self, path: Optional[str] = None) -> bool:
         if self.beam_block is None or self.beam_saved_path is not None or self._active not in QUIET_JOBS:
@@ -1246,6 +1387,12 @@ class ResearchTuningPanel(QWidget):
         fix.setSpacing(6)
         self.fix_area.setVisible(False)
         inner.addWidget(self.fix_area)
+        self.go_review = QPushButton(GO_REVIEW)  # WORKSPACE-UX-02: the optional shape review is on Diagnostics
+        self.go_review.setObjectName("detailsToggle")
+        self.go_review.setToolTip(TAB_TIPS[DIAGNOSTICS_TAB])
+        self.go_review.clicked.connect(lambda: self.show_tab(DIAGNOSTICS_TAB))
+        self.go_review.setVisible(False)
+        inner.addWidget(self.go_review, 0, Qt.AlignmentFlag.AlignLeft)
         pair(inner, "Fitted inputs", self.parameterization, orthotropic=True)
         forms = Details(FORMS_TEXT, "About the fitted inputs", "Hide")
         inner.addWidget(forms)
@@ -1279,15 +1426,27 @@ class ResearchTuningPanel(QWidget):
         self.progress.setVisible(False)
         row.addWidget(self.progress, 1)
         inner.addLayout(row)
-        self.state = _label(TWO_FILES)
-        inner.addWidget(self.state)
+        self.state = _label(TWO_FILES)  # WORKSPACE-UX-02: above the tabs, in view on each of them
+        self.state.setObjectName("tuningState")
+        self._part("setup", "top").addWidget(self.state)
         self.message = _label("", "error")
         self.message.setVisible(False)
-        inner.addWidget(self.message)
+        self._part("setup", "top").addWidget(self.message)
         return card
 
     def _build_results(self) -> QFrame:
-        self.results_card, inner = _card()
+        self.results_card = Linked()  # WORKSPACE-UX-02: its diagnostic part is on Diagnostics, shown with it
+        self.results_card.setObjectName("card")
+        inner = QVBoxLayout(self.results_card)
+        inner.setContentsMargins(16, 12, 16, 12)
+        inner.setSpacing(8)
+        self.results_diag = QWidget()
+        self.results_diag.setObjectName("tuningResultDiagnostics")
+        diag = QVBoxLayout(self.results_diag)
+        diag.setContentsMargins(0, 0, 0, 0)
+        diag.setSpacing(8)
+        self._part("results", DIAGNOSTICS_TAB).addWidget(self.results_diag)
+        self.results_card.linked.append(self.results_diag)
         inner.addWidget(_label("3. Result", "cardTitle"))
         self.saved_note = _label("", "warnings")
         self.saved_note.setVisible(False)
@@ -1386,8 +1545,9 @@ class ResearchTuningPanel(QWidget):
             box = QVBoxLayout()
             target.addLayout(box)
             self.result_boxes[key] = box
-        inner.addWidget(self.registered_details)  # the plate's own folded tables and the notes that stay in view
+        inner = diag  # WORKSPACE-UX-02: what the result rests on, on Diagnostics
         inner.addLayout(self.verdict_bottom)
+        inner.addWidget(self.registered_details)  # the plate's own folded tables and their notes
         inner.addWidget(self.fit_fold)
         inner.addWidget(self.diagnostics_fold)
         inner.addWidget(_label("4. Stability: leave one FIT record out", "sectionTitle"))
@@ -1440,7 +1600,7 @@ class ResearchTuningPanel(QWidget):
         inner.addWidget(self.registered_state)
         self.registered_identity_box = QVBoxLayout()
         inner.addLayout(self.registered_identity_box)
-        self.registered_form = QFrame()  # filled by _build_registered_form when a registered set is first taken
+        self.registered_form = Linked()  # filled by _build_registered_form when a registered set is first taken
         self.reg_fields, self.reg_categories, self.reg_axes, self.review_boxes = {}, {}, {}, {}
         self._fe_only: list = []  # the form's widgets that speak of the FE frame, the shape review or a material axis
         self.registered_form_box = inner
@@ -1499,7 +1659,7 @@ class ResearchTuningPanel(QWidget):
     def _build_quick(self) -> QWidget:
         """The quick form of the isotropic plate: four measured values, one confirmation, the proposed ranks and roles
         with their confirmation, and one Calculate. It starts the same estimation as the detailed workflow."""
-        self.quick_area = QWidget()
+        self.quick_area = QWidget()  # WORKSPACE-UX-02: the plate part (Setup); the modes and Calculate are on Frequencies
         box = QVBoxLayout(self.quick_area)
         box.setContentsMargins(0, 0, 0, 0)
         box.setSpacing(8)
@@ -1561,6 +1721,12 @@ class ResearchTuningPanel(QWidget):
         self.quick_fixed.toggled.connect(lambda _on: self._refresh())
         modes.addWidget(self.quick_fixed)
         self.quick_modes.setVisible(False)
+        self.quick_run_area = QWidget()
+        self.quick_run_area.setObjectName("quickRunArea")
+        box = QVBoxLayout(self.quick_run_area)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(8)
+        self._part("quick", FREQUENCIES_TAB).addWidget(self.quick_run_area)
         box.addWidget(self.quick_modes)
         self.quick_rank_fields, self.quick_role_combos = {}, {}
         row = QHBoxLayout()
@@ -1584,11 +1750,11 @@ class ResearchTuningPanel(QWidget):
         box.addLayout(row)
         self.quick_state = _label("")
         self.quick_state.setObjectName("quickState")
-        box.addWidget(self.quick_state)
+        self._part("quick", "top").addWidget(self.quick_state)
         self.quick_message = _label("", "error")
         self.quick_message.setObjectName("quickMessage")
         self.quick_message.setVisible(False)
-        box.addWidget(self.quick_message)
+        self._part("quick", "top").addWidget(self.quick_message)
         return self.quick_area
 
     def set_isotropic_view(self, name: str) -> None:
@@ -1786,6 +1952,14 @@ class ResearchTuningPanel(QWidget):
             grid.addWidget(mark, line, 3)
             self.reg_fields[key], self.reg_categories[key], self.reg_marks[key] = field, choice, mark
         form.addLayout(grid)
+        self.value_kinds = _label(rm.VALUE_KINDS_TEXT, "hint")  # WORKSPACE-UX-02: what each kind of value means
+        self.value_kinds.setObjectName("tuningValueKinds")
+        form.addWidget(self.value_kinds)
+        form.addWidget(_label(rm.SOURCE_KIND_CAPTION))
+        self.reg_source_kind = _Choice("regSourceKind", rm.SOURCE_KINDS, "Where these values come from", wrap=True)
+        self.reg_source_kind.changed.connect(self._registered_changed)
+        self.reg_source_kind.changed.connect(lambda: self._unmark("source"))
+        form.addWidget(self.reg_source_kind)
         self._line(form, "source", rm.SOURCE_CAPTION)
         self.reg_fields["source"].setPlaceholderText(rm.SOURCE_PLACEHOLDER)
         self.reg_fields["source"].textEdited.connect(lambda _t: self._unmark("source"))
@@ -1896,6 +2070,17 @@ class ResearchTuningPanel(QWidget):
         self.registered_check.setObjectName("tuningRegisteredCheck")
         form.addWidget(self.registered_check)
         self.mapping_fold = Fold(rm.MAPPING_FOLD, name="Measurement points for a shape check")
+        # WORKSPACE-UX-02: the optional shape check (point document, review, branch tracking) is on Diagnostics, where
+        # it can be done before a calculation; it is shown and hidden with the form
+        self.review_part = QWidget()
+        self.review_part.setObjectName("tuningShapeReviewPart")
+        review = QVBoxLayout(self.review_part)
+        review.setContentsMargins(0, 0, 0, 0)
+        review.setSpacing(8)
+        self._part("review", DIAGNOSTICS_TAB).addWidget(self.review_part)
+        self.registered_form.linked.append(self.review_part)
+        self.review_part.setVisible(not self.registered_form.isHidden())
+        form = review
         form.addWidget(self.mapping_fold)
         self._build_mapping(self.mapping_fold.inner)
         self._standalone_only.append(self.mapping_fold)
@@ -2001,7 +2186,7 @@ class ResearchTuningPanel(QWidget):
         self.iso_block: Optional[dict] = None
         self.iso_saved_path: Optional[str] = None
         self.iso_plot_data = b""
-        self.iso_results = QWidget()
+        self.iso_results = Linked()  # WORKSPACE-UX-02: its statements and diagnostics are on Diagnostics, shown with it
         inner = QVBoxLayout(self.iso_results)
         inner.setContentsMargins(0, 0, 0, 0)
         inner.setSpacing(8)
@@ -2050,8 +2235,15 @@ class ResearchTuningPanel(QWidget):
             if key == "iso_minima":
                 self.iso_plot = Picture("isoProfilePlot")  # WINDOWS-PREVIEW-03: never cut in a narrower window
                 inner.addWidget(self.iso_plot)
-        inner.addWidget(self.iso_verdict_fold)
-        inner.addWidget(self.iso_fold)
+        self.iso_diag = QWidget()
+        self.iso_diag.setObjectName("isoDiagnostics")
+        diag = QVBoxLayout(self.iso_diag)
+        diag.setContentsMargins(0, 0, 0, 0)
+        diag.setSpacing(8)
+        diag.addWidget(self.iso_verdict_fold)
+        diag.addWidget(self.iso_fold)
+        self._part("isotropic", DIAGNOSTICS_TAB).addWidget(self.iso_diag)
+        self.iso_results.linked.append(self.iso_diag)
         self.iso_notes = _label("", "hint")
         self.iso_notes.setObjectName("isoNotes")
         inner.addWidget(self.iso_notes)
@@ -2072,6 +2264,8 @@ class ResearchTuningPanel(QWidget):
         self._set_tiles(self.iso_tiles, ())
         self.iso_frequency_plot.setVisible(False)
         self.iso_frequency_plot_data = b""
+        self._show_no_result()
+
 
     def _stale_isotropic(self) -> None:
         """An entry the isotropic result rests on was edited: a live result of other entries is cleared at once."""
@@ -2162,6 +2356,9 @@ class ResearchTuningPanel(QWidget):
         else:
             self.iso_plot.clear()
             self.iso_plot.setFixedHeight(0)
+        self._show_no_result()
+        self.show_tab(RESULTS_TAB)  # WORKSPACE-UX-02: a completed or opened result is shown
+
 
     def export_isotropic(self, path: Optional[str] = None) -> bool:
         if self.iso_block is None or self.iso_saved_path is not None or self._active not in QUIET_JOBS:
@@ -2306,7 +2503,7 @@ class ResearchTuningPanel(QWidget):
         are those of the existing validation (``rm.plate_marks`` only reads them); nothing is checked here."""
         for key in list(getattr(self, "reg_marks", {})):
             self._unmark(key)
-        texts = {key: field.text() for key, field in self.reg_fields.items()}
+        texts = self._plate_texts()
         categories = {key: choice.value() for key, choice in self.reg_categories.items()}
         marks = rm.plate_marks(problems, texts, categories)
         if not fixed:
@@ -2332,10 +2529,11 @@ class ResearchTuningPanel(QWidget):
             if first is None and widget is not None:
                 first = widget
         if first is not None:
+            self._bring_into_view(first)  # WORKSPACE-UX-02: on its tab first; a hidden field takes no focus
             first.setFocus(Qt.FocusReason.OtherFocusReason)
-            self._bring_into_view(first)
 
     def _bring_into_view(self, widget: QWidget) -> None:
+        self.reveal(widget)
         parent = widget.parentWidget()
         while parent is not None and not hasattr(parent, "ensureWidgetVisible"):
             parent = parent.parentWidget()
@@ -2396,6 +2594,7 @@ class ResearchTuningPanel(QWidget):
         if self.reg_fields:
             self.fix_area.setVisible(self.registered is not None and not self.registered_form.isHidden()
                                      and not self.quick_shown())
+            self.go_review.setVisible(not self.fix_area.isHidden() and self.workflow != rm.WORKFLOW_ISOTROPIC)
 
     def _build_registered_results(self) -> QFrame:
         """The registered route's own statements, above the common tables; hidden for an INP result.
@@ -2505,9 +2704,15 @@ class ResearchTuningPanel(QWidget):
         self.registered_details.setVisible(False)
         return frame
 
+    def _plate_texts(self) -> dict:
+        """The entered texts; the source is the statement made of the user's chosen kind and words (WORKSPACE-UX-02)."""
+        texts = {key: field.text() for key, field in self.reg_fields.items()}
+        texts["source"] = rm.compose_source(self.reg_source_kind.value(), texts.get("source", ""))
+        return texts
+
     def _plate(self) -> tuple:
         """(plate or None, problems) of what is entered now."""
-        texts = {key: field.text() for key, field in self.reg_fields.items()}
+        texts = self._plate_texts()
         categories = {key: choice.value() for key, choice in self.reg_categories.items()}
         choices = {"length_axis": self.reg_axes["length_axis"].value(), "width_axis": self.reg_axes["width_axis"].value(),
                    "linked": self.reg_linked.isChecked(), "material_axis": self.reg_material_axis.value()}
@@ -2535,6 +2740,11 @@ class ResearchTuningPanel(QWidget):
             self.reg_material_axis.set_value(values["material_axis"])
         if "linked" in values:
             self.reg_linked.setChecked(bool(values["linked"]))
+        if "source_kind" in values:  # WORKSPACE-UX-02: where the values come from, as the user chose it
+            if values["source_kind"]:
+                self.reg_source_kind.set_value(values["source_kind"])
+            else:
+                self.reg_source_kind.clear()
         for key, field in self.reg_fields.items():
             if key in values:
                 field.setText(values[key] if isinstance(values[key], str) else f"{values[key]:g}")
@@ -3623,7 +3833,7 @@ class ResearchTuningPanel(QWidget):
                 self._show_isotropic(value)
                 self.iso_state.setText("Isotropic estimation: " + value["nu_resolution"]["verdict"] + f"; {value['solves']} "
                                        "Ritz solves.")
-                self.state.setText("Isotropic plate estimated; the result is below the plate form.")
+                self.state.setText("Isotropic plate estimated; the result is on the Results tab.")
         elif kind == "uncertainty":
             if value is None:
                 self.state.setText("Assessment cancelled. No uncertainty result.")
@@ -4217,6 +4427,8 @@ class ResearchTuningPanel(QWidget):
         self.saved_path = None
         self.saved_note.setText("")
         self.saved_note.setVisible(False)
+        self._show_no_result()
+
 
     def _show_result(self, result: rft.TuningResult) -> None:
         self.result = result
@@ -4279,7 +4491,10 @@ class ResearchTuningPanel(QWidget):
                         "unavailable. Choose an ODB whose modes are already extracted.",),), 0)
         self.state.setText(f"Optimizer {result.status}; spectral fit {rm.quality_of(result).get('verdict')}: "
                            f"{result.evaluations} surrogate solves.")
+        self._show_no_result()
+        self.show_tab(RESULTS_TAB)  # WORKSPACE-UX-02: a completed or opened result is shown
         self._draw_error_plot()
+
 
     def _draw_error_plot(self) -> None:
         """The frequency errors of the shown result: the fitted model alone, or beside the reference values when asked."""
@@ -4287,7 +4502,9 @@ class ResearchTuningPanel(QWidget):
         self.plot_reference.setVisible(result is not None)
         if result is None:
             return
-        width = max(400, self.plot.width() or 900)
+        # WORKSPACE-UX-02: on a tab that is not shown yet the drawing has no width of its own; it takes the page's
+        width = max(400, self.plot.width() if self.shown(self.plot) and self.plot.isVisible() else
+                    min(self.width(), 1200) - 60)
         ratio = self.devicePixelRatioF()
         self.plot_data = rm.error_plot(result, width, 380, ratio, "Ritz at reference values" if self.block is not None
                                        else "Ritz at INP values", reference=self.plot_reference.isChecked()) or b""

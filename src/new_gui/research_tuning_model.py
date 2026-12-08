@@ -696,8 +696,31 @@ REGISTERED_NONE = ("No registered set. Finish a mode-shape comparison on the Ana
 PLATE_FIELDS = (("length", "Length a (mm)"), ("width", "Width b (mm)"), ("thickness", "Thickness (mm)"), ("mass", "Mass (g)"),
                 ("nu12", "nu12 (held fixed)"))
 # MANUAL-USER-UX-01: the plate form of the orthotropic plate, its optional parts and what a refusal says beside a value
-SOURCE_CAPTION = "Source of these values (required): where the dimensions, thickness, mass and nu12 come from"
-SOURCE_PLACEHOLDER = "required, for example: measurement sheet of 12 Nov, caliper and scale"
+SOURCE_CAPTION = "Source details: instrument, date or document (required only when no kind is chosen above)"
+SOURCE_PLACEHOLDER = "required unless a kind is chosen above, for example: measurement sheet of 12 Nov, caliper and scale"
+# WORKSPACE-UX-02: where the entered values come from, as a choice the user makes, with details in words beside it. The
+# statement given to the estimate is made only of what the user chose and typed (compose_source); nothing is chosen for
+# the user, and with neither a kind nor details the existing validation refuses as before.
+SOURCE_KIND_CAPTION = "Where these values come from (required: choose a kind, or describe it below)"
+SOURCE_KINDS = (("specimen", "Measured on this specimen"), ("drawing", "Drawing or specification"),
+                ("datasheet", "Supplier datasheet"), ("report", "Earlier test report"))
+VALUE_KINDS_TEXT = ("Measured: you measured it on this specimen. Declared: taken from a drawing, a specification or a "
+                    "datasheet (an assumption, not a measurement). Fixed: held at the stated value in the fit (nu12). "
+                    "Estimated: what the fit gives (Results tab). No value is entered or assumed by the program.")
+BEAM_VALUE_KINDS_TEXT = ("Measured: you measured it on this beam. Declared: taken from a drawing, a specification or a "
+                         "datasheet (an assumption, not a measurement). Estimated: what the analytical beam gives (Results "
+                         "tab). No value is entered or assumed by the program.")
+
+
+def compose_source(kind: str, details: str) -> str:
+    """The source statement from the user's own choice and words only: '' when the user gave neither."""
+    label = dict(SOURCE_KINDS).get(kind or "", "")
+    details = (details or "").strip()
+    if label and details:
+        return f"{label}: {details}"
+    return label or details
+
+
 REFERENCE_FOLD = "Reference constants (optional): for the shape review and the comparison column"
 MAPPING_FOLD = "Measurement points for a shape check (optional)"
 FIX_MARK = "Tick this statement to fix the correspondence shown above."

@@ -650,14 +650,14 @@ class PageTests(AbaqusForbiddenMixin, unittest.TestCase):
         # WINDOWS-PREVIEW-02: the isotropic controls belong to the isotropic sample type; the file and the plate that
         # were entered for the orthotropic type are kept when the type is changed
         self.assertEqual(panel.workflow, rm.WORKFLOW_ORTHOTROPIC)
-        self.assertFalse(panel.iso_run_button.isVisible())
+        self.assertFalse(panel.shown(panel.iso_run_button))
         panel.set_workflow(rm.WORKFLOW_ISOTROPIC)
         # THIN-PLATE-QUICK-ESTIMATION-01: the isotropic type opens with the quick form; this is the detailed workflow
         self.assertEqual(panel.iso_view, rm.ISO_VIEW_QUICK)
-        self.assertFalse(panel.iso_run_button.isVisible())
+        self.assertFalse(panel.shown(panel.iso_run_button))
         panel.set_isotropic_view(rm.ISO_VIEW_DETAILED)
-        self.assertTrue(panel.iso_run_button.isVisible())
-        self.assertFalse(panel.run_button.isVisible())  # one primary action per sample type
+        self.assertTrue(panel.shown(panel.iso_run_button))
+        self.assertFalse(panel.shown(panel.run_button))  # one primary action per sample type
         self.assertTrue(panel.standalone and panel.reg_fields["length"].text() == "300")
         self.assertEqual(panel.iso_mode.value(), "")  # nothing is chosen by the program
         self.assertEqual(panel.reg_fields["E1"].text(), "")  # and no modulus is entered
@@ -700,7 +700,7 @@ class PageTests(AbaqusForbiddenMixin, unittest.TestCase):
         live = [panel.table_cells(key) for key in ("iso_quantities", "iso_minima", "iso_frequencies", "iso_profile")]
         panel.set_plate(mass=321)  # an edit clears the live result
         self.assertIsNone(panel.iso_block)
-        self.assertFalse(panel.iso_results.isVisible())
+        self.assertFalse(panel.shown(panel.iso_results))
         self.assertTrue(panel.open_isotropic_result(str(target)), panel.message.text())
         self.assertEqual([panel.table_cells(key) for key in ("iso_quantities", "iso_minima", "iso_frequencies",
                                                              "iso_profile")], live)
@@ -734,11 +734,11 @@ class PageTests(AbaqusForbiddenMixin, unittest.TestCase):
         panel = self.entered(self.panel())
         self.assertTrue(panel.standalone)
         self.assertTrue(panel.run_button.isEnabled())
-        self.assertTrue(panel.review_button.isVisible())
-        self.assertTrue(panel.track_check.isVisible())
+        self.assertTrue(panel.shown(panel.review_button))
+        self.assertTrue(panel.shown(panel.track_check))
         self.assertEqual(len(panel.role_combos), 10)
         self.assertIsNone(panel.beam)
-        self.assertFalse(panel.iso_results.isVisible())
+        self.assertFalse(panel.shown(panel.iso_results))
         panel.reg_fixed.setChecked(True)
         self.assertTrue(panel.run(), panel.message.text())  # the orthotropic frequency-only fit, as before
         self.wait(panel)
@@ -746,7 +746,7 @@ class PageTests(AbaqusForbiddenMixin, unittest.TestCase):
         self.assertIn(panel.block["presentation"]["verdict"], (spe.FREQUENCY_ONLY, spe.COMPETING))
         self.assertIsNone(panel.iso_block)
         panel.release_registered()
-        self.assertFalse(panel.iso_run_button.isVisible())  # the option belongs to the standalone plate only
+        self.assertFalse(panel.shown(panel.iso_run_button))  # the option belongs to the standalone plate only
 
 
 if __name__ == "__main__":

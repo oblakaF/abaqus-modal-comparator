@@ -170,8 +170,10 @@ class ResultOverviewTests(p3._Tuning):
             self.assertIn(row[2], panel.error_line.text())  # FIT and HOLDOUT errors as the statements give them
         self.assertFalse(panel._tables["reg_statements"].isVisible())
         self.assertFalse(panel.verdict_fold.toggle.isChecked())
-        self.assertGreater(_top(panel.verdict_fold, page), _top(panel._tables["frequencies"], page))
+        # WORKSPACE-UX-02: the verdict part is on the Diagnostics tab, after the Results tab with the frequency table
+        self.assertGreater(panel.tabs.page_of(panel.verdict_fold), panel.tabs.page_of(panel._tables["frequencies"]))
         self.assertLess(_top(panel.export_button, page), _top(panel.plot, page))
+        panel.reveal(panel.verdict_fold)
         panel.verdict_fold.toggle.click()
         self.app.processEvents()
         for widget in (panel.status, panel.quality, panel.validity, panel.reasons, panel._tables["reg_statements"],
@@ -179,6 +181,9 @@ class ResultOverviewTests(p3._Tuning):
             self.assertTrue(widget.isVisible(), widget.objectName())
         self.assertEqual(panel.table_cells("reg_statements"), [list(row) for row in statements])
         # the drawing: the fitted errors by default, the reference beside them on request
+        panel.reveal(panel.plot)  # WORKSPACE-UX-02: back to the Results tab, where the drawing is
+        for _ in range(8):
+            self.app.processEvents()
         self.assertFalse(panel.plot_reference.isChecked())
         fitted = panel.plot_data
         panel.plot_reference.setChecked(True)
@@ -206,11 +211,12 @@ class ResultOverviewTests(p3._Tuning):
         for widget in (panel.beam_presentation, panel.beam_tiles, panel.beam_plots["frequency"],
                        panel._tables["beam_frequencies"], panel.beam_export_button):
             self.assertTrue(widget.isVisible(), widget.objectName())
-        self.assertLess(_top(panel.beam_run_button, page), _top(panel.beam_export_button, page))
+        self.assertLess(panel.tabs.page_of(panel.beam_run_button), panel.tabs.page_of(panel.beam_export_button))
         self.assertGreater(_top(panel.beam_export_button, page), _top(panel._tables["beam_frequencies"], page))
         for key in ("beam_statements", "beam_quantities", "beam_sensitivity"):
             self.assertFalse(panel._tables[key].isVisible(), key)
         self.assertIn(StatusLine.CODES, panel.beam_detail_label.text())
+        panel.reveal(panel.beam_verdict_fold)  # WORKSPACE-UX-02: on the Diagnostics tab
         panel.beam_verdict_fold.toggle.click()
         panel.beam_detail_fold.toggle.click()
         for key in ("beam_statements", "beam_quantities", "beam_sensitivity"):
@@ -231,11 +237,12 @@ class ResultOverviewTests(p3._Tuning):
         for widget in (panel.iso_presentation, panel.iso_tiles, panel.iso_frequency_plot, panel._tables["iso_frequencies"],
                        panel.iso_export_button):
             self.assertTrue(widget.isVisible(), widget.objectName())
-        self.assertLess(_top(panel.iso_export_button, page), _top(panel.iso_fold, page))
+        self.assertLess(panel.tabs.page_of(panel.iso_export_button), panel.tabs.page_of(panel.iso_fold))
         for key in ("iso_statements", "iso_quantities"):
             self.assertFalse(panel._tables[key].isVisible(), key)
         self.assertIn(StatusLine.CODES, panel.iso_detail_label.text())
         self.assertIn(panel.iso_block["label"], panel.iso_detail_label.text())
+        panel.reveal(panel.iso_verdict_fold)  # WORKSPACE-UX-02: on the Diagnostics tab
         panel.iso_verdict_fold.toggle.click()
         panel.iso_fold.toggle.click()
         for key in ("iso_statements", "iso_quantities"):
@@ -258,21 +265,24 @@ class OrthotropicFormTests(p3._Tuning):
         self.entered(panel)
         page = window.stack.currentWidget().widget()
         for key in ("length", "width", "thickness", "mass", "nu12", "source"):
-            self.assertTrue(panel.reg_fields[key].isVisible(), key)
+            self.assertTrue(panel.shown(panel.reg_fields[key]), key)
         for key, choice in panel.reg_categories.items():  # the provenance of each value is on its row
             field = panel.reg_fields[key]
             self.assertLess(abs(_top(choice, page) - _top(field, page)), 12, key)
             self.assertGreater(choice.mapTo(page, QPoint(0, 0)).x(), field.mapTo(page, QPoint(0, 0)).x())
         self.assertIn("required", panel.reg_fields["source"].placeholderText())
         for fold in (panel.reference_fold, panel.mapping_fold, panel.ranges_fold, panel.numeric_fold):
-            self.assertTrue(fold.toggle.isVisible(), fold.toggle.text())
+            self.assertTrue(panel.shown(fold.toggle), fold.toggle.text())
             self.assertFalse(fold.toggle.isChecked(), fold.toggle.text())
-        self.assertFalse(panel.reg_fields["E1"].isVisible() or panel.points_button.isVisible() or panel.degree.isVisible())
-        self.assertTrue(panel.review_button.isVisible())  # the shape-supported route stays on offer
-        self.assertTrue(panel.run_button.isVisible())
+        self.assertFalse(any(panel.shown(widget) for widget in (panel.reg_fields["E1"], panel.points_button, panel.degree)))
+        self.assertTrue(panel.shown(panel.review_button))  # the shape-supported route stays on offer
+        self.assertTrue(panel.shown(panel.run_button))
         # the confirmation of the correspondence is right under the table of records and ranks
         records = panel._tables["records"]
-        self.assertTrue(panel.reg_fixed.isVisible())
+        panel.reveal(records)  # WORKSPACE-UX-02: the records, the confirmation and Run are on the Frequencies tab
+        for _ in range(8):
+            self.app.processEvents()
+        self.assertTrue(panel.shown(panel.reg_fixed))
         self.assertGreater(_top(panel.reg_fixed, page), _top(records, page) + records.height() - 2)
         self.assertLess(_top(panel.reg_fixed, page), _top(panel.parameterization, page))
         self.assertLess(_top(panel.reg_fixed, page), _top(panel.run_button, page))
@@ -371,7 +381,7 @@ class ReviewAndMaterialsTests(r2._Project):
         button = workspace.tuning_button
         self.assertTrue(button.isVisible())  # in the row of the tabs, in view as the page opens
         self.assertEqual(button.y() // 10, workspace.tabs.y() // 10)  # it takes no height of its own
-        self.assertIn("Research Tuning", button.text())
+        self.assertIn("Material Estimation", button.text())
         for words in ("does not estimate your material", "method test on synthetic data", "by sample type"):
             self.assertIn(words, button.toolTip())
         self.assertIn("SYNTHETIC", study.source_banner.text())  # the banner still says which data the tab uses

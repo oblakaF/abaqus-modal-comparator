@@ -145,34 +145,34 @@ class SampleTypeTests(_Page):
         panel.set_workflow(rm.WORKFLOW_ORTHOTROPIC)
         self.app.processEvents()
         for widget in (panel.run_button, panel.parameterization, panel.review_button, panel.plate_open_button):
-            self.assertTrue(widget.isVisible())
+            self.assertTrue(panel.shown(widget))
         # MANUAL-USER-UX-01 (owner-authorised change): the search range and the optional reference constants are in
         # sections that are closed by default and open with one press
         for widget, fold in ((panel.search, panel.numeric_fold), (panel.reg_fields["E1"], panel.reference_fold)):
             self.assertFalse(fold.toggle.isChecked())
-            self.assertFalse(widget.isVisible())
+            self.assertFalse(panel.shown(widget))
             fold.toggle.click()
-            self.assertTrue(widget.isVisible())
+            self.assertTrue(panel.shown(widget))
             fold.toggle.click()
         for widget in (panel.iso_run_button, panel.iso_mode, panel.iso_open_button):
-            self.assertFalse(widget.isVisible())
+            self.assertFalse(panel.shown(widget))
         panel.set_workflow(rm.WORKFLOW_ISOTROPIC)
         self.app.processEvents()
         # THIN-PLATE-QUICK-ESTIMATION-01: the quick form has one primary action of its own; the detailed controls follow
         for widget in (panel.quick_run_button, panel.iso_open_button, panel.quick_area):
-            self.assertTrue(widget.isVisible())
+            self.assertTrue(panel.shown(widget))
         for widget in (panel.iso_run_button, panel.run_button, panel.iso_mode, panel.declared):
-            self.assertFalse(widget.isVisible())
+            self.assertFalse(panel.shown(widget))
         self.assertEqual(panel.quick_run_button.property("kind"), "primary")
         panel.set_isotropic_view(rm.ISO_VIEW_DETAILED)
         self.app.processEvents()
-        self.assertFalse(panel.quick_run_button.isVisible())
+        self.assertFalse(panel.shown(panel.quick_run_button))
         for widget in (panel.iso_run_button, panel.iso_mode, panel.iso_open_button, panel.declared, panel.degree,
                        panel.reg_fields["nu12"], panel.reg_fixed, panel.points_button, panel.cancel_button):
-            self.assertTrue(widget.isVisible())
+            self.assertTrue(panel.shown(widget))
         for widget in (panel.run_button, panel.parameterization, panel.search, panel.review_button, panel.reg_fields["E1"],
                        panel.track_check, panel.plate_open_button):
-            self.assertFalse(widget.isVisible())
+            self.assertFalse(panel.shown(widget))
         self.assertEqual(panel.standalone_title.text(), rm.ISO_CARD_TITLE)
         self.assertEqual(panel.iso_run_button.property("kind"), "primary")
         self.assertIn('QPushButton[kind="primary"]', STYLE)
@@ -206,10 +206,10 @@ class ExplanationTests(_Page):
             self.assertEqual(details.text(), words)
             self.assertFalse(details.body.isVisible())
         # what limits the result is not behind a toggle: the review note of an unreviewed correspondence stays in view
-        self.assertTrue(panel.review_note.isVisible())
+        self.assertTrue(panel.shown(panel.review_note))
         self.assertEqual(panel.review_note.text(), rm.STANDALONE_RANK_NOTE)
         panel.set_ranges(low_thickness=1.9, high_thickness=2.1)
-        self.assertTrue(panel.ranges_fold.body.isVisible())  # what was entered is in view
+        self.assertTrue(panel.shown(panel.ranges_fold.body))  # what was entered is in view
 
 
 class EntryGridTests(_Page):
@@ -259,7 +259,7 @@ class EntryGridTests(_Page):
         self.assertEqual(rm.parse_beam_assignments(panel.beam_assign.text()), declared)
         self.assertEqual(rm.parse_beam_positions(panel.beam_points.texts()[0]),
                          rm.parse_beam_positions(panel.beam_fields["positions"].text()))
-        self.assertTrue(panel.beam_measurement_fold.body.isVisible())  # what was entered is in view
+        self.assertTrue(panel.shown(panel.beam_measurement_fold.body))  # what was entered is in view
         # a row edit is an edit of the text the estimate reads
         first = min(declared)
         role = panel.beam_assign.rows[first][1]
@@ -274,7 +274,7 @@ class ResultTests(_Page):
         self.assertTrue(panel.run_beam(), panel.beam_message.text())
         self.app.processEvents()
         block = panel.beam_block
-        self.assertTrue(panel.beam_presentation.isVisible())  # the status is never behind a toggle
+        self.assertTrue(panel.shown(panel.beam_presentation))  # the status is never behind a toggle
         self.assertEqual(panel.beam_presentation.text(), rm.beam_presentation_text(block))
         tiles = panel.tile_texts(panel.beam_tiles)
         rows = {name: value for name, value, _c, _h in rm.beam_quantity_rows(block)}
@@ -283,13 +283,13 @@ class ResultTests(_Page):
         self.assertTrue(any(caption == "FIT residual RMS" for caption, _v, _n in tiles))
         for key in ("frequency", "mac", "shape"):
             self.assertTrue(panel.beam_plot_data[key].startswith(PNG), key)
-            self.assertTrue(panel.beam_plots[key].isVisible(), key)
+            self.assertTrue(panel.shown(panel.beam_plots[key]), key)
         self.assertTrue(panel.table_cells("beam_statements"))  # the separate statements are kept
         # MANUAL-USER-UX-01 (owner-authorised change): they are one press away, in the "why this verdict" part
-        self.assertFalse(panel._tables["beam_statements"].isVisible())
+        self.assertFalse(panel.shown(panel._tables["beam_statements"]))
         panel.beam_verdict_fold.toggle.click()
-        self.assertTrue(panel._tables["beam_statements"].isVisible())
-        self.assertFalse(panel.beam_detail_fold.body.isVisible())  # diagnostics open with a click and are not lost
+        self.assertTrue(panel.shown(panel._tables["beam_statements"]))
+        self.assertFalse(panel.shown(panel.beam_detail_fold.body))  # diagnostics open with a click and are not lost
         self.assertTrue(panel.table_cells("beam_sensitivity"))
         self.assertEqual(panel.beam_run_button.property("kind"), "primary")
 
@@ -303,7 +303,7 @@ class ResultTests(_Page):
         self.assertEqual(tile.value.text(), "not available")
         self.assertEqual(tile.property("state"), rm.WARN)
         self.assertIn("needs", tile.note.text())
-        self.assertFalse(panel.beam_plots["mac"].isVisible())  # no shape was compared: no MAC picture
+        self.assertFalse(panel.shown(panel.beam_plots["mac"]))  # no shape was compared: no MAC picture
 
     def test_an_isotropic_result_has_its_card_tiles_and_frequency_drawing(self):
         window, panel = self.window()

@@ -10,7 +10,7 @@ from PySide6.QtCore import QRect, QSize, Qt, Signal
 from PySide6.QtGui import QFont, QFontMetrics, QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFrame, QGridLayout, QLabel, QLineEdit,
                                QPlainTextEdit, QPushButton, QSizePolicy, QStyle, QStyleOptionButton, QStylePainter,
-                               QToolButton, QVBoxLayout, QWidget)
+                               QTabBar, QToolButton, QVBoxLayout, QWidget)
 
 from new_gui.shape_panel import _label
 
@@ -626,5 +626,113 @@ class ConfirmDialog(QDialog):
         self.resize(width, height)
 
 
-__all__ = ["AssignmentGrid", "Button", "ConfirmDialog", "Details", "Fold", "Picture", "PointGrid", "StatusLine", "Tile", "WrapCheck",
+class PageTabs(QWidget):
+    """WORKSPACE-UX-02: a row of tabs over pages, of which only the chosen one is shown.
+
+    Unlike a tab widget, the pages that are not chosen are hidden, so the page in view sets the height (a long page is
+    not kept for a short one, and a page that scrolls scrolls only as far as its own end). Nothing on a page is cleared
+    or changed by choosing another tab. It answers ``addTab``, ``count``, ``currentIndex``, ``setCurrentIndex``,
+    ``setCurrentWidget``, ``currentWidget``, ``widget``, ``indexOf``, ``tabText`` and ``currentChanged``."""
+
+    currentChanged = Signal(int)
+
+    def __init__(self, name: str = ""):
+        super().__init__()
+        if name:
+            self.setObjectName(name)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+        self.bar = QTabBar()
+        self.bar.setObjectName(f"{name}Bar" if name else "pageTabsBar")
+        self.bar.setDocumentMode(True)
+        self.bar.setExpanding(False)
+        self.bar.setDrawBase(True)
+        self.bar.setUsesScrollButtons(True)  # a narrow window: arrows, never a wider page
+        self.bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        layout.addWidget(self.bar)
+        self.pages: list = []
+        self.bar.currentChanged.connect(self._chosen)
+
+    def tabBar(self) -> QTabBar:
+        return self.bar
+
+    def addTab(self, page: QWidget, text: str) -> int:
+        self.pages.append(page)
+        self.layout().addWidget(page)
+        page.setVisible(not self.pages[:-1])  # the first page is shown until another is chosen
+        index = self.bar.addTab(text)
+        self.bar.setTabToolTip(index, text)
+        return index
+
+    def _chosen(self, index: int) -> None:
+        for number, page in enumerate(self.pages):
+            page.setVisible(number == index)
+        self.currentChanged.emit(index)
+
+    def count(self) -> int:
+        return len(self.pages)
+
+    def currentIndex(self) -> int:
+        return self.bar.currentIndex()
+
+    def setCurrentIndex(self, index: int) -> None:
+        if 0 <= index < len(self.pages):
+            self.bar.setCurrentIndex(index)
+
+    def currentWidget(self):
+        index = self.currentIndex()
+        return self.pages[index] if 0 <= index < len(self.pages) else None
+
+    def setCurrentWidget(self, page: QWidget) -> None:
+        self.setCurrentIndex(self.indexOf(page))
+
+    def widget(self, index: int):
+        return self.pages[index] if 0 <= index < len(self.pages) else None
+
+    def indexOf(self, page: QWidget) -> int:
+        return self.pages.index(page) if page in self.pages else -1
+
+    def tabText(self, index: int) -> str:
+        return self.bar.tabText(index)
+
+    def page_of(self, widget: QWidget) -> int:
+        """The index of the page that holds ``widget``, or -1."""
+        for index, page in enumerate(self.pages):
+            if page is widget or page.isAncestorOf(widget):
+                return index
+        return -1
+
+
+class Linked(QFrame):
+    """WORKSPACE-UX-02: a part of a form whose other parts stand on other tabs: showing or hiding it shows or hides them
+    too (``linked``), so a form that was shown as one block still appears and disappears as one."""
+
+    def __init__(self):
+        super().__init__()
+        self.linked: list = []
+
+    def setVisible(self, visible: bool) -> None:  # noqa: N802
+        super().setVisible(visible)
+        for widget in getattr(self, "linked", ()):
+            widget.setVisible(visible)
+
+    def setEnabled(self, enabled: bool) -> None:  # noqa: N802
+        super().setEnabled(enabled)
+        for widget in getattr(self, "linked", ()):
+            widget.setEnabled(enabled)
+
+    def isAncestorOf(self, child) -> bool:  # noqa: N802
+        """The parts on other tabs belong to this one: a widget in any of them is in the form."""
+        return super().isAncestorOf(child) or any(part is child or part.isAncestorOf(child) for part in self.linked)
+
+    def findChildren(self, *args, **kwargs) -> list:  # noqa: N802
+        found = list(super().findChildren(*args, **kwargs))
+        for part in self.linked:
+            found.extend(part.findChildren(*args, **kwargs))
+        return found
+
+
+__all__ = ["AssignmentGrid", "Button", "ConfirmDialog", "Details", "Fold", "Linked", "PageTabs", "Picture", "PointGrid",
+           "StatusLine", "Tile", "WrapCheck",
            "confirmation_summary", "level_tiles"]

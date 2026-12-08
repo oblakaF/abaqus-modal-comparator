@@ -675,13 +675,13 @@ class ProgramAccessTests(unittest.TestCase):
 
     def test_the_program_starts_as_before_and_loads_nothing_of_the_research_page(self):
         window = self.window
-        self.assertEqual(self.pw.PAGES, ("Analyze", "Review", "MAC / Points", "Materials", "Research Tuning"))
-        self.assertEqual([window.nav.button(i).text() for i in range(5)], list(self.pw.PAGES))
+        self.assertEqual(self.pw.PAGES, ("Analyze", "Review", "MAC / Points", "Material Estimation"))
+        self.assertEqual([window.nav.button(i).text() for i in range(4)], list(self.pw.PAGES))
         self.assertEqual(window.stack.count(), 5)
         self.assertEqual(window.stack.currentIndex(), self.pw.ANALYZE_PAGE)
         self.assertIsNone(window.research_dialog)
-        self.assertEqual([a.text() for a in window.menuBar().actions()], ["&File", "&Help"])
-        self.assertEqual([a.text() for a in window.menuBar().actions()[1].menu().actions()],
+        self.assertEqual([a.text() for a in window.menuBar().actions()], ["&File", "&Tools", "&Help"])
+        self.assertEqual([a.text() for a in window.menuBar().actions()[-1].menu().actions()],
                          ["About", self.pw.RESEARCH_ACTION])
         # a fresh interpreter: the window is built and shown without the page's modules; the command loads them
         code = ("import os, sys, tempfile; sys.path.insert(0, 'src'); "
@@ -855,7 +855,7 @@ class ProgramAccessTests(unittest.TestCase):
         self.assertFalse(dialog.isVisible())
         self.assertTrue(window.isVisible())
         self.assertEqual(window.stack.currentIndex(), self.pw.MATERIALS_PAGE)
-        for index in range(5):
+        for index in range(4):  # WORKSPACE-UX-02: four pages in the list; Method Validation is in the Tools menu
             window.nav.button(index).click()
             self.assertEqual(window.stack.currentIndex(), index)
         self.assertIs(self._open(), dialog)

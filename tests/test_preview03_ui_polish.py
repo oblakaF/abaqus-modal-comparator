@@ -480,6 +480,7 @@ class TuningPageTests(_Tuning):
                 self.assertGreater(picture.shown_width(), 100.0, key)
                 self.assertLessEqual(picture.shown_width(), picture.width() + 1.0, (key, width))
         # MANUAL-USER-UX-01 (owner-authorised change): the separate statements are one press away, not removed
+        panel.reveal(panel.beam_verdict_fold)  # WORKSPACE-UX-02: on the Diagnostics tab
         self.assertFalse(panel._tables["beam_statements"].isVisible())
         panel.beam_verdict_fold.toggle.click()
         self.assertTrue(panel._tables["beam_statements"].isVisible())
@@ -578,20 +579,35 @@ class TuningPageTests(_Tuning):
                          [(c, v, n) for c, v, n, _s in rm.plate_tiles(block)])  # every tile says what the model gave
         self.assertTrue(all(tile.isVisible() for tile in tiles))
         in_view = ["frequencies", "plate_mac_change"]  # MANUAL-USER-UX-01: the seven statements are folded
+        # WORKSPACE-UX-02: "in view" is on its tab (Results or Diagnostics) with no fold to open
         for key in in_view:
-            self.assertTrue(panel._tables[key].isVisible(), key)
+            self.assertTrue(panel.shown(panel._tables[key]), key)
         self.assertTrue(panel.plot.isVisible() and panel.plot.shown_width() > 100.0)  # the frequency error drawing
         for widget in (panel.accuracy, panel.constants_note, panel.error_line,
                        panel.identity_statement, panel.uncertainty_note, panel.mac_change_title, panel.export_button,
                        panel.summary_button, panel.uncertainty_button, panel.stability_button):
-            self.assertTrue(widget.isVisible(), widget.objectName() or widget.text()[:40])  # no warning is folded away
+            self.assertTrue(panel.shown(widget), widget.objectName() or widget.text()[:40])  # no warning is folded away
         # MANUAL-USER-UX-01 (owner-authorised change): the three statements of the fit are in the verdict part
         for widget in (panel.status, panel.quality, panel.validity, panel.reasons):
-            self.assertTrue(panel.verdict_fold.isAncestorOf(widget) and not widget.isVisible())
+            self.assertTrue(panel.verdict_fold.isAncestorOf(widget) and not panel.shown(widget))
         self.assertTrue(panel.export_button.isEnabled() and panel.summary_button.isEnabled())
 
         def top(widget):
             return widget.mapTo(page, QPoint(0, 0)).y()
+
+        def after(widget, other):  # WORKSPACE-UX-02: on a later tab, or lower on the same tab
+            mine, theirs = panel.tabs.page_of(widget), panel.tabs.page_of(other)
+            return mine > theirs or (mine == theirs and top(widget) > top(other))
+
+        def height():  # WORKSPACE-UX-02: the result is on two tabs; their heights together
+            total = 0
+            for tab in (rtp.RESULTS_TAB, rtp.DIAGNOSTICS_TAB):
+                panel.show_tab(tab)
+                for _ in range(8):
+                    self.app.processEvents()
+                total += page.height()
+            panel.show_tab(rtp.RESULTS_TAB)
+            return total
 
         # the export is beside the verdict: above the drawing and above every folded part, not at the end of the page
         self.assertLess(top(panel.export_button), top(panel.plot))
@@ -599,11 +615,11 @@ class TuningPageTests(_Tuning):
         folds = [panel.stiffness_fold, panel.identity_fold, panel.uncertainty_fold, panel.summary_fold, panel.branch_fold,
                  panel.verdict_fold, panel.fit_fold, panel.diagnostics_fold]
         for fold in folds:
-            self.assertTrue(fold.isVisible() and fold.toggle.isVisible(), fold.toggle.text())  # one press away
+            self.assertTrue(panel.shown(fold) and panel.shown(fold.toggle), fold.toggle.text())  # one press away
             self.assertFalse(fold.toggle.isChecked(), fold.toggle.text())  # closed until asked
-            self.assertGreater(top(fold), top(panel._tables["frequencies"]), fold.toggle.text())
+            self.assertTrue(after(fold, panel._tables["frequencies"]), fold.toggle.text())
         folded = sorted(key for key, table in panel._tables.items() if panel.results_card.isAncestorOf(table)
-                        and not table.isVisible())
+                        and not panel.shown(table))
         self.assertEqual(folded, sorted(["assumptions", "correspondence", "diagnostics", "first_mode", "fit_quality", "minima",
                                          "plate_identities", "plate_minima", "quantities", "reg_branch", "reg_constants",
                                          "reg_fitted", "reg_fitted_groups", "reg_reference", "reg_result_frame",
@@ -614,7 +630,7 @@ class TuningPageTests(_Tuning):
         self.assertEqual(cells["plate_identities"], [list(row) for row in rm.identity_rows(block)])
         self.assertEqual(cells["reg_branch"], [list(row) for row in rm.branch_rows(block)])
         self.assertEqual(len(panel.summary_points()), 10)
-        compact = page.height()
+        compact = height()
         for fold in folds:
             fold.toggle.click()  # the press a user makes
         for _ in range(8):
@@ -622,13 +638,13 @@ class TuningPageTests(_Tuning):
         result = sorted(key for key, table in panel._tables.items() if panel.results_card.isAncestorOf(table))
         self.assertEqual(sorted(folded + in_view), result)
         for key in result:
-            self.assertTrue(panel._tables[key].isVisible(), key)  # every table of the result is shown again
+            self.assertTrue(panel.shown(panel._tables[key]), key)  # every table of the result is shown again
         for label in panel.results_card.findChildren(QLabel, "sectionTitle"):
             if label.text() in ("Input uncertainty: what was stated", "Local sensitivity of the estimates to each input",
                                 "Bending stiffness of the plate (in its edge axes)", "Convergence, rank and coupling"):
-                self.assertTrue(label.isVisible(), label.text())
+                self.assertTrue(panel.shown(label), label.text())
         self.assertEqual({key: panel.table_cells(key) for key in cells}, cells)  # and holds what it held
-        self.assertGreater(page.height(), compact + 2500)  # what the folding saves
+        self.assertGreater(height(), compact + 2500)  # what the folding saves
         self.no_sideways_scroll(window, "orthotropic, result, all parts opened")
         # the exports are what they were: the document of the service and the readable summary
         out = Path(self.folder.name) / "f1_plate.json"

@@ -664,7 +664,7 @@ class PageTests(AbaqusForbiddenMixin, unittest.TestCase):
         self.assertEqual(len(panel.table_cells("reg_branch")), 8)
         self.assertEqual(len(panel.table_cells("reg_fitted")), 8)
         self.assertEqual(len(panel.table_cells("reg_reference")), 8)
-        self.assertTrue(panel.mac_change_title.isVisible())
+        self.assertTrue(panel.shown(panel.mac_change_title))
         identities = panel.table_cells("plate_identities")
         self.assertTrue(all(cells[6].startswith("NOT ESTABLISHED") for cells in identities))
         self.assertIn("NO MODE IDENTITY IS ESTABLISHED", panel.identity_statement.text())

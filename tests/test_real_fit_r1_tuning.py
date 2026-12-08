@@ -409,7 +409,7 @@ class Page(_PageHarness):
         roles = panel.roles()
         self.assertFalse(panel.run())
         self.assertIn("rank 4 is assigned to records 3, 4", panel.message.text())
-        self.assertTrue(panel.correspondence_note.isVisible())  # said beside the table too, before Run is pressed
+        self.assertTrue(panel.shown(panel.correspondence_note))  # said beside the table too, before Run is pressed
         self.assertIn("rank 4 is assigned to records 3, 4", panel.correspondence_note.text())
         self.assertFalse(panel.busy())
         self.assertEqual((panel.declared.text(), panel.search.text(), panel.roles()), ("3:4", "7", roles))
@@ -989,7 +989,7 @@ class AuditPage(_PageHarness):
                            ("2:61", "above the highest allowed rank 60"), ("3-4", "not record:rank")):
             with self.subTest(text=text):
                 panel.declared.setText(text)
-                self.assertTrue(panel.correspondence_note.isVisible())
+                self.assertTrue(panel.shown(panel.correspondence_note))
                 self.assertIn(part, panel.correspondence_note.text())
                 with mock.patch.object(rft, "run_tuning", side_effect=AssertionError("started")):
                     self.assertFalse(panel.run())

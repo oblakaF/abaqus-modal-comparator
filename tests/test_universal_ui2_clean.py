@@ -91,18 +91,19 @@ class NavigationTests(_WindowCase):
     def test_public_navigation_is_the_four_workflow_pages_only(self):
         window = self.window()
         self.assertEqual([b.text() for b in window.sidebar.findChildren(QPushButton)],
-                         ["Analyze", "Review", "MAC / Points", "Materials", "Research Tuning"])  # REAL-FIT.R1
-        self.assertEqual(window.stack.count(), 5)
+                         ["Analyze", "Review", "MAC / Points", "Material Estimation"])  # WORKSPACE-UX-02
+        self.assertEqual(window.stack.count(), 5)  # the fifth page, Method Validation, is opened from the Tools menu
         self.assertEqual(window.stack.currentIndex(), pw.ANALYZE_PAGE)
 
     def test_the_menus_hold_no_earlier_page_or_shortcut(self):
         window = self.window()
-        self.assertEqual([a.text() for a in window.menuBar().actions()], ["&File", "&Help"])
+        self.assertEqual([a.text() for a in window.menuBar().actions()], ["&File", "&Tools", "&Help"])
+        self.assertEqual([a.text() for a in window.menuBar().actions()[1].menu().actions()], ["Method Validation"])
         self.assertEqual([a.text() for a in window.menuBar().actions()[0].menu().actions() if a.text()],
                          ["Open Project...", "Save Project", "Save Project As...", "Close Project",
                           "Choose FE file...", "Choose experimental file...", "Exit"])
         # PLATE-0875-RESEARCH-ACCESS-FIX-01: Help holds the one explicit route to the stored research records
-        self.assertEqual([a.text() for a in window.menuBar().actions()[1].menu().actions()],
+        self.assertEqual([a.text() for a in window.menuBar().actions()[-1].menu().actions()],
                          ["About", "Research Results..."])
         self.assertIsNone(window.research_dialog)  # nothing of it exists before the command is chosen
 
@@ -463,7 +464,9 @@ class ScientificStatementTests(_WindowCase):
         for patcher in patches:
             patcher.start()
             self.addCleanup(patcher.stop)
-        return window, self.analysed(window)
+        analysed = self.analysed(window)
+        window.review.details_toggle.setChecked(True)  # WORKSPACE-UX-02: the status card is behind Details on Review
+        return window, analysed
 
     def assert_no_verified_claim(self, panel):
         self.assertEqual(panel.status_label.text(), am.REGISTRATION_REQUIRED)
@@ -523,6 +526,7 @@ class ScientificStatementTests(_WindowCase):
         self.addCleanup(window.close)
         window.show()
         panel = self.analysed(window)
+        window.review.details_toggle.setChecked(True)  # WORKSPACE-UX-02: the status card is behind Details on Review
         self.assertTrue(panel.analysis.notes)
         count = len(panel.analysis.notes)
         self.assertEqual(panel.warning_label.text(), f"{count} warning{'' if count == 1 else 's'}: see details.")

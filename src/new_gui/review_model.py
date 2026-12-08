@@ -204,6 +204,19 @@ def status_sentence(analysis, confirmed: bool) -> str:
     return STATUS_FAILED if analysis.registration_outcome == "failed" else STATUS_UNREGISTERED
 
 
+NEXT_FITTED = ("Next step: MAC and mode pairs need fitted modes, not FRF peak records; choose a fitted modal set of the "
+               "file on Analyze, if it holds one.")
+NEXT_REGISTRATION = ("Next step: MAC needs a registration (where each FE node lies on the measured points); set it up on "
+                     "MAC / Points with Set up registration...")
+NEXT_FAILED = "Next step: the registration check could not be completed; Details shows why."
+
+
+def next_step(analysis) -> str:
+    """WORKSPACE-UX-02: what the status asks of the person, in one short sentence ('' when mode pairs exist)."""
+    status = status_sentence(analysis, False)
+    return {STATUS_FRF_PEAKS: NEXT_FITTED, STATUS_UNREGISTERED: NEXT_REGISTRATION, STATUS_FAILED: NEXT_FAILED}.get(status, "")
+
+
 def table_title(analysis) -> str:
     return PAIRED_TITLE if analysis is not None and analysis.comparison is not None else UNVERIFIED_TITLE
 

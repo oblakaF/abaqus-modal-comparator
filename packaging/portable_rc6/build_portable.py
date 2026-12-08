@@ -380,9 +380,9 @@ START
   you choose them in the program.
 
 THE WINDOW
-  The list on the left has five pages: Analyze, Review, MAC / Points, Materials, Research Tuning.
+  The list on the left has four pages: Analyze, Review, MAC / Points, Material Estimation.
   The File menu has Open Project..., Save Project, Save Project As... and Close Project.
-  The Help menu has About and Research Results... (part 7).
+  The Tools menu has Method Validation (part 5). The Help menu has About and Research Results... (part 7).
 
 1. ANALYZE - choose the two files and compare
   - FE results (.odb): click Choose file... and pick the Abaqus output database of a frequency analysis.
@@ -397,7 +397,9 @@ THE WINDOW
 2. REVIEW - frequencies and mode shapes
   After Analyze the Review page opens. The table lists each measured (EXP) frequency with the FE frequency nearest to
   it and the difference in percent. These are candidates chosen by frequency, not confirmed mode pairs.
-  Below the table: Mode shapes (Show shape, Save PNG), Frequency plots, FRF spectrum and All tables.
+  The status is one line; Details shows the full status card. Tabs: Comparison (the table with the EXP and FE
+  shapes side by side, Previous / Next buttons for the EXP record, the FE mode and the table row, and Maximize
+  plots), Frequency plots, FRF spectrum and All tables. Stepping through shapes changes no candidate choice.
   Export report... writes the report of the shown result into a folder you choose. Which report depends on the result:
   - Frequency-only (no registration, status REGISTRATION_REQUIRED): a diagnostic report as PDF and Excel. It holds
     frequencies and frequency differences only: no MAC and no mode pairs.
@@ -427,9 +429,10 @@ THE WINDOW
   A SAVED SNAPSHOT cannot be exported as a report: first click Check source files on the Analyze page, then Analyze
   again, and export the fresh result.
 
-5. MATERIALS - two research methods on a built-in synthetic example
-  The Materials page tests two model methods on numbers the program makes itself. Tabs: Calculation, Results, Plots,
-  Diagnostics, FE / Experiment. Choose the Method, keep Data on "Built-in synthetic example", click Run calculation.
+5. METHOD VALIDATION - Tools > Method Validation: two research methods on a built-in synthetic example
+  The Method Validation page tests two model methods on numbers the program makes itself. Tabs: Calculation,
+  Results, Plots, Diagnostics, FE / Experiment. Choose the Method, keep Data on "Built-in synthetic example",
+  click Run calculation.
   - Ritz plate model: a thin-plate model computed in the program. It needs the plate length a, width b and mass
     (already filled in for the example); no ODB, Abaqus or matrix file. It fits D11, D22, D66 and u.
   - Stage A matrix model: it needs a prepared matrix package (the built-in synthetic package is used for the
@@ -439,9 +442,12 @@ THE WINDOW
   NOT_A_RELEASE_VALUE: recovering known numbers tests the software and says nothing about a real material.
   "Real file: view only" shows what an .odb or .unv/.uff holds on the FE / Experiment tab and calculates nothing.
 
-6. RESEARCH TUNING
+6. MATERIAL ESTIMATION
   Research only. No Abaqus run; no result of this page is a material property. Choose the SAMPLE TYPE at the top
-  of the page: only the steps of that type are shown, and what you entered for another type is kept.
+  of the page: only the steps of that type are shown, and what you entered for another type is kept. Four tabs:
+  Setup (the file, geometry, mass and their provenance), Frequencies (records, roles, correspondence, Calculate),
+  Results (opened after a calculation) and Diagnostics (statements, the optional shape review, sensitivity,
+  uncertainty and stability). Changing the tab keeps every entry and result.
   Explanations are behind the blue links ("Show details" and the like) and in the tooltips; warnings stay in view.
   - FE model (Abaqus): INP tuning tunes the assumed inputs of a supported Abaqus shell model against measured
     frequencies with a plate surrogate. The model must be a flat plate in the global XY plane (any constant Z); a
@@ -468,7 +474,7 @@ THE WINDOW
 
 7. RESEARCH RESULTS - Help > Research Results...
   A separate read-only window of stored research records. It opens only from the Help menu and is not one of the
-  five pages. Close returns to the program, which stays on the page it was on.
+  four pages. Close returns to the program, which stays on the page it was on.
   For the single CFRP plate it shows four Abaqus models (Baseline, Thickness only, Directional stiffness only,
   Combined) against the 11 measured records: the FE inputs, the frequencies with their differences in percent and
   one 11 x 14 research MAC matrix per model. Four buttons choose the model shown in full.

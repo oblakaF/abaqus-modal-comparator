@@ -480,13 +480,13 @@ class PageTests(AbaqusForbiddenMixin, unittest.TestCase):
         self.assertTrue(panel.standalone)
         self.assertEqual(panel.paths, {"inp": "", "unv": "", "odb": ""})  # no INP, no ODB
         self.assertIn("10 curve-fitted records", panel.standalone_state.text())
-        self.assertTrue(panel.registered_form.isVisible())
+        self.assertTrue(panel.shown(panel.registered_form))
         self.assertIs(panel.registered_form.parentWidget(), panel.plate_button.parentWidget())  # in the standalone card
         for widget in (panel.take_fe_button, panel.reg_linked, panel.reg_material_axis,
                        panel.reg_axes["length_axis"], panel.reg_fields["axis_evidence"]):
-            self.assertFalse(widget.isVisible(), widget.objectName())  # nothing of an FE frame or a material axis
+            self.assertFalse(panel.shown(widget), widget.objectName())  # nothing of an FE frame or a material axis
         # PLATE-DIRECT-SHAPE-REVIEW-01: a shape review is offered, and exists only with a point-coordinate document
-        self.assertTrue(panel.review_button.isVisible())
+        self.assertTrue(panel.shown(panel.review_button))
         self.assertIsNone(panel.mapping)
         self.assertIsNone(panel.review)
         for choice in panel.reg_categories.values():
@@ -521,7 +521,7 @@ class PageTests(AbaqusForbiddenMixin, unittest.TestCase):
         panel = self.entered(self.panel())
         panel.set_ranges(low_thickness=1.9, high_thickness=2.1)
         self.solved(panel)
-        self.assertTrue(panel.results_card.isVisible())
+        self.assertTrue(panel.shown(panel.results_card))
         self.assertIn("FREQUENCY-ONLY", panel.presentation.text())
         self.assertIn(spe.LABEL, panel.presentation.text())
         self.assertEqual(panel.presentation.property("state"), "blocked")  # never the success colour
@@ -543,8 +543,8 @@ class PageTests(AbaqusForbiddenMixin, unittest.TestCase):
         self.assertEqual(len(identities), 10)
         self.assertTrue(all(row[6] == "UNRESOLVED (frequency rank only)" for row in identities))
         self.assertIn("UNRESOLVED", panel.identity_statement.text())
-        self.assertTrue(panel.identity_statement.isVisible())
-        self.assertFalse(panel.branch_statement.isVisible())  # the registered route's shape tables are not offered
+        self.assertTrue(panel.shown(panel.identity_statement))
+        self.assertFalse(panel.shown(panel.branch_statement))  # the registered route's shape tables are not offered
         statements = dict((row[0], row[1]) for row in panel.table_cells("reg_statements"))
         self.assertEqual(statements["7. Physical validity"], rft.NOT_ESTABLISHED)
         self.assertEqual(statements["2. Parameter identifiability (rank)"], "practical rank 2 of 2")
@@ -680,7 +680,7 @@ class PageTests(AbaqusForbiddenMixin, unittest.TestCase):
         area = self.window.stack.currentWidget()
         self.assertIsInstance(area, QScrollArea)
         self.assertEqual(area.horizontalScrollBar().maximum(), 0)
-        self.assertTrue(panel.plate_button.isVisibleTo(self.window))
+        self.assertTrue(panel.shown(panel.plate_button))  # WORKSPACE-UX-02: on the Setup tab; the result is on Results
 
 
 if __name__ == "__main__":

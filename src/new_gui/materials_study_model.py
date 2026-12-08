@@ -94,7 +94,7 @@ EXAMPLE_BANNER = {
               "and mass; it does not identify your material."),
 }
 REAL_BANNER = "Using: REAL FILES, view only. Identifying a real material is blocked on this page."
-REAL_NEXT = ("What you can do with real data: the Research Tuning page explores a supported shell INP against fitted PolyMAX "
+REAL_NEXT = ("What you can do with real data: the Material Estimation page explores a supported shell INP against fitted PolyMAX "
              "frequencies (research only, no material property). Analyze and MAC / Points compare FE and EXP shapes.")
 GEOMETRY_WHY = "Plate of the synthetic example: it makes the example's frequencies; not your specimen"
 PARAMETER_HELP = {

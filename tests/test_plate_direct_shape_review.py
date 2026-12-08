@@ -583,7 +583,7 @@ class PageTests(AbaqusForbiddenMixin, unittest.TestCase):
 
     def test_without_a_document_the_review_is_refused_and_the_frequency_route_is_untouched(self):
         panel = self.entered(self.panel())
-        self.assertTrue(panel.review_button.isVisible())
+        self.assertTrue(panel.shown(panel.review_button))
         self.assertEqual(panel.review_button.text(), "Review shapes at the reference constants")
         self.assertFalse(panel.review_shapes())
         self.assertIn("No independently established physical point mapping", panel.message.text())
@@ -611,7 +611,7 @@ class PageTests(AbaqusForbiddenMixin, unittest.TestCase):
         self.assertIn("RESEARCH_ONLY. Session A", frame)  # what the document says about itself is shown
         self.assertIn("session_A.svd", frame)
         self.assertIn("CONDITIONAL", panel.state.text())
-        self.assertTrue(panel.shape_limits.isVisible())
+        self.assertTrue(panel.shown(panel.shape_limits))
         self.assertIn("CONDITIONAL: the point coordinates were recorded in another session", panel.shape_limits.text())
         self.assertTrue(panel.shape_plot_data.startswith(b"\x89PNG"))
         self.assertEqual(panel.shape_rank.currentData(), 1)
@@ -620,8 +620,8 @@ class PageTests(AbaqusForbiddenMixin, unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(panel.shape_rank.currentData(), review["records_review"][4]["best_rank"])
         self.assertNotEqual(panel.shape_plot_data, first)
-        self.assertTrue(panel.review_boxes["plate_shape_ambiguous"][0].isVisible())  # shown separately, also when empty
-        self.assertTrue(panel.review_boxes["plate_shape_groups"][0].isVisible())
+        self.assertTrue(panel.shown(panel.review_boxes["plate_shape_ambiguous"][0]))  # shown separately, also when empty
+        self.assertTrue(panel.shown(panel.review_boxes["plate_shape_groups"][0]))
         self.assertEqual(len(panel.table_cells("reg_correspondence")), 10)  # the rank hypothesis against the shapes
         self.assertIn("changes neither the hypothesis nor the fit", panel.review_summary.text())
         self.assertEqual({combo.currentData() for combo in panel.role_combos.values()} - {rft.FIT, rft.HOLDOUT}, set())

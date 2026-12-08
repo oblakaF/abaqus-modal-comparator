@@ -170,8 +170,8 @@ class PortableRc6PackagingTests(unittest.TestCase):
         self.assertGreaterEqual(text.count("Preview 0.2"), 3)
         self.assertNotIn("Preview 0.1", text)
         self.assertNotIn("{", text)  # every field is filled
-        self.assertEqual(pw.PAGES, ("Analyze", "Review", "MAC / Points", "Materials", "Research Tuning"))
-        self.assertIn("five pages: " + ", ".join(pw.PAGES) + ".", text)
+        self.assertEqual(pw.PAGES, ("Analyze", "Review", "MAC / Points", "Material Estimation"))
+        self.assertIn("four pages: " + ", ".join(pw.PAGES) + ".", text)
         headings = [line for line in lines if line[:1].isdigit()]
         for page in pw.PAGES:  # each page has its own numbered part
             self.assertTrue(any(page.upper() in heading for heading in headings), page)
@@ -224,7 +224,7 @@ class PortableRc6PackagingTests(unittest.TestCase):
             self.assertIn(word, registered, word)
         self.assertIn("A high MAC is not proof", rx.IDENTITY_NOT_CLAIMED)  # what the report's first page says
         self.assertIn("the page says why beside the button", review)
-        saved = flat[flat.index("4. SAVE AND REOPEN"):flat.index("5. MATERIALS")]
+        saved = flat[flat.index("4. SAVE AND REOPEN"):flat.index("5. METHOD VALIDATION")]
         self.assertIn("A SAVED SNAPSHOT cannot be exported as a report", saved)
         self.assertIn(analyze_panel.CHECK_SOURCES, saved)
         self.assertIn("then Analyze again, and export the fresh result", saved)
@@ -235,7 +235,7 @@ class PortableRc6PackagingTests(unittest.TestCase):
         self.assertIn("it is not a maximum, and not a minimum system requirement", memory)
         for claim in ("requires", "at least", "minimum of", "recommended"):
             self.assertNotIn(claim, memory.lower(), claim)
-        tuning = flat[flat.index("6. RESEARCH TUNING"):flat.index("MEMORY ")]
+        tuning = flat[flat.index("6. MATERIAL ESTIMATION"):flat.index("MEMORY ")]
         self.assertIn("flat plate in the global XY plane", tuning)
         self.assertIn("is refused", tuning)
         self.assertLessEqual(max(len(line) for line in text.splitlines()), 120)
@@ -343,15 +343,15 @@ class PortableRc6PackagingTests(unittest.TestCase):
         for title in rm.PLATE_MODEL_TITLES.values():  # the four models by the names of their buttons
             self.assertIn(title, part, title)
         self.assertEqual(len(rm.PLATE_MODEL_TITLES), 4)
-        for words in ("separate read-only window", "opens only from the Help menu", "not one of the\n  five pages",
+        for words in ("separate read-only window", "opens only from the Help menu", "not one of the\n  four pages",
                       "11 measured records", "11 x 14 research MAC matrix", "independent of the files chosen on Analyze",
                       "NOT VERIFIED", "Nothing is calculated", "Abaqus is never started", "HISTORICAL",
                       "superseded scan geometry", "not current results", "no row is a\n  confirmed mode pair",
                       "missing or changed", *rr.PLATE_COMPARISON_LABELS[:3]):
             self.assertIn(words, part, words)
         self.assertIn("RESEARCH ONLY", rp.DIALOG_TITLE)  # the window the part describes is the labelled one
-        # the five pages are still the window's navigation; the dialog is no sixth page and no earlier research page
-        self.assertIn("five pages: " + ", ".join(pw.PAGES) + ".", text)
+        # the four pages are still the window's navigation; the dialog is no sixth page and no earlier research page
+        self.assertIn("four pages: " + ", ".join(pw.PAGES) + ".", text)
         self.assertEqual([line[:2] for line in lines if line[:1].isdigit()], ["1.", "2.", "3.", "4.", "5.", "6.", "7."])
         self.assertEqual(text.count("Research Results"), 2)  # the Help menu line and the part's heading
         self.assertLessEqual(max(len(line) for line in lines), 120)
@@ -494,7 +494,7 @@ class PortableRc6PackagingTests(unittest.TestCase):
         from new_gui import research_tuning_model as rm
 
         text = self.build.readme("0" * 40, "some-branch", "2026-01-01T00:00:00Z")
-        part = text[text.index("6. RESEARCH TUNING"):text.index("7. RESEARCH RESULTS")]
+        part = text[text.index("6. MATERIAL ESTIMATION"):text.index("7. RESEARCH RESULTS")]
         for shown in ("SAMPLE TYPE", "- Orthotropic plate:", "- Isotropic plate:", "- Cantilever beam:",
                       rm.SHAPE_REVIEW_BUTTON, rm.TRACK_CHECK, "NU_NOT_RESOLVED", "FIT / HOLDOUT / EXCLUDED",
                       "need no Abaqus, INP or ODB", "no material value is entered or assumed",

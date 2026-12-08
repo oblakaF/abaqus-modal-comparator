@@ -71,7 +71,7 @@ def shape_banner(kind: str) -> QLabel:
     label.setTextFormat(Qt.TextFormat.RichText)
     label.setWordWrap(True)
     label.setAccessibleName(f"{name}. {frame}")
-    label.setStyleSheet(f"QLabel#shapeBanner {{ background: {_BANNER_COLOUR[kind]}; color: #ffffff; padding: 6px 10px; "
+    label.setStyleSheet(f"QLabel#shapeBanner {{ background: {_BANNER_COLOUR[kind]}; color: #ffffff; padding: 4px 10px; "
                         "border-radius: 4px; }")
     return label
 TABLE_HEIGHT = 250  # a long table scrolls, so that the shapes stay near
