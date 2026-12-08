@@ -481,9 +481,10 @@ class ReviewPanel(QWidget):
         self.shapes_area = _scrolled(shapes)
         self.shapes_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)  # two shapes side by side:
         self._kept_scroll: Optional[int] = None  # in a narrow window their right edge is reached, never cut off
+        self._into_view_pending = False  # a row click waits for its pictures (see _row_selected)
         bar = self.shapes_area.verticalScrollBar()
         bar.rangeChanged.connect(self._restore_scroll)
-        bar.actionTriggered.connect(lambda _action: setattr(self, "_kept_scroll", None))  # the person scrolled
+        bar.actionTriggered.connect(self._scrolled_by_hand)  # the person scrolled
         # WORKSPACE-UX-02: Comparison: the frequency table beside (or above) the two shapes, a grip between them, and one
         # row of buttons that step through the EXP records, the FE modes or the table rows
         self.comparison = QWidget()
@@ -1007,11 +1008,15 @@ class ReviewPanel(QWidget):
             self.show_row(rows[0].row())
             if self.views.currentWidget() is self.comparison:
                 self._pictures_into_view()
+                # WORKSPACE-UX-02: the pictures of the row get their height after this; with the table above them the
+                # pane is low, so the check is made again once they have it (unless the person scrolls first)
+                self._into_view_pending = True
 
     def show_row(self, row: int) -> bool:
         if self.state is None or not 0 <= row < len(self.state):
             return False
         self.current = row
+        self._into_view_pending = False  # a programmatic redraw keeps the place
         self._buttons()
         self._keep_scroll()
         self.analyze.show_candidate(row)
@@ -1122,8 +1127,8 @@ class ReviewPanel(QWidget):
         choices). A pane already showing a picture stays where the person left it."""
         self.shapes_area.widget().layout().activate()
         panels = self.analyze.saved_shapes if self.analyze.snapshot is not None else self.analyze.shape_panels
-        images = [panel.image for panel in panels.values() if not panel.isHidden()]
-        if not images:
+        images = [panel.image for panel in panels.values() if not panel.isHidden() and panel.image.height() > 0]
+        if not images:  # no picture yet: see _restore_scroll
             return
         viewport = self.shapes_area.viewport()
         bar = self.shapes_area.verticalScrollBar()
@@ -1141,12 +1146,22 @@ class ReviewPanel(QWidget):
         if kept is not None and high >= kept:
             self._kept_scroll = None
             self.shapes_area.verticalScrollBar().setValue(kept)
+        if self._into_view_pending and self.views.currentWidget() is self.comparison:
+            panels = self.analyze.saved_shapes if self.analyze.snapshot is not None else self.analyze.shape_panels
+            if any(panel.image.height() > 0 for panel in panels.values() if not panel.isHidden()):
+                self._into_view_pending = False
+                self._pictures_into_view()
 
     def _shapes_to_top(self) -> None:
         """Only for a new result: Analyze going disabled moves the focus into this pane, and Qt scrolls to the focused widget."""
         self._kept_scroll = None
+        self._into_view_pending = False
         self.table.setFocus()
         self.shapes_area.verticalScrollBar().setValue(0)
+
+    def _scrolled_by_hand(self, _action: int) -> None:
+        self._kept_scroll = None
+        self._into_view_pending = False  # the person's place is kept
 
     def _shapes_shown(self, text: str) -> None:
         self.selection_label.setText(text)

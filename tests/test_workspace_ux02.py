@@ -185,6 +185,28 @@ class ReviewTests(r2._Project):
         review.view_settings.setChecked(False)
         self.assertFalse(review.view_settings_shown())
 
+    def test_a_row_click_in_a_narrow_window_brings_a_picture_into_the_low_pane(self):
+        # With the table above the shapes the pane is low. The pictures of a row get their height only after the click,
+        # so the check made at the click saw no picture and kept the pane at its top: a strip of the picture was shown
+        # (62 px of 228 with DejaVu Sans, the Linux CI font). The check is made again once the pictures have a height.
+        window, panel, review = self.review((900, 700))
+        self.assertEqual(review.splitter.orientation(), Qt.Orientation.Vertical)
+        bar, viewport = review.shapes_area.verticalScrollBar(), review.shapes_area.viewport()
+        for row in (4, 2):
+            review.select_row(row)
+            self.wait(panel)
+            _settle(self.app)
+            images = [panel.shape_panels[side].image for side in (EXPERIMENTAL, FE)]
+            shown = max(min(top + image.height(), bar.value() + viewport.height()) - max(top, bar.value())
+                        for image in images
+                        for top in [image.mapTo(review.shapes_area.widget(), image.rect().topLeft()).y()])
+            self.assertGreaterEqual(shown, min(rp.PICTURE_IN_VIEW, viewport.height() - 8), (row, bar.value()))
+        kept = bar.value()
+        review.show_row(3)  # a programmatic redraw keeps the place
+        self.wait(panel)
+        _settle(self.app)
+        self.assertEqual(bar.value(), kept)
+
     def test_four_window_sizes_have_no_sideways_scroll_and_both_shapes(self):
         window, panel, review = self.review()
         for size in SIZES:

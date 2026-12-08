@@ -35,6 +35,10 @@ also the tooltip), so a font without Segoe UI does not widen it and narrow the p
   in step with the table. `‹ EXP`, `EXP ›`, `‹ FE` and `FE ›` change only the drawing. They change no row, no FE choice
   and no candidate, and the line above the pictures says "Viewing EXP … and FE …, chosen with the arrows: a look at two
   shapes, not a candidate." Each arrow is enabled only when it has somewhere to go.
+- **A row click in a narrow window.** With the table above the shapes the pane is low. The pictures of the row get their
+  height only after the click, so the check made at the click saw no picture and could leave the pane showing a strip
+  of it (62 px of 228 with DejaVu Sans, the Linux CI font, at 900 × 700). The check is made again once the pictures have
+  a height, unless the person has scrolled the pane meanwhile; a programmatic redraw keeps the place, as before.
 - The navigation and the corner buttons are compact. Before this change, the button row made the page 174 px wider than
   a 900 × 680 window and the page scrolled sideways; it now fits.
 
@@ -82,7 +86,8 @@ Each sample type (orthotropic plate, isotropic plate, cantilever beam, FE model)
   - cancellation, export and reopening;
   - provenance;
   - Tools > Method Validation;
-  - no sideways scroll at 900 × 680, 1366 × 768, 1920 × 1080 and 3840 × 2160.
+  - no sideways scroll at 900 × 680, 1366 × 768, 1920 × 1080 and 3840 × 2160;
+  - a row click at 900 × 700 brings a picture into the low pane (fails without the fix when run with DejaVu Sans).
 - Changed by the owner's authorisation: the names of the pages, the menus and the README in the existing tests. Where a
   widget moved to another tab or pane, the test now opens that tab (`reveal`, `show_tab`) or checks the widget on its tab
   (`shown`). Every numerical, status, refusal, export and scientific assertion is unchanged.
