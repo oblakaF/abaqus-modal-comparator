@@ -3871,6 +3871,11 @@ def nu_request(plate: rre.Plate, observations, references: dict, degree: int) ->
                               degree=degree, frequency_sd_ln=references["frequency_sd_ln"], **NU_GRID_OPTIONS)
 
 
+def check_nu_request(request: onp.ProfileRequest) -> None:
+    """The service's own check of a profile request, unchanged; raises ValueError with the reason."""
+    onp.check_request(request)
+
+
 def nu_source(pset: spe.PlateModalSet) -> dict:
     """The identity of the experimental file that is saved with a result (as read; never re-read when opened)."""
     s = pset.source

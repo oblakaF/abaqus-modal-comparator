@@ -24,7 +24,6 @@ from new_gui.diagnostic_panel import DiagnosticTable
 from new_gui.shape_panel import _label
 from new_gui.tuning_widgets import (AssignmentGrid, Button, ConfirmDialog, Details, Fold, Linked, PageTabs, Picture, PointGrid,
                                      StatusLine, Tile, WrapCheck, level_tiles)
-from services import orthotropic_nu_profile as onp
 from services import registered_ritz_estimation as rre
 from services import research_frequency_stability as rfs
 from services import research_frequency_tuning as rft
@@ -2630,7 +2629,7 @@ class ResearchTuningPanel(QWidget):
             if {o.record for o in observations} != {record for record, _hz in self.registered.records}:
                 raise ValueError("The correspondence does not name exactly the records of the modal set.")
             request = rm.nu_request(plate, observations, references, degree)
-            onp.check_request(request)
+            rm.check_nu_request(request)
         except (ValueError, KeyError) as error:
             self._say(f"Not started: {error}")
             return False
