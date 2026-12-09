@@ -25,6 +25,8 @@ from services import research_frequency_tuning as rft  # noqa: E402
 E_TRUE, G_TRUE = 50000.0, 4000.0
 DEGREE = 10
 COARSE = {"nu_step": 0.05, "ln_ratio_step": 0.2}
+VERY_COARSE = {"nu_step": 0.1, "ln_ratio_step": 0.2}
+ONE_PATH = {"tracking_check": False}  # where the second tracking path is not what a test is about
 
 
 def plate(a=300.0, b=200.0, t=2.0, m=180.0) -> rre.Plate:
@@ -58,7 +60,7 @@ class RectangularRecoveryTests(unittest.TestCase):
     def setUpClass(cls):
         cls.plate = plate()
         cls.obs = observations(cls.plate, 0.3, by_rank(10, 2))
-        cls.block = run(cls.plate, cls.obs, frequency_sd_ln=0.002)
+        cls.block = run(cls.plate, cls.obs, frequency_sd_ln=0.002, **COARSE)
 
     def test_nu12_E_and_G12_are_recovered_and_nu12_is_resolved(self):
         best = self.block["best"]
@@ -215,7 +217,7 @@ class SquareRecoveryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.plate = plate(250.0, 250.0)
-        cls.block = run(cls.plate, observations(cls.plate, 0.05, by_rank(10, 2)))
+        cls.block = run(cls.plate, observations(cls.plate, 0.05, by_rank(10, 2)), **COARSE)
 
     def test_nu12_is_recovered_and_the_pairs_are_named(self):
         best = self.block["best"]
@@ -456,7 +458,7 @@ class NoisyObservationTests(unittest.TestCase):
         cls.plate = plate()
         cls.input_sd = {"length": 0.001, "width": 0.001, "thickness": 0.01, "mass": 0.002}
         cls.block = run(cls.plate, observations(cls.plate, 0.3, by_rank(10, 2), noise=0.003, seed=5),
-                        frequency_sd_ln=0.003, input_sd=cls.input_sd)
+                        frequency_sd_ln=0.003, input_sd=cls.input_sd, **COARSE)
 
     def test_the_intervals_cover_the_truth_and_are_justified(self):
         stats = self.block["statistics"]
@@ -500,11 +502,11 @@ class NoisyObservationTests(unittest.TestCase):
         self.assertAlmostEqual(combined["nu12"]["sd_frequencies"],
                                self.block["statistics"]["declared_sd"]["linearized_sd"]["nu12"], places=12)
 
-    def test_a_coarse_and_the_default_grid_give_the_same_result(self):
+    def test_a_coarser_and_a_finer_grid_give_the_same_result(self):
         coarse = run(self.plate, observations(self.plate, 0.3, by_rank(10, 2), noise=0.003, seed=5),
-                     frequency_sd_ln=0.003, **COARSE)
+                     frequency_sd_ln=0.003, **VERY_COARSE, **ONE_PATH)
         fine = self.block
-        self.assertAlmostEqual(coarse["search"]["nu12"]["actual_step"], 0.05, places=12)
+        self.assertAlmostEqual(coarse["search"]["nu12"]["actual_step"], 0.1, places=12)
         self.assertLess(fine["search"]["nu12"]["actual_step"], coarse["search"]["nu12"]["actual_step"])
         self.assertAlmostEqual(coarse["best"]["nu"], fine["best"]["nu"], delta=1.0e-4)
         self.assertAlmostEqual(coarse["best"]["E"] / fine["best"]["E"], 1.0, delta=1.0e-5)
@@ -522,7 +524,8 @@ class WeakSensitivityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.plate = plate(400.0, 50.0, 2.0, 90.0)
-        cls.block = run(cls.plate, observations(cls.plate, 0.3, by_rank(6, 1)), reference_nu=0.3, reference_ratio=0.08)
+        cls.block = run(cls.plate, observations(cls.plate, 0.3, by_rank(6, 1)), reference_nu=0.3, reference_ratio=0.08,
+                        **COARSE, **ONE_PATH)
 
     def test_nu12_is_not_resolved_and_no_engineering_constant_is_given(self):
         resolution = self.block["nu_resolution"]
@@ -544,7 +547,7 @@ class WeakSensitivityTests(unittest.TestCase):
         self.assertAlmostEqual(best["nu"], 0.3, delta=0.01)
         self.assertLess(best["fit_rms_ln"], 1.0e-4)
         coarse = run(self.plate, observations(self.plate, 0.3, by_rank(6, 1)), reference_nu=0.3, reference_ratio=0.08,
-                     **COARSE)
+                     **VERY_COARSE)
         self.assertAlmostEqual(coarse["best"]["nu"], best["nu"], delta=1.0e-4)
         for block in (coarse, self.block):  # a point of a flat valley that does not settle is marked so
             for item in block["minima"][1:]:
@@ -564,7 +567,7 @@ class CompetingMinimaTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.plate = plate()
-        cls.block = run(cls.plate, observations(cls.plate, 0.3, by_rank(4, 1)))
+        cls.block = run(cls.plate, observations(cls.plate, 0.3, by_rank(4, 1)), **VERY_COARSE, **ONE_PATH)
 
     def test_the_competing_minimum_is_listed_and_none_is_chosen(self):
         resolution = self.block["nu_resolution"]
@@ -584,7 +587,7 @@ class BoundaryMinimumTests(unittest.TestCase):
     def setUpClass(cls):
         cls.plate = plate()
         cls.block = run(cls.plate, observations(cls.plate, 0.97, by_rank(10, 2)), reference_nu=0.94,
-                        reference_ratio=0.08)
+                        reference_ratio=0.08, **COARSE, **ONE_PATH)
 
     def test_a_boundary_solution_is_refused(self):
         best = self.block["best"]
@@ -646,13 +649,13 @@ class NarrowIntervalTests(unittest.TestCase):
 
 
 class CorrespondenceTests(unittest.TestCase):
-    """Wrong correspondences give no confident nu12 (coarse grid)."""
+    """Wrong correspondences give no confident nu12 (very coarse grid)."""
 
     def test_two_exchanged_ranks_are_a_high_misfit(self):
         p = plate()
         roles = [(1, rft.FIT, 1), (2, rft.FIT, 3), (3, rft.FIT, 2)] + [(k, rft.FIT, k) for k in range(4, 9)] + [
             (9, rft.HOLDOUT, 9), (10, rft.HOLDOUT, 10)]
-        block = run(p, observations(p, 0.3, roles), **COARSE)
+        block = run(p, observations(p, 0.3, roles), **VERY_COARSE, **ONE_PATH)
         self.assertEqual(block["fit_quality"]["verdict"], rft.HIGH_MISFIT)
         self.assertEqual(block["nu_resolution"]["verdict"], onp.NU_NOT_RESOLVED)
         self.assertEqual(block["presentation"]["kind"], "DIAGNOSTIC_ONLY")
@@ -660,7 +663,7 @@ class CorrespondenceTests(unittest.TestCase):
     def test_a_missed_mode_is_named_when_the_ranks_are_right(self):
         p = plate()
         roles = [(k, rft.FIT, k) for k in (1, 2, 4, 5, 6, 7, 8, 9)] + [(10, rft.HOLDOUT, 10)]
-        block = run(p, observations(p, 0.3, roles), **COARSE)
+        block = run(p, observations(p, 0.3, roles), **VERY_COARSE, **ONE_PATH)
         missing = [item["ritz_rank"] for item in block["mode_checks"]["predicted_modes_without_a_record"]]
         self.assertEqual(missing, [3])
         self.assertAlmostEqual(block["best"]["nu"], 0.3, delta=2.0e-3)
@@ -669,24 +672,24 @@ class CorrespondenceTests(unittest.TestCase):
         # the records are numbered by the frequency order of the plate itself; at a reference point far from it the
         # Ritz modes of those ranks are other modes: the permutations are reported and no confident nu12 is given
         p = plate()
-        block = run(p, observations(p, 0.97, by_rank(10, 2)), reference_nu=0.0, reference_ratio=0.3, **COARSE)
+        block = run(p, observations(p, 0.97, by_rank(10, 2)), reference_nu=0.0, reference_ratio=0.3, **VERY_COARSE, **ONE_PATH)
         self.assertEqual(block["nu_resolution"]["verdict"], onp.NU_NOT_RESOLVED)
         self.assertTrue(block["mode_checks"]["permutations"])
 
 
 class HoldoutAndPriorTests(unittest.TestCase):
-    """HOLDOUT records and a declared prior choose nothing (coarse grid)."""
+    """HOLDOUT records and a declared prior choose nothing (very coarse grid)."""
 
     @classmethod
     def setUpClass(cls):
         cls.plate = plate()
         cls.obs = observations(cls.plate, 0.3, by_rank(8, 3))
-        cls.block = run(cls.plate, cls.obs, **COARSE)
+        cls.block = run(cls.plate, cls.obs, **VERY_COARSE, **ONE_PATH)
 
     def test_changed_holdout_frequencies_change_no_minimum_and_no_verdict(self):
         moved = tuple(o if o.role == rft.FIT else rft.Observation(o.record, o.hz * 1.1, o.role, o.surrogate_rank)
                       for o in self.obs)
-        other = run(self.plate, moved, **COARSE)
+        other = run(self.plate, moved, **VERY_COARSE, **ONE_PATH)
         self.assertEqual([round(m["nu"], 9) for m in other["minima"]], [round(m["nu"], 9) for m in self.block["minima"]])
         self.assertEqual(other["best"]["E"], self.block["best"]["E"])
         self.assertEqual(other["nu_resolution"]["verdict"], self.block["nu_resolution"]["verdict"])
@@ -696,7 +699,7 @@ class HoldoutAndPriorTests(unittest.TestCase):
 
     def test_a_declared_prior_is_compared_and_changes_nothing(self):
         prior = (0.0, 0.15, "woven fabric literature range (test)")
-        other = run(self.plate, self.obs, nu_prior=prior, **COARSE)
+        other = run(self.plate, self.obs, nu_prior=prior, **VERY_COARSE, **ONE_PATH)
         self.assertEqual(other["best"]["nu"], self.block["best"]["nu"])
         self.assertEqual(other["nu_resolution"], self.block["nu_resolution"])
         compared = other["bounds"]["prior"]

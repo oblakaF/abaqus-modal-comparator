@@ -455,7 +455,13 @@ Still open before a GUI step:
    wanted.
 5. **Real data.** Validation on real data, under a separate HUMAN gate.
 
-## 6. Tests (`tests/test_orthotropic_nu_profile.py`, 52 tests, about 8 minutes at degree 10)
+## 6. Tests (`tests/test_orthotropic_nu_profile.py`, 52 tests, about 4 minutes at degree 10)
+
+The tests run on coarse grids: ν step 0.05 and ln-ratio step 0.2 (actual step 0.196), and for the correspondence,
+holdout, prior and competing-minima tests ν step 0.1 with the same ln-ratio step. Where the second tracking path is not
+what a test checks, that test runs one path only. The grid-refinement and path comparison of the evidence above uses
+the default and fine grids. The re-centred refinement is the dominant cost: the four-mode competing-minima case takes
+about 45 s even on the coarsest grid, almost all of it in `local_minima`.
 
 | Class | What it proves |
 |---|---|
@@ -464,7 +470,7 @@ Still open before a GUI step:
 | TrackingPathTests | without the subspace step the crossing is ambiguous (MAC 0.5); both paths follow every branch through it and agree; a node the paths disagree on, or one the second path does not confirm, is inadmissible |
 | GridEndpointTests | exact ends and reported spacing for divisible and non-divisible steps; the former grid missed G12/E = 10 |
 | InadmissibleRegionTests | an interval stops at an inadmissible point and is not justified; an end that is not a crossing is not verified; the diagnostic range holds admissible points only; inadmissible minima are listed apart and never chosen; a hidden one within the level, a minimum at an inadmissible edge, or none admissible: not resolved |
-| NoisyObservationTests | intervals cover the truth, are justified and agree with the linearization; diagnostic range wider; inconsistent SD unjustified; input propagation; coarse and default grids give the same result |
+| NoisyObservationTests | intervals cover the truth, are justified and agree with the linearization; diagnostic range wider; inconsistent SD unjustified; input propagation; the 0.05 and 0.1 ν grids give the same result |
 | WeakSensitivityTests | strip not resolved; bending ranges given; the refined minimum follows the narrow valley and does not depend on the grid |
 | CompetingMinimaTests | four FIT modes: the competing minimum is listed, none is chosen |
 | BoundaryMinimumTests | boundary refused; sensitivities NOT_ASSESSED; with a step of 0.07 the upper end 0.95 is still searched and reached |
