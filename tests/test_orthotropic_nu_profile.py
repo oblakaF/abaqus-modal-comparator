@@ -1,4 +1,4 @@
-"""ORTHOTROPIC-NU-01: the nu12 profile of a free orthotropic plate with E1 = E2 (synthetic plates only).
+"""ORTHOTROPIC-NU-01 and -F1: the nu12 profile of a free orthotropic plate with E1 = E2 (synthetic plates only).
 
 Every "measured" frequency is made by the Kirchhoff-Ritz surrogate itself at a higher degree (14) than the profile uses
 (10), from known E, G12 and nu12: no real data, no Abaqus. Each scenario is solved once per class.
@@ -6,6 +6,8 @@ Every "measured" frequency is made by the Kirchhoff-Ritz surrogate itself at a h
 
 from __future__ import annotations
 
+import copy
+import json
 import math
 from pathlib import Path
 import sys
@@ -153,9 +155,43 @@ class RectangularRecoveryTests(unittest.TestCase):
     def test_bounds_are_mathematical_numerical_and_no_prior_is_assumed(self):
         bounds = self.block["bounds"]
         self.assertEqual(bounds["mathematical"]["nu12"], [-1.0, 1.0])
+        self.assertEqual(bounds["mathematical"]["E"], [0.0, None])  # null: no bound on that side (strict JSON)
         low, high, _step = bounds["numerical"]["nu12"]
-        self.assertTrue(-1.0 < low < high < 1.0)
+        self.assertEqual([low, high], [onp.NU_LOW, onp.NU_HIGH])
+        self.assertAlmostEqual(bounds["numerical"]["G12_over_E"][1], onp.RATIO_HIGH, places=12)
         self.assertIsNone(bounds["prior"])
+
+    def test_reference_assumptions_and_estimates_are_kept_apart(self):
+        kinds = self.block["parameter_kinds"]
+        self.assertEqual(kinds["numerical_reference"]["kind"], "NUMERICAL_REFERENCE_NOT_A_MATERIAL_VALUE")
+        self.assertEqual(kinds["numerical_reference"]["nu12"], 0.2)
+        self.assertEqual(kinds["entered_inputs"]["kind"], "ENTERED_PLATE_INPUTS")
+        self.assertNotIn("nu12", self.block["plate"])  # the nu12 field of a plate declaration is not an input here
+        self.assertEqual(kinds["model_assumptions"]["kind"], "DECLARED_MODEL_ASSUMPTIONS_NOT_VERIFIED")
+        self.assertEqual(kinds["material_prior"]["declared"], None)
+        self.assertEqual(kinds["estimated"]["kind"], "ESTIMATED_CONDITIONAL")
+        self.assertEqual(kinds["estimated"]["engineering_constants"]["nu12"], self.block["best"]["nu"])
+        statuses = {item["name"]: item["status"] for item in self.block["numerical_policies"]}
+        self.assertEqual(statuses["convergence: largest nu12 change"], onp.PROVISIONAL)
+        self.assertEqual(statuses["diagnostic level (MISFIT_RMS)"], "EXISTING_LEVEL_OF_research_frequency_tuning")
+
+    def test_lost_branches_are_tracked_and_never_evidence(self):
+        tracking = self.block["tracking"]
+        self.assertEqual(tracking["paths"], list(onp.PATHS))
+        self.assertGreater(tracking["fit_branch_lost_nodes"], 0)  # far from the reference the branches veer and cross
+        self.assertEqual(tracking["inadmissible_nodes"], int(round(tracking["inadmissible_fraction"] * tracking["nodes"])))
+        for point in self.block["profile"]:
+            self.assertEqual(point["admissible"], not point["inadmissible_because"])
+            if point["lost_fit_records"]:
+                self.assertFalse(point["admissible"])
+                self.assertIn(onp.LOST_BRANCH, point["inadmissible_because"])
+        self.assertTrue(all(m["admissible"] for m in self.block["minima"]))
+        self.assertTrue(all(not m["admissible"] for m in self.block["inadmissible_minima"]))
+        span = self.block["nu_resolution"]["diagnostic_range"]
+        self.assertEqual(span["kind"], onp.DIAGNOSTIC_KIND)
+        for point in self.block["profile"]:  # the range is made of admissible points only
+            if span["nu12"][0] <= point["nu"] <= span["nu12"][1]:
+                self.assertTrue(point["admissible"], point["nu"])
 
     def test_a_residual_based_interval_of_noise_free_data_is_not_justified(self):
         # the "measured" frequencies come from degree 14 and the profile uses degree 10: the residuals are the Ritz
@@ -229,6 +265,187 @@ class SquareRecoveryTests(unittest.TestCase):
             self.assertIsNone(rows[name]["values"])
             self.assertIn("close or equal Ritz frequencies", rows[name]["reason"])
 
+    def test_the_exact_crossing_at_nu12_zero_does_not_break_the_branches(self):
+        # with E1 = E2 the 2nd and 3rd modes of a square plate are equal at nu12 = 0, a grid node: there a single mode
+        # is not defined; the branches are followed through it as a subspace and recognised again beyond it
+        tracking = self.block["tracking"]
+        self.assertGreater(tracking["degenerate_nodes"], 0)
+        self.assertGreater(tracking["second_path"]["reordered_inside_a_cluster_nodes"], 0)  # pairs: not a disagreement
+        on_zero = [p for p in self.block["profile"] if abs(p["nu"]) < 1.0e-9]
+        self.assertTrue(on_zero and on_zero[0]["admissible"], on_zero)
+        self.assertTrue(all(p["admissible"] for p in self.block["profile"] if -0.3 <= p["nu"] <= 0.3))
+
+
+class TrackingPathTests(unittest.TestCase):
+    """The two tracking paths and the clusters of equal frequencies, on small grids around the square plate's exact
+    crossing at nu12 = 0 (degree 10)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.square = plate(250.0, 250.0)
+        nu = [-0.05, -0.025, 0.0, 0.025, 0.05]
+        ln = [math.log(0.07), math.log(0.08), math.log(0.09)]
+        cls.fields = {}
+        for order in onp.PATHS:
+            field = onp.Field(cls.square, 0.05, 0.08, 12, DEGREE, range(1, 11), nu, ln, order=order)
+            field.build()
+            cls.fields[order] = field
+
+    def test_without_the_subspace_step_the_crossing_is_ambiguous(self):
+        field = self.fields[onp.PATHS[0]]
+        zero, before = field._node_solution(2, 1), field._node_solution(3, 1)
+        self.assertIn((1, 2), [tuple(c) for c in zero.clusters])  # modes 2 and 3 are equal at nu12 = 0
+        _columns, mac = field.tracker.assign(zero, before, field.index[3, 1])
+        self.assertLess(min(mac[1:3]), rre.TRACKING_MINIMUM_MAC)  # one mode of the pair: about 0.5 each
+
+    def test_both_paths_follow_every_branch_through_the_crossing_and_agree(self):
+        first, second = self.fields[onp.PATHS[0]], self.fields[onp.PATHS[1]]
+        for field in (first, second):
+            self.assertTrue(np.all(field.lowest >= rre.TRACKING_MINIMUM_MAC), field.order)
+            self.assertTrue(np.all(field.degenerate[2]), field.order)  # the nu12 = 0 row
+            self.assertFalse(np.any(field.degenerate[[0, 1, 3, 4]]), field.order)
+        check = first.compare(second)
+        self.assertEqual(check["disagreeing_nodes"], 0)
+        self.assertEqual(check["unconfirmed_nodes"], 0)
+        self.assertTrue(np.all(first.admissible()))
+        # beyond the crossing each branch has its own symmetric mode again: the same mode on both sides of nu12 = 0
+        hz = first.hz[:, 1, :3]
+        self.assertLess(hz[4, 1], hz[4, 2])  # at nu12 = 0.05 the 2nd branch is below the 3rd ...
+        self.assertGreater(hz[0, 1], hz[0, 2])  # ... and at -0.05 above it: they cross, each keeps its own shape
+
+    def test_a_node_the_paths_disagree_on_is_inadmissible(self):
+        first = copy.deepcopy(self.fields[onp.PATHS[0]])
+        second = copy.deepcopy(self.fields[onp.PATHS[1]])
+        branch = int(first.fit_branches[0])
+        second.label[4, 2, branch] = second.label[4, 2, branch] + 7  # the other path followed it to another mode
+        check = first.compare(second)
+        self.assertEqual(check["disagreeing_nodes"], 1)
+        self.assertFalse(first.admissible()[4, 2])
+        self.assertTrue(first.at(0.05, math.log(0.09))["path_disagrees"])
+        point = onp.evaluate(first.at(0.05, math.log(0.09)),
+                             observations(self.square, 0.05, by_rank(10, 0)), self.square.thickness_mm)
+        self.assertFalse(point["admissible"])
+        self.assertEqual(point["inadmissible_because"], [onp.PATH_DISAGREES])
+        second.lowest[0, 0, branch] = 0.1  # the other path lost it where this one follows it: not confirmed
+        self.assertEqual(first.compare(second)["unconfirmed_nodes"], 1)
+        self.assertFalse(first.admissible()[0, 0])
+
+
+class GridEndpointTests(unittest.TestCase):
+    """Both ends of each numerical range are searched for every grid spacing (no solve)."""
+
+    def test_exact_ends_for_divisible_and_non_divisible_spacings(self):
+        p = plate()
+        obs = observations(p, 0.3, by_rank(6, 0))
+        for nu_step, ln_step in ((0.025, 0.1), (0.04, 0.15), (0.07, 0.13), (0.03, 0.2), (0.2, 0.07), (0.0123, 0.0456)):
+            request = onp.ProfileRequest(p, obs, 0.2, 0.1, nu_step=nu_step, ln_ratio_step=ln_step)
+            nu, ln = onp.grids(request)
+            self.assertEqual((nu[0], nu[-1]), (onp.NU_LOW, onp.NU_HIGH), nu_step)
+            self.assertEqual((ln[0], ln[-1]), (math.log(onp.RATIO_LOW), math.log(onp.RATIO_HIGH)), ln_step)
+            for grid, step in ((nu, nu_step), (ln, ln_step)):
+                spacing = np.diff(grid)
+                self.assertLessEqual(spacing.max(), step + 1.0e-12)
+                np.testing.assert_allclose(spacing, spacing[0], rtol=1.0e-9)
+            record = onp.search_record(request)
+            self.assertEqual(record["nu12"]["searched"], [onp.NU_LOW, onp.NU_HIGH])
+            self.assertEqual(record["nu12"]["requested_step"], nu_step)
+            self.assertAlmostEqual(record["nu12"]["actual_step"], float(nu[1] - nu[0]), places=15)
+            self.assertEqual(record["nu12"]["nodes"], nu.size)
+            self.assertAlmostEqual(record["G12_over_E"]["searched"][1], onp.RATIO_HIGH, places=12)
+
+    def test_the_former_grid_did_not_reach_the_upper_ratio(self):
+        # the default ln step 0.1 does not divide ln(10 / 0.001): a grid stepped from the lower end stops at 9.93
+        low, high = math.log(onp.RATIO_LOW), math.log(onp.RATIO_HIGH)
+        stepped = np.arange(low, high + 0.05, 0.1)
+        self.assertLess(math.exp(stepped[stepped <= high + 1.0e-12][-1]), 9.95)
+        _nu, ln = onp.grids(onp.ProfileRequest(plate(), (), 0.2, 0.1))
+        self.assertAlmostEqual(math.exp(ln[-1]), onp.RATIO_HIGH, places=12)
+
+
+def _synthetic(nu: float, cost: float, admissible: bool = True) -> dict:
+    """A profile point with the fields the resolution and interval rules read (no solve)."""
+    return {"nu": nu, "ln_ratio": math.log(0.08), "ratio": 0.08, "E": 50000.0, "G12": 4000.0, "D11": 36.6, "D12": 11.0,
+            "D66": 2.67, "H": 16.3, "cost": cost, "fit_rms_ln": math.sqrt(cost / 10.0), "holdout_rms_ln": None,
+            "admissible": admissible, "lost_fit_records": [] if admissible else [3], "boundary": [],
+            "next_to_inadmissible": False}
+
+
+class InadmissibleRegionTests(unittest.TestCase):
+    """Inadmissible points, minima and intervals by the rules alone (synthetic profiles, no solve)."""
+
+    IDENT = {"practical_rank": 3, "condition_number": 3.0, "records_in_clusters": []}
+    CONVERGED = {"status": "CONVERGED"}
+
+    @staticmethod
+    def quadratic(nu: float) -> float:
+        return 1.0e-8 + 0.01 * (nu - 0.3) ** 2
+
+    def points(self, bad=()) -> list:
+        nus = np.round(np.arange(-0.95, 0.951, 0.05), 10)
+        return [_synthetic(float(nu), self.quadratic(float(nu)), not any(abs(nu - b) < 1.0e-9 for b in bad)) for nu in nus]
+
+    def test_an_interval_stops_at_an_inadmissible_point_and_is_not_justified(self):
+        points = self.points(bad=(0.35,))
+        best = {**_synthetic(0.3, self.quadratic(0.3)), "boundary": []}
+        limit = best["cost"] + 0.002 ** 2 * 3.841
+        refit = lambda nu, _hint: self.quadratic(nu)  # noqa: E731
+        interval = onp._interval(points, limit, refit, best)
+        self.assertEqual(interval["stopped_at_inadmissible"], ["upper"])
+        self.assertEqual(interval["nu12"][1], 0.3)  # not across the inadmissible point
+        self.assertTrue(interval["crossings"][0]["verified"])
+        self.assertFalse(interval["verified"])
+        ident = {**self.IDENT, "J": [[0.4, 0.1, 0.2], [0.1, 0.4, -0.1], [0.3, 0.2, 0.3], [0.45, 0.05, 0.1]]}
+        ident["practical_rank"] = 3
+        judged = onp.judge_statistics({"declared_sd": interval, "residual_sd": None}, best, ident, onp.NU_RESOLVED, 10,
+                                      0.002)
+        self.assertFalse(judged["declared_sd"]["justified"])
+        self.assertTrue(any("inadmissible region" in why for why in judged["declared_sd"]["not_justified_because"]))
+
+    def test_an_interval_end_that_is_not_a_crossing_is_not_verified(self):
+        points = self.points()
+        best = {**_synthetic(0.3, self.quadratic(0.3)), "boundary": []}
+        limit = best["cost"] + 0.002 ** 2 * 3.841
+        refit = lambda nu, _hint: self.quadratic(nu) + 1.0  # noqa: E731  # disagrees with the profile
+        interval = onp._interval(points, limit, refit, best)
+        self.assertFalse(any(c["verified"] for c in interval["crossings"]))
+        self.assertFalse(interval["verified"])
+
+    def test_the_diagnostic_range_holds_admissible_points_only_and_names_the_rest(self):
+        points = self.points(bad=(0.45, 0.5))
+        level = 0.02
+        span = onp.diagnostic_range(points, level)
+        self.assertEqual(span["kind"], onp.DIAGNOSTIC_KIND)
+        self.assertEqual(span["inadmissible_nu12"], [[0.45, 0.5]])
+        self.assertTrue(span["meets_inadmissible"])
+        self.assertFalse(span["contiguous"])  # it continues beyond the inadmissible region
+        within = [p["nu"] for p in points if p["admissible"] and p["fit_rms_ln"] <= level]
+        self.assertEqual(span["nu12"], [min(within), max(within)])
+
+    def test_minima_of_inadmissible_regions_are_listed_apart_and_never_chosen(self):
+        points = self.points()
+        best = {**_synthetic(0.3, 1.0e-8), "boundary": []}
+        far = {**_synthetic(-0.6, 9.0e-3, admissible=False), "boundary": []}  # 3 % RMS: outside the level
+        near = {**_synthetic(-0.4, 1.0e-6, admissible=False), "boundary": []}  # within the level
+        resolved = onp.resolution([best], [far], points, self.IDENT, self.CONVERGED)
+        self.assertEqual(resolved["verdict"], onp.NU_RESOLVED, resolved["reasons"])
+        self.assertTrue(any("listed apart" in note for note in resolved["notes"]))
+        hidden = onp.resolution([best], [near, far], points, self.IDENT, self.CONVERGED)
+        self.assertEqual(hidden["verdict"], onp.NU_NOT_RESOLVED)
+        self.assertTrue(any("inadmissible regions" in reason for reason in hidden["reasons"]))
+        self.assertEqual(len(hidden["inadmissible_within_level"]), 1)
+        self.assertEqual(hidden["competing"], [])  # not a competing hypothesis either
+
+    def test_a_minimum_at_the_edge_of_an_inadmissible_region_or_none_at_all_is_not_resolved(self):
+        points = self.points()
+        edge = {**_synthetic(0.3, 1.0e-8), "boundary": [], "next_to_inadmissible": True}
+        resolved = onp.resolution([edge], [], points, self.IDENT, self.CONVERGED)
+        self.assertEqual(resolved["verdict"], onp.NU_NOT_RESOLVED)
+        self.assertTrue(any("edge of an inadmissible region" in reason for reason in resolved["reasons"]))
+        nothing = {**_synthetic(0.3, 1.0e-8, admissible=False), "boundary": [], "next_to_inadmissible": True}
+        resolved = onp.resolution([], [nothing], points, self.IDENT, self.CONVERGED)
+        self.assertEqual(resolved["verdict"], onp.NU_NOT_RESOLVED)
+        self.assertTrue(any("No admissible minimum" in reason for reason in resolved["reasons"]))
+
 
 class NoisyObservationTests(unittest.TestCase):
     """0.3 % noise on ln f (a typical draw), the same SD declared: the statistical intervals cover the true nu12 and
@@ -283,6 +500,21 @@ class NoisyObservationTests(unittest.TestCase):
         self.assertAlmostEqual(combined["nu12"]["sd_frequencies"],
                                self.block["statistics"]["declared_sd"]["linearized_sd"]["nu12"], places=12)
 
+    def test_a_coarse_and_the_default_grid_give_the_same_result(self):
+        coarse = run(self.plate, observations(self.plate, 0.3, by_rank(10, 2), noise=0.003, seed=5),
+                     frequency_sd_ln=0.003, **COARSE)
+        fine = self.block
+        self.assertAlmostEqual(coarse["search"]["nu12"]["actual_step"], 0.05, places=12)
+        self.assertLess(fine["search"]["nu12"]["actual_step"], coarse["search"]["nu12"]["actual_step"])
+        self.assertAlmostEqual(coarse["best"]["nu"], fine["best"]["nu"], delta=1.0e-4)
+        self.assertAlmostEqual(coarse["best"]["E"] / fine["best"]["E"], 1.0, delta=1.0e-5)
+        self.assertAlmostEqual(coarse["best"]["G12"] / fine["best"]["G12"], 1.0, delta=1.0e-5)
+        self.assertEqual(coarse["nu_resolution"]["verdict"], fine["nu_resolution"]["verdict"])
+        for k in (0, 1):  # interval ends are roots of the refitted profile: they do not depend on the grid
+            self.assertAlmostEqual(coarse["statistics"]["declared_sd"]["interval"]["nu12"][k],
+                                   fine["statistics"]["declared_sd"]["interval"]["nu12"][k], delta=2.0e-4)
+        self.assertTrue(coarse["statistics"]["declared_sd"]["interval"]["verified"])
+
 
 class WeakSensitivityTests(unittest.TestCase):
     """A 400 x 50 mm strip with its six lowest modes: the modes react to nu12 almost as to E and G12. Refused."""
@@ -303,6 +535,20 @@ class WeakSensitivityTests(unittest.TestCase):
         for kind in ("declared_sd", "residual_sd"):
             part = self.block["statistics"][kind]
             self.assertFalse(part is not None and part.get("justified"), kind)
+
+    def test_the_refined_minimum_follows_the_narrow_valley_and_does_not_depend_on_the_grid(self):
+        # D66 is fixed far better than the grid spacing of G12/E: a grid minimum lies where the valley passes a node,
+        # and its refinement is centred again until it settles inside its bracket
+        best = self.block["best"]
+        self.assertTrue(best["refinement"]["settled"])
+        self.assertAlmostEqual(best["nu"], 0.3, delta=0.01)
+        self.assertLess(best["fit_rms_ln"], 1.0e-4)
+        coarse = run(self.plate, observations(self.plate, 0.3, by_rank(6, 1)), reference_nu=0.3, reference_ratio=0.08,
+                     **COARSE)
+        self.assertAlmostEqual(coarse["best"]["nu"], best["nu"], delta=1.0e-4)
+        for block in (coarse, self.block):  # a point of a flat valley that does not settle is marked so
+            for item in block["minima"][1:]:
+                self.assertIn("settled", item["refinement"])
 
     def test_the_bending_stiffness_ranges_are_still_reported(self):
         span = self.block["nu_resolution"]["diagnostic_range"]
@@ -351,6 +597,52 @@ class BoundaryMinimumTests(unittest.TestCase):
         for name in ("length", "width"):  # an estimate held at a bound shows no sensitivity: none is given
             self.assertEqual(rows[name]["status"], "NOT_ASSESSED")
             self.assertIn("end of the range", rows[name]["reason"])
+
+    def test_the_upper_end_is_searched_with_a_spacing_that_does_not_divide_the_range(self):
+        # 0.07 does not divide 1.9: a grid stepped from -0.95 would end at 0.93 and miss the end the data point to
+        block = run(self.plate, observations(self.plate, 0.97, by_rank(10, 2)), reference_nu=0.94, reference_ratio=0.08,
+                    nu_step=0.07, ln_ratio_step=0.15, tracking_check=False)
+        search = block["search"]["nu12"]
+        self.assertEqual(search["searched"], [onp.NU_LOW, onp.NU_HIGH])
+        self.assertLess(search["actual_step"], 0.07)
+        self.assertEqual(block["best"]["nu"], onp.NU_HIGH)
+        self.assertIn("NU12_UPPER", block["best"]["boundary"])
+        self.assertEqual(block["nu_resolution"]["verdict"], onp.NU_NOT_RESOLVED)
+        self.assertIsNone(block["tracking"]["second_path"])
+
+
+class NarrowIntervalTests(unittest.TestCase):
+    """An off-grid nu12 (0.3125 between the coarse nodes 0.30 and 0.35) and a small declared SD: the 95 % interval is
+    much narrower than the grid spacing and holds no grid node."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.plate = plate()
+        cls.block = run(cls.plate, observations(cls.plate, 0.3125, by_rank(10, 2)), frequency_sd_ln=0.0002, **COARSE)
+
+    def test_the_interval_is_built_around_the_refined_minimum_and_its_ends_are_verified(self):
+        declared = self.block["statistics"]["declared_sd"]
+        interval = declared["interval"]
+        low, high = interval["nu12"]
+        self.assertTrue(declared["justified"], declared["not_justified_because"])
+        self.assertTrue(interval["verified"])
+        self.assertTrue(interval["contains_refined_minimum"])
+        self.assertLess(low, 0.3125)
+        self.assertGreater(high, 0.3125)
+        self.assertLess(high - low, 0.1 * self.block["search"]["nu12"]["actual_step"])
+        self.assertEqual([p["nu"] for p in self.block["profile"] if low <= p["nu"] <= high], [])  # no grid node inside
+        for crossing in interval["crossings"]:
+            self.assertTrue(crossing["verified"], crossing)
+            self.assertAlmostEqual(crossing["bracket"][0], self.block["best"]["nu"], places=12)  # from the minimum
+            self.assertLessEqual(crossing["g_inside"], 0.0)
+            self.assertGreater(crossing["g_outside"], 0.0)
+            self.assertTrue(all(value <= 0.0 for value in crossing["interior"]))
+        half = (high - low) / 2.0
+        self.assertAlmostEqual(half / (1.96 * declared["linearized_sd"]["nu12"]), 1.0, delta=0.05)
+
+    def test_the_grid_points_alone_would_give_no_interval(self):
+        limit = self.block["statistics"]["declared_sd"]["interval"]["limit_cost"]
+        self.assertIsNone(onp._interval(self.block["profile"], limit)["nu12"])  # the former construction
 
 
 class CorrespondenceTests(unittest.TestCase):
@@ -410,6 +702,124 @@ class HoldoutAndPriorTests(unittest.TestCase):
         compared = other["bounds"]["prior"]
         self.assertEqual(compared["kind"], "MATERIAL_SPECIFIC_PRIOR_NOT_USED_IN_THE_ESTIMATE")
         self.assertFalse(compared["best_inside"])  # the data disagree with this prior; the prior does not win
+
+
+class PersistenceTests(unittest.TestCase):
+    """Save and reopen: strict JSON, the same block, and every verdict computed again from the saved facts (coarse grid,
+    noisy data, declared SDs and a prior so that every part is present)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.plate = plate()
+        cls.block = run(cls.plate, observations(cls.plate, 0.3, by_rank(10, 2), noise=0.003, seed=5),
+                        frequency_sd_ln=0.003, input_sd={"length": 0.001, "thickness": 0.01},
+                        nu_prior=(0.1, 0.4, "test prior"), **COARSE)
+        cls.text = json.dumps(onp.export_document(cls.block), allow_nan=False)
+
+    def reopen(self, change=None) -> dict:
+        document = json.loads(self.text)
+        if change is not None:
+            change(document[onp.EXPORT_KEY])
+        return onp.block_from_export(document)
+
+    def refused(self, change, text: str = ""):
+        with self.assertRaises(rft.TuningRefused) as caught:
+            self.reopen(change)
+        self.assertIn(text, str(caught.exception))
+
+    def test_save_and_reopen_give_the_same_block(self):
+        self.assertEqual(self.block["nu_resolution"]["verdict"], onp.NU_RESOLVED)
+        self.assertEqual(self.reopen(), self.block)
+        self.assertNotIn("NaN", self.text)
+        self.assertNotIn("Infinity", self.text)
+
+    def test_saved_verdicts_are_not_read_but_computed_again(self):
+        def forge(saved):
+            saved["nu_resolution"] = {"verdict": onp.NU_RESOLVED, "reasons": [], "notes": [], "competing": []}
+            saved["statistics"]["declared_sd"]["justified"] = True
+            saved["presentation"]["kind"] = "CONDITIONAL_RESEARCH_ESTIMATE"
+            saved["convergence"]["status"] = "CONVERGED"
+            saved["engineering_constants"]["best"]["nu12"] = 0.25
+        self.assertEqual(self.reopen(forge), self.block)
+
+        def unresolved(saved):  # a competing minimum saved as evidence makes the reopened verdict NOT_RESOLVED
+            rival = copy.deepcopy(saved["minima"][0])
+            rival["nu"], rival["grid_node"] = -0.2, [15, 30]
+            rival.update(onp.bending(rival["E"], rival["G12"], -0.2, self.plate.thickness_mm))
+            factor = 1.0 + 1.0e-6
+            rival["residual"] = {r: v * factor for r, v in rival["residual"].items()}
+            rival["cost"] *= factor * factor
+            rival["fit_rms_ln"] *= factor
+            if rival["holdout_rms_ln"] is not None:
+                rival["holdout_rms_ln"] *= factor
+            saved["minima"].insert(1, rival)
+        reopened = self.reopen(unresolved)
+        self.assertEqual(reopened["nu_resolution"]["verdict"], onp.NU_NOT_RESOLVED)
+        self.assertIsNone(reopened["engineering_constants"]["best"])
+
+    def test_tampered_or_damaged_records_are_refused(self):
+        self.assertGreater(len(self.block["minima"]), 1)
+
+        def changed_cost(saved):
+            saved["profile"][10]["cost"] *= 0.5
+
+        def moved_best(saved):
+            saved["best"]["nu"] += 0.01
+
+        def moved_stiffness(saved):
+            saved["minima"][0]["D66"] *= 1.01
+
+        def lost_but_admissible(saved):
+            point = min(saved["profile"], key=lambda p: abs(p["nu"] - 0.3))
+            self.assertTrue(point["admissible"])
+            point["lost_fit_records"] = [1]
+            point["lost_branches"] = [1]
+
+        def other_sd(saved):
+            saved["request"]["frequency_sd_ln"] = 0.004
+
+        def interval_outside(saved):
+            saved["interval_evidence"]["declared_sd"]["nu12"][1] = 0.99
+
+        def not_a_number(saved):
+            saved["profile"][3]["E"] = float("nan")
+
+        def unknown_field(saved):
+            saved["comment"] = "edited by hand"
+
+        def missing_field(saved):
+            del saved["jacobian"]
+
+        def other_grid(saved):
+            saved["search"]["nu12"]["searched"] = [-0.9, 0.95]
+
+        def exact_row(saved):
+            saved["sensitivity_rows"][0]["values"]["ln_E"] = -2.0
+
+        def unsorted(saved):
+            saved["minima"].reverse()
+
+        def bad_request(saved):
+            saved["request"]["reference_nu"] = 1.5
+
+        def unassessed_number(saved):
+            saved["sensitivity_rows"][3] = {"input": "width", "method": "numerical", "status": "NOT_ASSESSED",
+                                            "values": {"nu12": 0.1}, "reason": "x"}
+
+        for change, text in ((changed_cost, "cost"), (moved_best, ""), (moved_stiffness, "D66"),
+                             (lost_but_admissible, "inadmissibility"), (other_sd, "level"),
+                             (interval_outside, "searched range"), (not_a_number, "not finite"),
+                             (unknown_field, "unknown fields"), (missing_field, "incomplete"), (other_grid, "grid"),
+                             (exact_row, "exact"), (unsorted, ""), (bad_request, "request"),
+                             (unassessed_number, "width")):
+            with self.subTest(change.__name__):
+                self.refused(change, text)
+
+    def test_a_file_of_another_kind_or_version_is_refused(self):
+        for document in ({}, {"schema": "orthotropic-nu-profile/1", "label": onp.LABEL},
+                         {**json.loads(self.text), "extra": 1}):
+            with self.assertRaises(rft.TuningRefused):
+                onp.block_from_export(document)
 
 
 class RefusalTests(unittest.TestCase):
