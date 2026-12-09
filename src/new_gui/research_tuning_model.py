@@ -27,6 +27,7 @@ from new_gui import analyze_model as am
 from new_gui import preview_model as pm
 from new_gui.workspace_state import EXPERIMENTAL, FE
 from services import beam_analytical_estimation as bae
+from services import orthotropic_nu_profile as onp
 from services import modal_data_viewer as viewer
 from services import registered_ritz_estimation as rre
 from services import registered_ritz_uncertainty as rru
@@ -3518,7 +3519,8 @@ WORKFLOW_ORTHOTROPIC, WORKFLOW_ISOTROPIC, WORKFLOW_BEAM, WORKFLOW_FE = ("ORTHOTR
 WORKFLOW_CHOICES = ((WORKFLOW_ORTHOTROPIC, "Orthotropic plate"), (WORKFLOW_ISOTROPIC, "Isotropic plate"),
                     (WORKFLOW_BEAM, "Cantilever beam"), (WORKFLOW_FE, "FE model (Abaqus)"))
 WORKFLOW_TEXT = {
-    WORKFLOW_ORTHOTROPIC: "Free rectangular plate with measured modes: D11, D22, D66 and conditional Ex, Ey, Gxy. No FE model.",
+    WORKFLOW_ORTHOTROPIC: ("Free rectangular plate with measured modes: D11, D22, D66 and conditional Ex, Ey, Gxy; with "
+                           "E1 = E2, nu12 can be estimated too. No FE model."),
     WORKFLOW_ISOTROPIC: "Free rectangular plate with measured modes: E and, when the records resolve it, nu. No FE model.",
     WORKFLOW_BEAM: "Clamped-free beam with measured bending modes: EI / mu; EI, E and density from the entered mass and "
                    "geometry. Analytical, no FE model.",
@@ -3791,3 +3793,544 @@ def quick_observations(records, rows: dict) -> tuple:
     observations = rft.observations_by_rank(records, holdout=holdout, excluded=excluded, declared=declared)
     rft.validate_correspondence(observations)
     return observations
+
+
+# ================================================================================================ MATERIAL-ESTIMATION-NU-GUI-01
+# The third estimation form of the orthotropic plate: E1 = E2, G12 and an estimated nu12, by the research service
+# ``orthotropic_nu_profile`` (its own profile, its own persistence). Nothing is solved, paired or chosen here: the rows
+# below render the service's block, and the saved file is the service's strict document inside a small envelope that
+# keeps the identity of the experimental file.
+
+NU_FORM = "E1=E2, G12, nu12 estimated"  # the third item of "Fitted inputs"; the first two are rft.TIED and rft.FREE
+FORMS = (rft.TIED, rft.FREE, NU_FORM)
+NU_REFERENCE_NU = 0.3  # numerical: where the fixed ranks name the Ritz modes; not a material value, not a start
+NU_REFERENCE_RATIO = 0.1  # numerical G12 / E of that point: the geometric middle of the searched 0.001 to 10
+NU_GRID_OPTIONS: dict = {}  # empty: the service's own grid; the page tests make it coarser (a test seam, no setting)
+NU_GUI_SCHEMA = "material-estimation-nu-gui/1"
+NU_FILTER = "Orthotropic nu12 estimation (*.json)"
+NU_TITLE = "3. Result: E1 = E2, G12 and an estimated nu12"
+NU_INTRO = ("Estimated from the FIT frequencies of a free orthotropic plate with E1 = E2 along the plate edges: the "
+            "bending stiffnesses D11 = D22, D12, D66 and, when the FIT records resolve it, nu12 with E1 = E2 and G12. "
+            "nu12 is searched over its whole numerical range; no nu12 is entered or assumed.")
+NU_FORM_NOTE = ("nu12 is estimated in this form: the nu12 of the plate form is not used and is not saved. The shape "
+                "review stays optional; no measured shape enters the estimate.")
+NU_REFERENCE_CAPTION = "Reference nu12 (branch tracking only)"
+NU_RATIO_CAPTION = "Reference G12 / E (branch tracking only)"
+NU_SD_CAPTION = "Declared SD of ln f (optional)"
+NU_REFERENCE_TEXT = (
+    "Branch-tracking reference, not material values. The ranks of section 2 name the Ritz modes AT THIS POINT (nu12, "
+    "G12 / E); each mode is then followed by its Ritz shape over the whole searched range, so the reference is neither "
+    "the result nor a starting guess. Choose a point where the frequency order of the Ritz modes is the order you "
+    f"assigned. Defaults: nu12 {NU_REFERENCE_NU:g} (the reference nu of the isotropic route) and G12 / E "
+    f"{NU_REFERENCE_RATIO:g} (the geometric middle of the searched 0.001 to 10). A point near an end of the range leaves "
+    "most of the plane unfollowable (inadmissible). Declared SD of ln f: the standard uncertainty of each measured ln f "
+    "(for example 0.002), for a conditional statistical interval; empty: the interval from the FIT residuals only.")
+NU_PRESENTATION_TEXT = {"CONDITIONAL_RESEARCH_ESTIMATE": "CONDITIONAL RESEARCH ESTIMATE (nu12 resolved)",
+                        "DIAGNOSTIC_ONLY": "DIAGNOSTIC ONLY: no engineering constant is released"}
+NU_QUANTITY_HEADERS = ("Quantity", "Value", "Category", "Diagnostic range (not a confidence interval)",
+                       "Conditional 95 % interval")
+NU_FREQUENCY_HEADERS = ("EXP record", "Role", "Ritz rank at the reference", "Rank at the estimate", "EXP (Hz)",
+                        "Model (Hz)", "Error (model / EXP - 1)", "Branch")
+NU_MINIMA_HEADERS = ("Minimum", "nu12", "G12 / E", "E1 = E2 (MPa)", "G12 (MPa)", "FIT RMS (ln f)", "HOLDOUT RMS (ln f)",
+                     "Status")
+NU_REJECTED_HEADERS = ("Rejected candidate", "nu12", "G12 / E", "FIT RMS (ln f)", "Why it is not evidence")
+NU_INTERVAL_HEADERS = ("Kind", "Method", "nu12", "Status")
+NU_SENSITIVITY_HEADERS = ("Input", "How", "Status", "d nu12 / d ln input", "d ln E / d ln input",
+                          "d ln G12 / d ln input", "d ln D11 / d ln input", "d ln D66 / d ln input")
+NU_INFLUENCE_HEADERS = ("FIT record", "d ln E / d ln f", "d ln G12 / d ln f", "d nu12 / d ln f")
+NU_TRACKING_HEADERS = ("Branch tracking", "Value")
+NU_POLICY_HEADERS = ("Numerical policy", "Value", "Status")
+NU_KIND_HEADERS = ("What it is", "Kind", "Values")
+NU_STATEMENT_HEADERS = ("Statement", "Value")
+
+
+def nu_plate(texts: dict, categories: dict, choices: dict) -> tuple:
+    """(plate or None, problems) of the standalone plate form for the estimated-nu12 form. Its nu12 is not an input
+    here: a neutral number stands in its place for the form's own checks; the service neither reads nor saves it."""
+    texts = {**texts, "nu12": "0"}
+    categories = {**categories, "nu12": rre.DECLARED}
+    return parse_plate(texts, categories, choices, standalone=True)
+
+
+def nu_references(nu_text: str, ratio_text: str, sd_text: str) -> tuple:
+    """({reference_nu, reference_ratio, frequency_sd_ln} or None, problems) of the advanced settings. Nothing is
+    defaulted here; the fields start with the documented defaults."""
+    problems = []
+    nu = _number(nu_text, NU_REFERENCE_CAPTION, problems)
+    ratio = _number(ratio_text, NU_RATIO_CAPTION, problems)
+    sd = None
+    if str(sd_text).strip():
+        sd = _number(sd_text, "Declared SD of ln f", problems)
+        if not problems and not 0.0 < sd < 0.5:
+            problems.append("The declared SD of ln f must be above 0 and below 0.5.")
+    return ({"reference_nu": nu, "reference_ratio": ratio, "frequency_sd_ln": sd} if not problems else None), problems
+
+
+def nu_request(plate: rre.Plate, observations, references: dict, degree: int) -> onp.ProfileRequest:
+    return onp.ProfileRequest(plate, tuple(observations), references["reference_nu"], references["reference_ratio"],
+                              degree=degree, frequency_sd_ln=references["frequency_sd_ln"], **NU_GRID_OPTIONS)
+
+
+def nu_source(pset: spe.PlateModalSet) -> dict:
+    """The identity of the experimental file that is saved with a result (as read; never re-read when opened)."""
+    s = pset.source
+    return {"experimental_file": str(s.get("experimental_file", "")),
+            "experimental_path": str(s.get("experimental_path", "")),
+            "experimental_sha256": str(s.get("experimental_sha256", "")),
+            "experimental_size": int(s.get("experimental_size", 0) or 0),
+            "modal_set_title": str(s.get("modal_set_title", "")),
+            "other_fitted_sets": [str(title) for title in s.get("other_fitted_sets", [])],
+            "records": [[int(record), float(hz)] for record, hz in pset.records]}
+
+
+def run_nu(pset: spe.PlateModalSet, request: onp.ProfileRequest, cancel: threading.Event, progress) -> Optional[dict]:
+    """``orthotropic_nu_profile.run_profile`` once the experimental file is confirmed to be the file that was read."""
+    _standalone_unchanged(pset)
+    return onp.run_profile(request, cancel, progress)
+
+
+def nu_confirmation_text(pset: spe.PlateModalSet, request: onp.ProfileRequest) -> str:
+    plate = request.plate
+    categories = dict(zip(rre.INPUT_NAMES, plate.categories))
+    lowest = min(request.observations, key=lambda o: (o.hz, o.record))
+    nu_grid, ln_grid = onp.grids(request)
+    lines = ["Run ONE research estimation of an orthotropic Kirchhoff-Ritz plate with E1 = E2 and an UNKNOWN nu12?", "",
+             f"Modal file: {pset.source.get('experimental_file', '')}, SHA-256 "
+             f"{str(pset.source.get('experimental_sha256', ''))[:16]}…, {pset.source.get('modal_set_title', '')}",
+             "FE model: none. Material properties: none entered or assumed. E1 = E2 along the plate edges (declared).",
+             f"nu12 is ESTIMATED over {onp.NU_LOW:g} to {onp.NU_HIGH:g} ({len(nu_grid)} grid nodes), G12 / E over "
+             f"{onp.RATIO_LOW:g} to {onp.RATIO_HIGH:g} ({len(ln_grid)} nodes); E follows in closed form at every point.",
+             f"Branch-tracking reference (numerical, not a material value): nu12 {request.reference_nu:g}, G12 / E "
+             f"{request.reference_ratio:g}.",
+             "No unique nu12, E or G12 is reported unless the FIT records resolve nu12. No MAC enters the estimate.", "",
+             "Fixed correspondence (the Ritz mode of this rank at the reference, followed by Ritz shape):"]
+    for o in sorted(request.observations, key=lambda item: item.record):
+        lines.append(f"  record {o.record} ({o.hz:.4f} Hz): {o.role}" + ("" if o.role == rft.EXCLUDED else
+                                                                         f", Ritz rank {o.surrogate_rank}"))
+    lines.append(f"Lowest measured record {lowest.record}: {lowest.role}"
+                 + (" BY YOUR CHOICE (the program does not drop it)." if lowest.role == rft.EXCLUDED else "."))
+    lines += ["Shapes: not compared; the ranks are an UNVERIFIED frequency-rank hypothesis.", "",
+              f"Fixed inputs: length {plate.length_mm:g} mm ({categories['length']}), width {plate.width_mm:g} mm "
+              f"({categories['width']}), thickness {plate.thickness_mm:g} mm ({categories['thickness']}), mass "
+              f"{plate.mass_g:g} g ({categories['mass']}).", f"Source of these values: {plate.inputs_source}",
+              f"Ritz basis degree {request.degree}. Declared SD of ln f: "
+              + ("none" if request.frequency_sd_ln is None else f"{request.frequency_sd_ln:g}") + ".",
+              "This takes one to a few minutes; progress is shown and it can be cancelled.", "",
+              "Model assumptions:"] + [f"  - {text}" for text in onp.ASSUMPTIONS]
+    lines += ["", "Research only: a conditional estimate of an ideal plate. It is not a material property, it changes no "
+                  "production status, and this confirmation is not a scientific approval of any value."]
+    return "\n".join(lines)
+
+
+def nu_presentation_text(block: dict) -> str:
+    p = block["presentation"]
+    return (NU_PRESENTATION_TEXT.get(p["kind"], p["kind"]) + ". nu12: " + block["nu_resolution"]["verdict"] + ". "
+            + " ".join(p["reasons"]) + " | " + block["label"])
+
+
+def _released(block: dict) -> bool:
+    return block["presentation"]["kind"] == "CONDITIONAL_RESEARCH_ESTIMATE"
+
+
+def _span(values, form: str) -> str:
+    return "—" if not values else f"{form.format(values[0])} to {form.format(values[1])}"
+
+
+def _justified_interval(block: dict) -> Optional[tuple]:
+    """(low, high, method) of the first statistically justified nu12 interval, or None."""
+    stats = block.get("statistics") or {}
+    for key in ("declared_sd", "residual_sd"):
+        item = stats.get(key)
+        if item and item.get("justified") and (item.get("interval") or {}).get("nu12"):
+            low, high = item["interval"]["nu12"]
+            return low, high, item["method"]
+    return None
+
+
+def nu_quantity_rows(block: dict) -> tuple:
+    """The bending stiffnesses first, then the engineering constants: a number only where the service reports one,
+    with the diagnostic range beside it and a statistical interval only where it is justified."""
+    stiffness = block["bending_stiffness"]["best"]
+    constants = block["engineering_constants"]["best"]
+    rng = block["nu_resolution"].get("diagnostic_range") or {}
+    released = _released(block)
+    bending_kind = "ESTIMATED (conditional)" if released else "DIAGNOSTIC ONLY"
+    rows = []
+    for name, key in (("D11 = D22", "D11"), ("D12", "D12"), ("D66", "D66"), ("H = D12 + 2 D66", "H")):
+        rows.append((f"{name} (N m)", f"{stiffness[key]:.5g}", bending_kind, _span(rng.get(key), "{:.5g}"), "—"))
+    interval = _justified_interval(block)
+    for name, key, form in (("E1 = E2 (MPa)", "E", "{:.0f}"), ("G12 (MPa)", "G12", "{:.0f}"), ("nu12", "nu12", "{:.4f}")):
+        value = None if constants is None else constants["E1 = E2" if key == "E" else key]
+        if value is None:
+            shown, kind = "NOT RESOLVED", "NOT REPORTED: no unique value"
+        else:
+            shown, kind = form.format(value), "CONDITIONAL RESEARCH ESTIMATE" if released else "DIAGNOSTIC ONLY"
+        stat = "—"
+        if key == "nu12":
+            stat = (f"{interval[0]:.4f} to {interval[1]:.4f}" if interval and value is not None
+                    else "not given: not statistically justified")
+        rows.append((name, shown, kind, _span(rng.get(key), form), stat))
+    return tuple(rows)
+
+
+def nu_tiles(block: dict) -> tuple:
+    """((caption, value, category, state), ...): the quantities as the quantity table gives them, then the residuals."""
+    tiles = []
+    for name, value, kind, span, _stat in nu_quantity_rows(block):
+        resolved = value != "NOT RESOLVED"
+        tiles.append((name, value if resolved else f"range {span}", kind if resolved else "NOT RESOLVED, range shown",
+                      PLAIN if resolved and "DIAGNOSTIC" not in kind else WARN))
+    quality = block["fit_quality"]
+    tiles.append(("FIT residual RMS", _rms(quality["fit_rms_ln"]), "ln f, at the best admissible point",
+                  WARN if quality["fit_rms_ln"] > rft.MISFIT_RMS else PLAIN))
+    if quality.get("holdout_rms_ln") is not None:
+        tiles.append(("HOLDOUT residual RMS", _rms(quality["holdout_rms_ln"]), "ln f, not fitted",
+                      WARN if quality.get("holdout_verdict") == rft.HOLDOUT_DISAGREES else PLAIN))
+    return tuple(tiles)
+
+
+def nu_frequency_rows(block: dict) -> tuple:
+    rows = []
+    for r in block["rows"]:
+        if r["role"] == rft.EXCLUDED:
+            rows.append((str(r["record"]), r["role"], "—", "—", f"{r['exp_hz']:.4f}", "—", "—", "not used"))
+            continue
+        rows.append((str(r["record"]), r["role"], str(r["rank"]), str(r["rank_now"]), f"{r['exp_hz']:.4f}",
+                     f"{r['model_hz']:.4f}", f"{math.expm1(r['ln_after']):+.3%}", r["branch"]))
+    return tuple(rows)
+
+
+def nu_frequency_plot_rows(block: dict) -> list:
+    """The rows in the form ``frequency_plot`` draws."""
+    return [{"record": r["record"], "role": r["role"], "rank": r["rank"], "exp_hz": r["exp_hz"], "ritz_hz": r["model_hz"],
+             "ln_after": r["ln_after"]} for r in block["rows"]]
+
+
+def nu_minima_rows(block: dict) -> tuple:
+    competing = {round(m["nu"], 9) for m in block["nu_resolution"].get("competing") or []}
+    rows = []
+    for number, m in enumerate(block["minima"], start=1):
+        status = ["lowest admissible minimum" if number == 1 else
+                  "competing within the diagnostic level" if round(m["nu"], 9) in competing else "higher minimum"]
+        if m.get("boundary"):
+            status.append("at an end of the range: " + ", ".join(map(str, m["boundary"])))
+        if m.get("next_to_inadmissible"):
+            status.append("next to an inadmissible region")
+        if not (m.get("refinement") or {}).get("settled", True):
+            status.append("refinement not settled")
+        rows.append((str(number), f"{m['nu']:.4f}", f"{m['ratio']:.4g}", f"{m['E']:.0f}", f"{m['G12']:.0f}",
+                     _rms(m["fit_rms_ln"]), "—" if m.get("holdout_rms_ln") is None else _rms(m["holdout_rms_ln"]),
+                     "; ".join(status) + ("" if number == 1 else "; not chosen")))
+    return tuple(rows)
+
+
+def nu_rejected_rows(block: dict) -> tuple:
+    """Minima of the grid at points that are not evidence (a FIT branch not followed, or the two tracking paths
+    disagree). They are listed apart and never chosen."""
+    rows = []
+    for number, m in enumerate(block.get("inadmissible_minima") or [], start=1):
+        why = ", ".join(m.get("inadmissible_because") or ())
+        if m.get("lost_fit_records"):
+            why += "; FIT records not followed: " + ", ".join(map(str, m["lost_fit_records"]))
+        rows.append((f"inadmissible minimum {number}", f"{m['nu']:.4f}", f"{m['ratio']:.4g}", _rms(m["fit_rms_ln"]), why))
+    return tuple(rows)
+
+
+def nu_interval_rows(block: dict) -> tuple:
+    """The diagnostic range and the statistical intervals, each on its own row and never merged. A statistical
+    interval that is not justified gives no numbers."""
+    rows = []
+    rng = block["nu_resolution"].get("diagnostic_range")
+    if rng:
+        rows.append(("DIAGNOSTIC RANGE, not a confidence interval",
+                     f"admissible profile points within {rng['level_fit_rms_ln']:.1%} FIT RMS",
+                     _span(rng.get("nu12"), "{:.4f}"),
+                     ("meets an inadmissible region; " if rng.get("meets_inadmissible") else "")
+                     + ("contiguous" if rng.get("contiguous") else "NOT contiguous")))
+    stats = block.get("statistics") or {}
+    for key, caption in (("declared_sd", "with the declared SD"), ("residual_sd", "with the SD of the FIT residuals")):
+        item = stats.get(key)
+        title = f"CONDITIONAL STATISTICAL INTERVAL {caption}"
+        if not item:
+            rows.append((title, "—", "not given", "not made" + (": no SD was declared" if key == "declared_sd" else "")))
+            continue
+        nu12 = (item.get("interval") or {}).get("nu12")
+        if item.get("justified") and nu12:
+            rows.append((title, item["method"], _span(nu12, "{:.4f}"),
+                         f"justified; {stats.get('confidence', 0.95):.0%}, conditional on the model and the correspondence"))
+        else:
+            rows.append((title, item["method"], "not given",
+                         "NOT JUSTIFIED: " + "; ".join(item.get("not_justified_because") or ["no interval"])))
+    return tuple(rows)
+
+
+def nu_sensitivity_rows(block: dict) -> tuple:
+    rows = []
+    for row in block["sensitivity"]["rows"]:
+        values = row.get("values")
+        cells = tuple("—" if values is None else f"{values[q]:+.4g}" for q in ("nu12", "ln_E", "ln_G12", "ln_D11", "ln_D66"))
+        rows.append((row["input"], row["method"], row["status"]) + cells)
+    return tuple(rows)
+
+
+def nu_influence_rows(block: dict) -> tuple:
+    frequency = block["sensitivity"].get("frequency")
+    if not frequency:
+        return ()
+    matrix = frequency["d_parameter_d_ln_f"]
+    return tuple((str(record),) + tuple(f"{matrix[i][column]:+.4g}" for i in range(3))
+                 for column, record in enumerate(frequency["records"]))
+
+
+def nu_tracking_rows(block: dict) -> tuple:
+    t, s, ident = block["tracking"], block["search"], block["identifiability"]
+    condition = ident.get("condition_number")
+    return (("Grid nu12", f"{s['nu12']['searched'][0]:g} to {s['nu12']['searched'][1]:g}, step "
+                          f"{s['nu12']['actual_step']:.4g}, {s['nu12']['nodes']} nodes"),
+            ("Grid G12 / E", f"{s['G12_over_E']['searched'][0]:g} to {s['G12_over_E']['searched'][1]:g}, ln step "
+                             f"{s['ln_G12_over_E']['actual_step']:.4g}, {s['ln_G12_over_E']['nodes']} nodes"),
+            ("Tracking paths", ", ".join(t["paths"])), ("Grid nodes", str(t["nodes"])),
+            ("Inadmissible nodes", f"{t['inadmissible_nodes']} ({t['inadmissible_fraction']:.0%})"),
+            ("Nodes with a FIT branch not followed", str(t["fit_branch_lost_nodes"])),
+            ("Nodes where the two paths disagree", str(t["path_disagreement_nodes"])),
+            ("Degenerate nodes (close-mode clusters)", str(t["degenerate_nodes"])), ("Ritz solves", str(block["solves"])),
+            (f"Convergence (Ritz degree + {onp.CONVERGENCE_DEGREES})", block["convergence"]["status"]
+             + (f": {block['convergence']['reason']}" if block["convergence"].get("reason") else "")),
+            ("Practical rank (ln E, ln G12, nu12)", f"{ident.get('practical_rank')} of 3"
+             + ("" if condition is None else f", condition number {condition:.4g}")),
+            ("Statement", t["statement"]))
+
+
+def nu_policy_rows(block: dict) -> tuple:
+    return tuple((p["name"], ", ".join(map(str, p["value"])) if isinstance(p["value"], list) else str(p["value"]),
+                  p["status"]) for p in block["numerical_policies"])
+
+
+def nu_kind_rows(block: dict) -> tuple:
+    k = block["parameter_kinds"]
+    ref, entered = k["numerical_reference"], k["entered_inputs"]
+    prior = k["material_prior"]["declared"]
+    return (("Branch-tracking reference", ref["kind"], f"nu12 {ref['nu12']:g}, G12 / E {ref['G12_over_E']:g}, Ritz "
+                                                      f"degree {ref['ritz_degree']}"),
+            ("Entered plate", entered["kind"], f"{entered['length_mm']:g} x {entered['width_mm']:g} x "
+                                               f"{entered['thickness_mm']:g} mm, {entered['mass_g']:g} g; source: "
+                                               f"{entered['source']}"),
+            ("Model assumptions", k["model_assumptions"]["kind"], f"{len(k['model_assumptions']['items'])} statements"),
+            ("Material prior", k["material_prior"]["kind"], "none declared" if prior is None else str(prior)),
+            ("Estimated", k["estimated"]["kind"], ", ".join(k["estimated"].get("engineering_constants") or {})
+             or "no engineering constant (nu12 not resolved)"))
+
+
+def nu_statement_rows(block: dict) -> tuple:
+    resolution = block["nu_resolution"]
+    rows = [("Presentation", block["presentation"]["kind"]), ("nu12", resolution["verdict"])]
+    rows += [("Why nu12 is not resolved", reason) for reason in resolution.get("reasons") or []]
+    rows += [("Note", note) for note in resolution.get("notes") or []]
+    rows += [("Spectral fit", block["fit_quality"]["statement"]), ("Correspondence", block["correspondence"]["statement"]),
+             ("Statistics", block["statistics"]["statement"]), ("Physical validity", block["validity"])]
+    rows += [("Assumption", text) for text in block["assumptions"]]
+    return tuple(rows)
+
+
+def nu_counts_text(block: dict) -> str:
+    """One line on the Results tab: what else the profile holds (its tables are on Diagnostics)."""
+    competing = len(block["nu_resolution"].get("competing") or [])
+    rejected = len(block.get("inadmissible_minima") or [])
+    return (f"Minima: {len(block['minima'])} admissible ({competing} competing within the diagnostic level, none "
+            f"chosen); {rejected} rejected at inadmissible points (not evidence). Inadmissible grid nodes: "
+            f"{block['tracking']['inadmissible_fraction']:.0%}.")
+
+
+def nu_profile_plot(block: dict, width: int = 900, height: int = 340, scale: float = 1.0) -> Optional[bytes]:
+    """FIT and HOLDOUT residual RMS over nu12 at the admissible profile points; inadmissible stretches are shaded and
+    break the line; admissible minima are numbered, rejected ones crossed. A drawing of the saved profile."""
+    points = block["profile"]
+    if len(points) < 2:
+        return None
+    figure = Figure(figsize=(width / DPI, height / DPI), dpi=DPI * scale, layout="constrained", facecolor="#ffffff")
+    axis = figure.add_subplot(111)
+    nu = [p["nu"] for p in points]
+    axis.plot(nu, [100.0 * p["fit_rms_ln"] if p["admissible"] else float("nan") for p in points], color="#2563eb",
+              linewidth=2.0, label="FIT (admissible points)")
+    if any(p.get("holdout_rms_ln") is not None for p in points):
+        axis.plot(nu, [100.0 * p["holdout_rms_ln"] if p["admissible"] and p.get("holdout_rms_ln") is not None
+                       else float("nan") for p in points], color="#9aa5b1", linewidth=2.0, label="HOLDOUT (not fitted)")
+    half = (nu[-1] - nu[0]) / max(len(nu) - 1, 1) / 2.0
+    shaded = False
+    for p in points:
+        if not p["admissible"]:
+            axis.axvspan(p["nu"] - half, p["nu"] + half, color="#e4e7eb", linewidth=0,
+                         label=None if shaded else "inadmissible: branch not followed")
+            shaded = True
+    axis.axhline(100.0 * rft.MISFIT_RMS, color="#3e4c59", linewidth=1.0, linestyle="--")
+    axis.annotate("diagnostic level", (nu[0], 100.0 * rft.MISFIT_RMS), xytext=(4, 4), textcoords="offset points",
+                  fontsize=9, color="#52606d")
+    for number, m in enumerate(block["minima"], start=1):
+        axis.plot([m["nu"]], [100.0 * m["fit_rms_ln"]], marker="o", markersize=8,
+                  color="#1f2933" if number == 1 else "#ffffff", markeredgecolor="#1f2933", linestyle="none")
+        axis.annotate(f"{number}", (m["nu"], 100.0 * m["fit_rms_ln"]), xytext=(0, 9), textcoords="offset points",
+                      ha="center", fontsize=9, color="#3e4c59")
+    for m in block.get("inadmissible_minima") or []:
+        axis.plot([m["nu"]], [100.0 * m["fit_rms_ln"]], marker="x", markersize=8, color="#7b8794", linestyle="none")
+    axis.set_xlabel("nu12 (the whole searched range)", fontsize=10, color="#52606d")
+    axis.set_ylabel("Residual RMS, % (ln f)", fontsize=10, color="#52606d")
+    axis.set_title("Profile over nu12 (minima numbered, rejected ones crossed)", fontsize=11, loc="left",
+                   color="#3e4c59")
+    axis.set_ylim(bottom=0.0)
+    axis.grid(True, axis="y", color="#e4e7eb")
+    axis.set_axisbelow(True)
+    for side in ("top", "right"):
+        axis.spines[side].set_visible(False)
+    axis.legend(fontsize=9, frameon=False)
+    FigureCanvasAgg(figure)
+    out = io.BytesIO()
+    figure.savefig(out, format="png", dpi=figure.dpi)
+    return out.getvalue()
+
+
+def nu_summary_text(block: dict, source: dict, saved_from: str = "") -> str:
+    """The readable record of an estimated-nu12 result. A rendering of the block; nothing is calculated for it."""
+    plate, request = block["plate"], block["request"]
+    lines = ["RESEARCH SUMMARY - orthotropic plate, E1 = E2, G12 and an estimated nu12 (Kirchhoff-Ritz)", "=" * 78,
+             block["label"], ""]
+    if saved_from:
+        lines += [f"Rendered from the saved file {saved_from}. Its profile is shown as saved; the resolution of nu12, the "
+                  "reported quantities and every verdict were computed again from it. No calculation was run.", ""]
+    lines += [f"Modal file: {source['experimental_file']}, SHA-256 {source['experimental_sha256']}, "
+              f"{source['experimental_size']} bytes; modal set {source['modal_set_title']}.",
+              f"Entered plate: {plate['length_mm']:g} x {plate['width_mm']:g} x {plate['thickness_mm']:g} mm, mass "
+              f"{plate['mass_g']:g} g; source: {plate['inputs_source']}.",
+              f"Branch-tracking reference (numerical, not a material value): nu12 {request['reference_nu']:g}, G12 / E "
+              f"{request['reference_ratio']:g}; Ritz degree {request['degree']}; declared SD of ln f: "
+              + ("none" if request["frequency_sd_ln"] is None else f"{request['frequency_sd_ln']:g}") + ".",
+              "Status: " + nu_presentation_text(block), nu_counts_text(block), ""]
+    sections = [("Quantities", NU_QUANTITY_HEADERS, nu_quantity_rows(block)),
+                ("Frequencies: FIT and HOLDOUT", NU_FREQUENCY_HEADERS, nu_frequency_rows(block)),
+                ("Ranges and intervals (kept apart)", NU_INTERVAL_HEADERS, nu_interval_rows(block)),
+                ("Admissible minima of the profile (none chosen beyond the lowest)", NU_MINIMA_HEADERS,
+                 nu_minima_rows(block)),
+                ("Rejected candidates at inadmissible points (not evidence)", NU_REJECTED_HEADERS, nu_rejected_rows(block)),
+                ("Input sensitivity at the best point", NU_SENSITIVITY_HEADERS, nu_sensitivity_rows(block)),
+                ("Frequency influence d p / d ln f (linearized)", NU_INFLUENCE_HEADERS, nu_influence_rows(block)),
+                ("Branch tracking and convergence", NU_TRACKING_HEADERS, nu_tracking_rows(block)),
+                ("What each number is", NU_KIND_HEADERS, nu_kind_rows(block)),
+                ("Numerical policies (provisional research policies, not accepted thresholds)", NU_POLICY_HEADERS,
+                 nu_policy_rows(block)),
+                ("Statements", NU_STATEMENT_HEADERS, nu_statement_rows(block))]
+    for title, headers, rows in sections:
+        lines += [title, "-" * len(title)] + (_text_table(headers, rows) if rows else ["(none)"]) + [""]
+    lines += ["This summary is a research record. It releases no material property and changes no production status."]
+    return "\n".join(lines) + "\n"
+
+
+_SOURCE_KEYS = {"experimental_file", "experimental_path", "experimental_sha256", "experimental_size", "modal_set_title",
+                "other_fitted_sets", "records"}
+
+
+def nu_export_document(block: dict, source: dict) -> dict:
+    """The service's own strict document, unchanged, with the identity of the experimental file beside it."""
+    document = {"schema": NU_GUI_SCHEMA, "label": onp.LABEL, "source": dict(source), "profile": onp.export_document(block)}
+    json.dumps(document, allow_nan=False)
+    return document
+
+
+def is_nu_export(path) -> bool:
+    try:
+        return rft.read_export(path).get("schema") == NU_GUI_SCHEMA
+    except rft.TuningRefused:
+        return False
+
+
+def _source_problems(source, block: dict) -> list:
+    """What is wrong with the saved source part, against itself and against the saved observations."""
+    if not isinstance(source, dict) or set(source) != _SOURCE_KEYS:
+        return ["the source part does not have the expected fields"]
+    problems = []
+    sha = source["experimental_sha256"]
+    if not (isinstance(sha, str) and len(sha) == 64 and all(c in "0123456789abcdef" for c in sha)):
+        problems.append("the SHA-256 of the experimental file is not a SHA-256")
+    if (not all(isinstance(source[k], str) for k in ("experimental_file", "experimental_path", "modal_set_title"))
+            or not isinstance(source["experimental_size"], int) or isinstance(source["experimental_size"], bool)
+            or not isinstance(source["other_fitted_sets"], list)):
+        problems.append("the source part is damaged")
+    records = source["records"]
+    if not (isinstance(records, list) and records and all(
+            isinstance(r, list) and len(r) == 2 and isinstance(r[0], int) and not isinstance(r[0], bool)
+            and isinstance(r[1], float) and math.isfinite(r[1]) and r[1] > 0.0 for r in records)):
+        return problems + ["the records of the experimental file are damaged"]
+    read = {r[0]: r[1] for r in records}
+    used = {a[0]: a[3] for a in block["assignments"]}
+    if len(read) != len(records) or read != used:
+        problems.append("the observations are not the records of the saved experimental file")
+    return problems
+
+
+def write_nu(block: dict, source: dict, path) -> tuple:
+    path = Path(path)
+    rft.write_export(nu_export_document(block, source), path)
+    text = path.with_suffix(".txt")
+    text.write_text(nu_summary_text(block, source), encoding="utf-8")
+    return path, text
+
+
+def open_nu(path) -> tuple:
+    """(block, source) of a saved estimated-nu12 result. The envelope is checked; the service checks its own document
+    and computes every verdict again; the source is checked against the saved observations; the result is test-rendered.
+    Nothing is solved and no file named in it is read."""
+    document = rft.read_export(path)
+    if document.get("schema") != NU_GUI_SCHEMA or document.get("label") != onp.LABEL:
+        raise rft.TuningRefused("The file is not an estimated-nu12 result of this version; it is not opened.")
+    if set(document) != {"schema", "label", "source", "profile"}:
+        raise rft.TuningRefused("The file has unexpected or missing parts; it is not opened.")
+    block = onp.block_from_export(document["profile"])
+    problems = _source_problems(document["source"], block)
+    if problems:
+        raise rft.TuningRefused("The file is damaged: " + "; ".join(problems) + "; it is not opened.")
+    source = document["source"]
+    try:
+        nu_summary_text(block, source), nu_profile_plot(block, 400, 200)
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError) as error:
+        raise rft.TuningRefused(f"The file is damaged and cannot be shown ({type(error).__name__}: {error}).") from None
+    return block, source
+
+
+# Rejected numerical candidates of the two fixed-nu12 forms: when the optimizer status or the presentation gives no
+# estimate, the minima the starts reached are listed for diagnosis, with the search bounds and the reasons. They are
+# never shown as engineering constants, none is chosen, and nothing is computed for them.
+
+REJECTED_STATUSES = (rft.AT_BOUND, rft.STARTS_DISAGREE)
+REJECTED_TITLE = "Numerical candidates that were NOT accepted (diagnostic only; not engineering constants)"
+REJECTED_NOTE = ("DIAGNOSTIC ONLY — NOT AN ESTIMATE. The optimizer reached these points, but the result was refused for "
+                 "the reason given; none of them is a material value and none is chosen. They show where the "
+                 "frequencies pull the parameters.")
+REJECTED_CANDIDATE_HEADERS = ("Candidate", "Values (MPa)", "Search bounds (MPa)", "At a bound", "Cost (½ Σ r², ln f)",
+                              "FIT RMS (ln f)", "Why it is not accepted")
+
+
+def rejected_candidates_shown(result: Optional[rft.TuningResult], block: Optional[dict] = None) -> bool:
+    if result is None or result.status == rft.CANCELLED or not (result.minima or result.starts):
+        return False
+    verdict = ((block or {}).get("presentation") or {}).get("verdict")
+    return result.status in REJECTED_STATUSES or verdict == rre.NO_ESTIMATE
+
+
+def _parameter(name: str) -> str:
+    return "E1 = E2" if name == "E" else name
+
+
+def rejected_candidate_rows(result: Optional[rft.TuningResult], block: Optional[dict] = None) -> tuple:
+    if not rejected_candidates_shown(result, block):
+        return ()
+    bounds = result.initialization.get("bounds", {})
+    why = f"status {result.status}: " + (" ".join(result.reasons) or "no estimate is given")
+    rows = []
+    for number, m in enumerate(result.minima or result.starts, start=1):
+        values = m["values"]
+        at = [_parameter(n) for n, v in values.items() if n in bounds and v > 0.0
+              and min(abs(math.log(v / bounds[n][0])), abs(math.log(bounds[n][1] / v))) < 1.0e-6]
+        rows.append(("lowest cost" if number == 1 else f"further minimum {number}",
+                     ", ".join(f"{_parameter(n)} {v:.0f}" for n, v in values.items()),
+                     "; ".join(f"{_parameter(n)} {lo:.0f} to {hi:.0f}" for n, (lo, hi) in bounds.items()),
+                     ", ".join(at) or "none", f"{m['cost']:.6g}",
+                     "—" if number != 1 or result.rms_fit_after is None else _rms(result.rms_fit_after), why))
+    return tuple(rows)

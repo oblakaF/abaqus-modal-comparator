@@ -24,6 +24,7 @@ from new_gui.diagnostic_panel import DiagnosticTable
 from new_gui.shape_panel import _label
 from new_gui.tuning_widgets import (AssignmentGrid, Button, ConfirmDialog, Details, Fold, Linked, PageTabs, Picture, PointGrid,
                                      StatusLine, Tile, WrapCheck, level_tiles)
+from services import orthotropic_nu_profile as onp
 from services import registered_ritz_estimation as rre
 from services import research_frequency_stability as rfs
 from services import research_frequency_tuning as rft
@@ -62,7 +63,11 @@ FILE_ROLES = ("INP: the FE model; its material, density, shell thickness and siz
               "modes. The Kirchhoff-Ritz surrogate is a thin homogeneous plate: it does not automatically apply to a solid "
               "or sandwich FE model.")
 FORMS_TEXT = ("E1=E2, G12: one in-plane modulus for both directions and the shear modulus (two unknowns). E1, E2, G12: "
-              "separate moduli (three unknowns); then E1 and E2 exchanged may fit the frequencies equally well.")
+              "separate moduli (three unknowns); then E1 and E2 exchanged may fit the frequencies equally well. In both, "
+              "nu12 is fixed at the entered value. E1=E2, G12, nu12 estimated: orthotropic plate without an FE model "
+              "only; nu12 is searched over its whole range with E1 = E2 and G12 (three unknowns, at least four FIT "
+              "records), and is reported only when the FIT records resolve it. E1, E2, G12 and nu12 together are not "
+              "estimated.")
 KINDS_TEXT = ("Measured: the PolyMAX frequencies. Fixed: the INP's thickness, density, nu12 and other constants, assumed "
               "as written. Fitted: the exploratory E and G values, research estimates only.")
 MIRROR_TEXT = ("Why two alternatives: exchanging E1 and E2 gives the same frequencies here, so frequency agreement alone "
@@ -411,13 +416,13 @@ class ResearchTuningPanel(QWidget):
         cards = {"files": self._build_files(), "registered": self._build_registered(),
                  "standalone": self._build_standalone(), "beam": self._build_beam(), "solid": self._build_solid(),
                  "sandwich": self._build_sandwich(), "setup": self._build_setup(), "results": self._build_results(),
-                 "isotropic": self._build_isotropic_card()}
+                 "isotropic": self._build_isotropic_card(), "nu": self._build_nu_card()}
         fe = self._part("fe", SETUP_TAB)
         fe.addWidget(self.banner)
         fe.addWidget(Details(INTRO, "About the FE model routes", "Hide"))
         for name, place, members in (("fe", SETUP_TAB, ("files", "registered", "solid", "sandwich")),
                                      ("plate", SETUP_TAB, ("standalone",)), ("beam", SETUP_TAB, ("beam",)),
-                                     ("setup", FREQUENCIES_TAB, ("setup",)), ("results", RESULTS_TAB, ("results",)),
+                                     ("setup", FREQUENCIES_TAB, ("setup",)), ("results", RESULTS_TAB, ("results", "nu")),
                                      ("isotropic", RESULTS_TAB, ("isotropic",))):
             for member in members:
                 self._part(name, place).addWidget(cards[member])
@@ -461,7 +466,8 @@ class ResearchTuningPanel(QWidget):
         if self.workflow == rm.WORKFLOW_ISOTROPIC:
             return getattr(self, "iso_block", None) is not None
         card = getattr(self, "results_card", None)
-        return self.result is not None or (card is not None and not card.isHidden())
+        return (self.result is not None or getattr(self, "nu_block", None) is not None
+                or (card is not None and not card.isHidden()))
 
     def _show_no_result(self) -> None:
         if hasattr(self, "no_result"):
@@ -529,6 +535,7 @@ class ResearchTuningPanel(QWidget):
             area.setVisible(not iso)
         self._open_for_type(iso)
         self._show_fix_area()
+        self._apply_nu_form()
         self._show_no_result()
 
     def _open_for_type(self, iso: bool) -> None:
@@ -1345,7 +1352,7 @@ class ResearchTuningPanel(QWidget):
         inner.addWidget(self.correspondence_note)
         self.parameterization = QComboBox()
         self.parameterization.setObjectName("tuningParameterization")
-        for text in (rft.TIED, rft.FREE):
+        for text in rm.FORMS:  # MATERIAL-ESTIMATION-NU-GUI-01: the third form estimates nu12 (orthotropic plate only)
             self.parameterization.addItem(text, text)
         self.parameterization.setToolTip(FORMS_TEXT)
         self.declared = QLineEdit()
@@ -1357,6 +1364,7 @@ class ResearchTuningPanel(QWidget):
                                "set the start or the bounds.")
         self.degree = QLineEdit("14")
         self.parameterization.currentIndexChanged.connect(lambda _i: self._settings_changed())
+        self.parameterization.currentIndexChanged.connect(lambda _i: self._apply_nu_form())
         for field in (self.declared, self.search, self.degree):
             field.textChanged.connect(lambda _t: self._settings_changed())
         self.declared.setToolTip("Record:rank pairs you declare, for records whose Ritz rank is not their order among "
@@ -1402,7 +1410,32 @@ class ResearchTuningPanel(QWidget):
         self._orthotropic_folds = {}  # the open state of the orthotropic parts while the isotropic type is shown
         pair(self.numeric_fold.inner, "Ritz basis degree", self.degree, width=120)
         pair(self.numeric_fold.inner, "Search range (× data-scaled start)", self.search, orthotropic=True, width=120)
+        # MATERIAL-ESTIMATION-NU-GUI-01: the branch-tracking reference of the estimated-nu12 form (numerical values,
+        # shown with that form only)
+        self.nu_reference = QLineEdit(f"{rm.NU_REFERENCE_NU:g}")
+        self.nu_reference.setObjectName("nuReference")
+        self.nu_ratio = QLineEdit(f"{rm.NU_REFERENCE_RATIO:g}")
+        self.nu_ratio.setObjectName("nuReferenceRatio")
+        self.nu_sd = QLineEdit()
+        self.nu_sd.setObjectName("nuFrequencySd")
+        self.nu_sd.setPlaceholderText("empty: none declared")
+        self._nu_setup = []
+        for caption, field in ((rm.NU_REFERENCE_CAPTION, self.nu_reference), (rm.NU_RATIO_CAPTION, self.nu_ratio),
+                               (rm.NU_SD_CAPTION, self.nu_sd)):
+            field.setToolTip(rm.NU_REFERENCE_TEXT)
+            field.textChanged.connect(lambda _t: self._settings_changed())
+            before = self.numeric_fold.inner.count()
+            pair(self.numeric_fold.inner, caption, field, width=120)
+            row = self.numeric_fold.inner.itemAt(before).layout()
+            self._nu_setup += [row.itemAt(0).widget(), field]
+        self.nu_reference_note = Details(rm.NU_REFERENCE_TEXT, "About the branch-tracking reference", "Hide")
+        self.numeric_fold.inner.addWidget(self.nu_reference_note)
+        self._nu_setup.append(self.nu_reference_note)
         inner.addWidget(self.numeric_fold)
+        self.nu_form_note = _label(rm.NU_FORM_NOTE, "hint")
+        self.nu_form_note.setObjectName("nuFormNote")
+        inner.addWidget(self.nu_form_note)
+        self._nu_setup.append(self.nu_form_note)
         self.inp_fixed_note = _label("Held fixed at the INP values (assumed, not identified): thickness, density, nu12, E3, "
                                      "nu13, nu23, G13, G23. The start comes from the measured frequencies alone.", "hint")
         inner.addWidget(self.inp_fixed_note)
@@ -1496,6 +1529,16 @@ class ResearchTuningPanel(QWidget):
         inner.addWidget(self.candidate_none)
         self.candidate_box = QVBoxLayout()
         inner.addLayout(self.candidate_box)
+        # MATERIAL-ESTIMATION-NU-GUI-01: a refused fit keeps its numerical candidates in view, apart and never as constants
+        self.rejected_title = _label(rm.REJECTED_TITLE, "sectionTitle")
+        self.rejected_title.setObjectName("tuningRejectedTitle")
+        self.rejected_note = _label(rm.REJECTED_NOTE, "warnings")
+        self.rejected_note.setObjectName("tuningRejectedNote")
+        self.rejected_box = QVBoxLayout()
+        for widget in (self.rejected_title, self.rejected_note):
+            widget.setVisible(False)
+            inner.addWidget(widget)
+        inner.addLayout(self.rejected_box)
         row = _WrapRow()  # three wide buttons; F1: beside the estimates, not at the end of the page
         self.export_button = Button("Export proposal (JSON)...")
         self.export_button.setObjectName("tuningExport")
@@ -2405,6 +2448,327 @@ class ResearchTuningPanel(QWidget):
         path, _f = QFileDialog.getOpenFileName(self, "Open isotropic result", start, rm.ISO_FILTER)
         return path
 
+    # ---------------------------------------------------------------------------------------------- MATERIAL-ESTIMATION-NU-GUI-01
+    # The estimated-nu12 form of the orthotropic plate: the service ``orthotropic_nu_profile`` in the page's worker, its
+    # result on Results (compact) and Diagnostics (everything it rests on), saved and reopened with its strict document.
+
+    def _build_nu_card(self) -> QFrame:
+        self.nu_block: Optional[dict] = None
+        self.nu_source: Optional[dict] = None
+        self.nu_saved_path: Optional[str] = None
+        self.nu_plot_data = b""
+        self._nu_signature = self._nu_run_signature = self._nu_run_source = None
+        self._ask_save_nu = self._dialog_save_nu
+        card, inner = _card()
+        self.nu_card = card
+        inner.addWidget(_label(rm.NU_TITLE, "cardTitle"))
+        self.nu_results = Linked()  # its diagnostic part is on Diagnostics and is shown with it
+        box = QVBoxLayout(self.nu_results)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(8)
+        inner.addWidget(self.nu_results)
+        self.nu_saved_note = _label("", "warnings")
+        self.nu_saved_note.setObjectName("nuSavedNote")
+        self.nu_saved_note.setVisible(False)
+        box.addWidget(self.nu_saved_note)
+        self.nu_state = _label("", "hint")
+        self.nu_state.setObjectName("nuState")
+        box.addWidget(self.nu_state)
+        self.nu_presentation = StatusLine("nuPresentation")
+        self.nu_presentation.setProperty("state", "blocked")
+        box.addWidget(self.nu_presentation)
+        self.nu_tiles = self._tile_row("nuTiles")
+        box.addWidget(self.nu_tiles)
+        self.nu_counts = _label("", "hint")
+        self.nu_counts.setObjectName("nuCounts")
+        box.addWidget(self.nu_counts)
+        row = QHBoxLayout()
+        self.nu_export_button = Button("Export result (JSON and readable .txt)...")
+        self.nu_export_button.setObjectName("nuExport")
+        self.nu_export_button.clicked.connect(lambda: self.export_nu())
+        row.addWidget(self.nu_export_button)
+        row.addStretch(1)
+        box.addLayout(row)
+        self.nu_export_note = _label("", "hint")
+        self.nu_export_note.setObjectName("nuExportNote")
+        box.addWidget(self.nu_export_note)
+        self.nu_plot = Picture("nuProfilePlot")
+        box.addWidget(self.nu_plot)
+        self.nu_titles, self.nu_boxes = {}, {}
+        for key, title in (("nu_quantities", "Quantities: bending stiffnesses first; constants only when nu12 is resolved"),
+                           ("nu_frequencies", "Frequencies: FIT and HOLDOUT against the Ritz plate at the best point"),
+                           ("nu_sensitivity", "Input sensitivity at the best point (d / d ln input)")):
+            caption = _label(title, "sectionTitle")
+            box.addWidget(caption)
+            self.nu_titles[key] = caption
+            self.nu_boxes[key] = QVBoxLayout()
+            box.addLayout(self.nu_boxes[key])
+        self.nu_diag = QWidget()
+        self.nu_diag.setObjectName("nuDiagnostics")
+        diag = QVBoxLayout(self.nu_diag)
+        diag.setContentsMargins(0, 0, 0, 0)
+        diag.setSpacing(8)
+        diag.addWidget(_label("Estimated nu12: what the result rests on", "cardTitle"))
+        self.nu_verdict_fold = Fold(VERDICT_FOLD, name="Estimated nu12: why this verdict")
+        self.nu_detail_label = self._detail_label("nuPresentationDetail", self.nu_presentation)
+        self.nu_verdict_fold.inner.addWidget(self.nu_detail_label)
+        diag.addWidget(self.nu_verdict_fold)
+        self.nu_fold = Fold("Ranges and intervals, minima, rejected candidates, frequency influence, branch tracking, "
+                            "parameter kinds, numerical policies", expanded=True, name="Estimated nu12: diagnostics")
+        diag.addWidget(self.nu_fold)
+        for key, title, target in (
+                ("nu_statements", "Separate statements (none implies another)", self.nu_verdict_fold.inner),
+                ("nu_intervals", "Diagnostic range and conditional statistical intervals (kept apart)", self.nu_fold.inner),
+                ("nu_minima", "Admissible minima of the profile (competing ones are listed; none is chosen)",
+                 self.nu_fold.inner),
+                ("nu_rejected", "Rejected numerical candidates: minima at inadmissible points (not evidence, never "
+                                "chosen)", self.nu_fold.inner),
+                ("nu_influence", "Frequency influence d p / d ln f of each FIT record (linearized)", self.nu_fold.inner),
+                ("nu_tracking", "Search grid, branch tracking and convergence", self.nu_fold.inner),
+                ("nu_kinds", "What each number is: reference, inputs, assumptions, prior, estimate", self.nu_fold.inner),
+                ("nu_policies", "Numerical policies: provisional research policies, not accepted thresholds",
+                 self.nu_fold.inner)):
+            caption = _label(title, "sectionTitle")
+            target.addWidget(caption)
+            self.nu_titles[key] = caption
+            self.nu_boxes[key] = QVBoxLayout()
+            target.addLayout(self.nu_boxes[key])
+        self._part("results", DIAGNOSTICS_TAB).addWidget(self.nu_diag)
+        self.nu_results.linked.append(self.nu_diag)
+        self.nu_results.setVisible(False)
+        card.setVisible(False)
+        return card
+
+    def nu_form(self) -> bool:
+        return self.parameterization.currentData() == rm.NU_FORM
+
+    def _apply_nu_form(self) -> None:
+        """Show the settings of the estimated-nu12 form with it; the plate's nu12 is not an input then."""
+        nu = self.nu_form() and self.workflow != rm.WORKFLOW_ISOTROPIC
+        for widget in self._nu_setup:
+            widget.setVisible(nu)
+        fields, categories = getattr(self, "reg_fields", {}), getattr(self, "reg_categories", {})
+        if "nu12" in fields:
+            off = nu and self.workflow == rm.WORKFLOW_ORTHOTROPIC
+            fields["nu12"].setEnabled(not off)
+            fields["nu12"].setToolTip(rm.NU_FORM_NOTE if off else "")
+            if "nu12" in categories:
+                categories["nu12"].setEnabled(not off)
+        if hasattr(self, "run_button"):
+            self._refresh()
+
+    def _nu_plate(self) -> tuple:
+        categories = {key: choice.value() for key, choice in self.reg_categories.items()}
+        return rm.nu_plate(self._plate_texts(), categories, {})
+
+    def _nu_inputs(self) -> tuple:
+        """What an estimated-nu12 result rests on, as entered now: a result of other inputs is never shown as theirs."""
+        texts = self._plate_texts() if getattr(self, "reg_fields", None) else {}
+        categories = getattr(self, "reg_categories", {})
+        return (self.parameterization.currentData(), tuple(sorted(self.roles().items())), self.declared.text().strip(),
+                self.degree.text().strip(), self.nu_reference.text().strip(), self.nu_ratio.text().strip(),
+                self.nu_sd.text().strip(),
+                tuple((key, str(texts.get(key, "")).strip()) for key in ("length", "width", "thickness", "mass", "source")),
+                tuple((key, categories[key].value()) for key in ("length", "width", "thickness", "mass") if key in categories),
+                None if self.registered is None else str(getattr(self.registered, "source", {}).get("experimental_sha256")))
+
+    def _stale_nu(self) -> None:
+        """An input of a live estimated-nu12 result was edited: the result is cleared at once."""
+        if (getattr(self, "nu_block", None) is not None and self.nu_saved_path is None and self._active != "nu_profile"
+                and self._nu_signature != self._nu_inputs()):
+            self._clear_nu()
+            self.state.setText(rm.STALE_TEXT)
+
+    def _clear_nu(self) -> None:
+        if not hasattr(self, "nu_card"):
+            return
+        self.nu_block = self.nu_source = self.nu_saved_path = None
+        self._nu_signature = None
+        self.nu_plot_data = b""
+        for key in self.nu_titles:
+            self._table(key, None, (), (), 0)
+        self._set_tiles(self.nu_tiles, ())
+        self.nu_plot.clear()
+        self.nu_plot.setFixedHeight(0)
+        for label in (self.nu_state, self.nu_counts, self.nu_export_note, self.nu_saved_note):
+            label.setText("")
+        self.nu_saved_note.setVisible(False)
+        self.nu_presentation.setText("")
+        self.nu_results.setVisible(False)
+        self.nu_card.setVisible(False)
+        self._show_no_result()
+
+    def run_nu(self) -> bool:
+        """The estimated-nu12 form of what is entered, in the background, after the user fixed the correspondence and
+        confirmed. Every refusal is said; nothing of another form is run in its place."""
+        if self._active is not None:
+            return False
+        if not (self.standalone and self.registered is not None):
+            self._say("Not started: the estimated-nu12 form is for an orthotropic plate without an FE model. Choose the "
+                      "plate's modal file (Orthotropic plate), or choose a fixed-nu12 form.")
+            return False
+        self._enter(rm.WORKFLOW_ORTHOTROPIC)
+        plate, problems = self._nu_plate()
+        if problems:
+            self._say("Not started: " + " ".join(problems))
+            self._mark_problems(problems)
+            return False
+        references, problems = rm.nu_references(self.nu_reference.text(), self.nu_ratio.text(), self.nu_sd.text())
+        if problems:
+            self._say("Not started: " + " ".join(problems) + " (Numerical settings)")
+            return False
+        degree = self._degree()
+        if degree is None:
+            self._say("Not started: the Ritz basis degree must be a whole number between 4 and 24.")
+            return False
+        if self.tracked_chosen():
+            self._say("Not started: 'Follow the reviewed Ritz branches' belongs to the fixed-nu12 fit. The estimated-nu12 "
+                      "form follows every branch by its Ritz shape over its own grid; untick it to estimate nu12.")
+            return False
+        try:
+            observations = self.build_request().observations
+            if {o.record for o in observations} != {record for record, _hz in self.registered.records}:
+                raise ValueError("The correspondence does not name exactly the records of the modal set.")
+            request = rm.nu_request(plate, observations, references, degree)
+            onp.check_request(request)
+        except (ValueError, KeyError) as error:
+            self._say(f"Not started: {error}")
+            return False
+        if not self.reg_fixed.isChecked() or self._fixed_signature != self._correspondence_signature():
+            self._unfix()
+            self._say("Not started: the record -> Ritz rank correspondence is not fixed. Tick the fixing statement; an "
+                      "estimation never starts on a correspondence nobody fixed.")
+            self._mark_problems((), fixed=False)
+            return False
+        pset = self.registered
+        if not self._ask_confirm("Run one estimation of nu12", rm.nu_confirmation_text(pset, request)):
+            self._say("")
+            self.state.setText("Not started: the calculation was not confirmed.")
+            return False
+        self._say("")
+        self._clear_result()  # the fixed-nu12 result and an earlier estimated-nu12 result alike
+        self._nu_run_signature, self._nu_run_source = self._nu_inputs(), rm.nu_source(pset)
+        self.state.setText("Checking the modal file and solving the profile over nu12 and G12 / E...")
+        return self._start("nu_profile", lambda cancel, solved: rm.run_nu(pset, request, cancel, solved))
+
+    def _nu_done(self, value) -> None:
+        if value is None:
+            self.state.setText("Estimation of nu12 cancelled. No result.")
+            return
+        self._show_nu(value, self._nu_run_source)
+        self._nu_signature = self._nu_run_signature
+        if self._nu_signature != self._nu_inputs():  # an input changed while it ran: never shown as theirs
+            self._clear_nu()
+            self.state.setText(rm.STALE_TEXT)
+            return
+        self.nu_state.setText(f"Estimated: {value['nu_resolution']['verdict']}; {value['solves']} Ritz solves.")
+        self.state.setText("Estimation of nu12 finished; the result is on the Results tab.")
+
+    def _show_nu(self, block: dict, source: dict) -> None:
+        self.nu_block, self.nu_source = block, source
+        self.nu_card.setVisible(True)
+        self.nu_results.setVisible(True)
+        self.nu_presentation.setText(rm.nu_presentation_text(block))
+        self.nu_presentation.setProperty("state", "chosen" if block["presentation"]["kind"] ==
+                                         "CONDITIONAL_RESEARCH_ESTIMATE" else "blocked")
+        self.nu_presentation.style().unpolish(self.nu_presentation)
+        self.nu_presentation.style().polish(self.nu_presentation)
+        self._set_tiles(self.nu_tiles, rm.nu_tiles(block))
+        self.nu_counts.setText(rm.nu_counts_text(block) + " The tables they rest on are on Diagnostics.")
+        tables = {"nu_quantities": (rm.NU_QUANTITY_HEADERS, rm.nu_quantity_rows(block), 3),
+                  "nu_frequencies": (rm.NU_FREQUENCY_HEADERS, rm.nu_frequency_rows(block), 7),
+                  "nu_sensitivity": (rm.NU_SENSITIVITY_HEADERS, rm.nu_sensitivity_rows(block), 1),
+                  "nu_statements": (rm.NU_STATEMENT_HEADERS, rm.nu_statement_rows(block), 1),
+                  "nu_intervals": (rm.NU_INTERVAL_HEADERS, rm.nu_interval_rows(block), 3),
+                  "nu_minima": (rm.NU_MINIMA_HEADERS, rm.nu_minima_rows(block), 7),
+                  "nu_rejected": (rm.NU_REJECTED_HEADERS, rm.nu_rejected_rows(block), 4),
+                  "nu_influence": (rm.NU_INFLUENCE_HEADERS, rm.nu_influence_rows(block), 0),
+                  "nu_tracking": (rm.NU_TRACKING_HEADERS, rm.nu_tracking_rows(block), 1),
+                  "nu_kinds": (rm.NU_KIND_HEADERS, rm.nu_kind_rows(block), 2),
+                  "nu_policies": (rm.NU_POLICY_HEADERS, rm.nu_policy_rows(block), 0)}
+        for key, caption in self.nu_titles.items():
+            headers, rows, stretch = tables[key]
+            caption.setVisible(bool(rows))
+            self._table(key, self.nu_boxes[key], headers, rows, stretch)
+        self._draw_nu_plot()
+        self._show_no_result()
+        self.show_tab(RESULTS_TAB)  # a completed or opened result is shown
+        self._refresh()
+
+    def _draw_nu_plot(self) -> None:
+        if self.nu_block is None:
+            return
+        width = max(400, self.nu_plot.width() if self.shown(self.nu_plot) and self.nu_plot.isVisible() else
+                    min(self.width(), 1200) - 60)
+        ratio = self.devicePixelRatioF()
+        self.nu_plot_data = rm.nu_profile_plot(self.nu_block, width, 340, ratio) or b""
+        pixmap = QPixmap()
+        if self.nu_plot_data and pixmap.loadFromData(self.nu_plot_data, "PNG"):
+            pixmap.setDevicePixelRatio(ratio)
+            self.nu_plot.setPixmap(pixmap)
+            self.nu_plot.setFixedHeight(340)
+        else:
+            self.nu_plot.clear()
+            self.nu_plot.setFixedHeight(0)
+
+    def export_nu(self, path: Optional[str] = None) -> bool:
+        """The shown live result as the service's strict JSON (with the modal file's identity) and a readable .txt."""
+        if self.nu_block is None or self.nu_saved_path is not None or self._active not in QUIET_JOBS:
+            return False
+        changed = (rm.standalone_sources_changed(self.registered) if self.registered is not None
+                   else "the modal file is no longer in use")
+        if changed:  # the result no longer belongs to the file on disk: it is not exported and not kept
+            self._clear_nu()
+            self._say(f"Not exported: {changed}; the result was cleared.")
+            return False
+        path = path if path is not None else self._ask_save_nu("orthotropic_nu12_estimate.json")
+        if not path:
+            return False
+        try:
+            written, text = rm.write_nu(self.nu_block, self.nu_source, path)
+        except Exception as error:  # noqa: BLE001  (a message, never a silent failure of an export)
+            self._say(f"Not exported: {type(error).__name__}: {error}")
+            return False
+        self.nu_export_note.setText(f"Exported: {written} and {text.name}")
+        return True
+
+    def open_nu_result(self, path) -> bool:
+        """Show a saved estimated-nu12 result. Only that file is read; nothing is solved; every verdict is computed
+        again from its saved profile by the service."""
+        if self._active not in QUIET_JOBS:
+            return False
+        try:
+            block, source = rm.open_nu(path)
+        except rft.TuningRefused as error:
+            self._say(f"Not opened: {error}")
+            return False
+        self._say("")
+        if self.registered is not None:  # a saved result is not this session's modal set
+            self.release_registered()
+        if self._active in ("check", "solid_check"):
+            self._token += 1
+            self._active, self._cancel = None, None
+        self._clear_result()
+        self._enter(rm.WORKFLOW_ORTHOTROPIC)
+        index = self.parameterization.findData(rm.NU_FORM)
+        if index >= 0:  # the setting shown matches the saved result
+            self.parameterization.setCurrentIndex(index)
+        self._show_nu(block, source)
+        self.nu_saved_path = str(path)
+        name = Path(path).name
+        self.nu_saved_note.setText(f"SAVED RESULT, shown as exported from {name}. The experimental file "
+                                   f"{source['experimental_file']} (SHA-256 {source['experimental_sha256'][:16]}…) was not "
+                                   "re-read. The profile is shown as saved; the resolution of nu12, the reported quantities "
+                                   "and every verdict were computed again from it. No calculation was run.")
+        self.nu_saved_note.setVisible(True)
+        self.state.setText(f"Saved result opened: {name}. No calculation was run.")
+        self._refresh()
+        return True
+
+    def _dialog_save_nu(self, start: str) -> str:
+        path, _f = QFileDialog.getSaveFileName(self, "Export estimated-nu12 result", start, rm.NU_FILTER)
+        return path
+
     def _build_mapping(self, form) -> None:
         """PLATE-DIRECT-SHAPE-REVIEW-01: the point-coordinate document of a standalone plate and what the user states
         about it. Shown for a standalone plate only; nothing here is ticked or filled by the program."""
@@ -2801,6 +3165,8 @@ class ResearchTuningPanel(QWidget):
         self.standalone, self.plate_path = False, ""
         if self.iso_block is not None and self.iso_saved_path is None:
             self._clear_isotropic()
+        if self.nu_block is not None and self.nu_saved_path is None:
+            self._clear_nu()
         self._forget_points()
         self.plate_field.setText("")
         self.plate_field.setToolTip("")
@@ -2990,6 +3356,9 @@ class ResearchTuningPanel(QWidget):
             self._drop_review(unfix=not self.standalone)
         self._stale_registered_result()
         self._stale_isotropic()
+        self._stale_nu()
+        if self.standalone and self.nu_form() and self.workflow == rm.WORKFLOW_ORTHOTROPIC:
+            problems = self._nu_plate()[1]  # nu12 is not an input of the estimated-nu12 form
         self.registered_check.setText("Not ready: " + " ".join(problems) if problems else "")
         self.registered_check.setVisible(bool(problems))
         self._refresh()
@@ -3596,6 +3965,7 @@ class ResearchTuningPanel(QWidget):
         self._show_correspondence()
         if getattr(self, "iso_block", None) is not None:
             self._stale_isotropic()
+        self._stale_nu()
         if self.registered is not None and self._active is None:  # ABM-AUD-5
             try:
                 degree = int(self.degree.text())
@@ -3608,8 +3978,8 @@ class ResearchTuningPanel(QWidget):
             self._show_review_correspondence()
         if self._active is not None or self.result is None or self.saved_path is not None or self.request is None:
             return
-        try:
-            same = self.build_request() == self.request
+        try:  # a fixed-nu12 result is never shown under the estimated-nu12 form
+            same = not self.nu_form() and self.build_request() == self.request
         except (ValueError, KeyError):
             same = False
         if not same:
@@ -3695,6 +4065,8 @@ class ResearchTuningPanel(QWidget):
         path = path if path is not None else self._ask_path("result", str(Path(self.saved_path).parent) if self.saved_path else "")
         if not path:
             return False
+        if rm.is_nu_export(path):  # MATERIAL-ESTIMATION-NU-GUI-01: an estimated-nu12 result
+            return self.open_nu_result(path)
         try:
             result, stability, block = rm.open_saved_registered(path)
         except rft.TuningRefused as error:
@@ -3770,6 +4142,8 @@ class ResearchTuningPanel(QWidget):
             self._mirror_state()
         elif token == self._token and self._active == "stability":
             self.state.setText(f"Stability check: {count} surrogate solves...")
+        elif token == self._token and self._active == "nu_profile":
+            self.state.setText(f"Profile over nu12 and G12 / E: {count} Ritz solves...")
 
     def _done(self, token: int, kind: str, value) -> None:
         if token != self._token:
@@ -3834,6 +4208,8 @@ class ResearchTuningPanel(QWidget):
                 self.iso_state.setText("Isotropic estimation: " + value["nu_resolution"]["verdict"] + f"; {value['solves']} "
                                        "Ritz solves.")
                 self.state.setText("Isotropic plate estimated; the result is on the Results tab.")
+        elif kind == "nu_profile":  # MATERIAL-ESTIMATION-NU-GUI-01
+            self._nu_done(value)
         elif kind == "uncertainty":
             if value is None:
                 self.state.setText("Assessment cancelled. No uncertainty result.")
@@ -3867,7 +4243,8 @@ class ResearchTuningPanel(QWidget):
             self._thread.join(timeout)
 
     def cancel(self) -> bool:
-        if self._active not in ("fit", "registered_fit", "stability", "uncertainty", "isotropic") or self._cancel is None:
+        if (self._active not in ("fit", "registered_fit", "stability", "uncertainty", "isotropic", "nu_profile")
+                or self._cancel is None):
             return False
         self._cancel.set()
         self.state.setText("Cancelling after the current surrogate solve...")
@@ -4290,11 +4667,14 @@ class ResearchTuningPanel(QWidget):
         observations = rft.observations_by_rank(
             self.sources.records, holdout=[r for r, role in roles.items() if role == rft.HOLDOUT],
             excluded=[r for r, role in roles.items() if role == rft.EXCLUDED], declared=declared)
-        return rft.TuningRequest(observations, self.parameterization.currentData(),
-                                 rft.DECLARED if declared else rft.RANK_ORDER, float(self.search.text()),
-                                 degree=int(self.degree.text()))
+        # MATERIAL-ESTIMATION-NU-GUI-01: the estimated-nu12 form takes only the observations of this request
+        form = rft.TIED if self.nu_form() else self.parameterization.currentData()
+        return rft.TuningRequest(observations, form, rft.DECLARED if declared else rft.RANK_ORDER,
+                                 float(self.search.text()), degree=int(self.degree.text()))
 
     def run(self) -> bool:
+        if self.nu_form():  # MATERIAL-ESTIMATION-NU-GUI-01: its own service, never a fixed-nu12 fit in its place
+            return self.run_nu()
         if self.sources is None or self._active is not None:
             return False
         self._enter(rm.WORKFLOW_ORTHOTROPIC if self.standalone else rm.WORKFLOW_FE)
@@ -4427,6 +4807,10 @@ class ResearchTuningPanel(QWidget):
         self.saved_path = None
         self.saved_note.setText("")
         self.saved_note.setVisible(False)
+        self._table("rejected", None, (), (), 0)
+        for widget in (self.rejected_title, self.rejected_note):
+            widget.setVisible(False)
+        self._clear_nu()  # MATERIAL-ESTIMATION-NU-GUI-01: one orthotropic result at a time
         self._show_no_result()
 
 
@@ -4469,6 +4853,10 @@ class ResearchTuningPanel(QWidget):
         self.candidate_none.style().unpolish(self.candidate_none)
         self.candidate_none.style().polish(self.candidate_none)
         self.candidate_none.setVisible(not registered)
+        rejected = rm.rejected_candidate_rows(result, block)
+        self._table("rejected", self.rejected_box, rm.REJECTED_CANDIDATE_HEADERS, rejected, 6)
+        for widget in (self.rejected_title, self.rejected_note):
+            widget.setVisible(bool(rejected))
         self._table("fit_quality", self.result_boxes["fit_quality"], ("Item", "Value"), rm.fit_quality_rows(result), 1)
         self._table("correspondence", self.result_boxes["correspondence"], ("Item", "Value"), rm.correspondence_rows(result), 1)
         self._table("quantities", self.result_boxes["quantities"], rm.QUANTITY_HEADERS, rm.quantity_rows(result), 2)
@@ -4599,11 +4987,13 @@ class ResearchTuningPanel(QWidget):
                 field.setEnabled(not solid_running)
         for button in self.buttons.values():
             button.setEnabled(not running)
-        for widget in (self.parameterization, self.declared, self.search, self.degree,
-                       *getattr(self, "role_combos", {}).values()):  # ABM-AUD-1: no role changes under a running fit
+        for widget in (self.parameterization, self.declared, self.search, self.degree, self.nu_reference, self.nu_ratio,
+                       self.nu_sd, *getattr(self, "role_combos", {}).values()):  # ABM-AUD-1: no changes under a running fit
             widget.setEnabled(not running)
         self.run_button.setEnabled(not running and self.sources is not None)
-        self.cancel_button.setEnabled(self._active in ("fit", "registered_fit", "stability", "uncertainty", "isotropic"))
+        self.cancel_button.setEnabled(self._active in ("fit", "registered_fit", "stability", "uncertainty", "isotropic",
+                                                       "nu_profile"))
+        self.nu_export_button.setEnabled(not running and self.nu_block is not None and self.nu_saved_path is None)
         self.iso_open_button.setEnabled(not running)
         self.iso_view_choice.setEnabled(not running)  # THIN-PLATE-QUICK-ESTIMATION-01
         self.quick_run_button.setEnabled(not running and self.standalone and self.registered is not None)
@@ -4641,7 +5031,8 @@ class ResearchTuningPanel(QWidget):
             self.shape_export_button.setEnabled(not running and self.standalone and self.review is not None)
             self.track_check.setEnabled(not running and self.standalone and (self.review is not None
                                                                               or self.track_check.isChecked()))
-        self.run_button.setText("Run research fit..." if self.registered is not None else "Run tuning")
+        self.run_button.setText("Estimate nu12, E1 = E2 and G12..." if self.nu_form() else
+                                "Run research fit..." if self.registered is not None else "Run tuning")
         live = self.result is not None and self.result.status != rft.CANCELLED and self.saved_path is None
         self.stability_button.setEnabled(not running and live)
         self.progress.setVisible(running and not solid_running)
