@@ -19,7 +19,7 @@ jobs:
   test:
     name: linux (Python ${{ matrix.python }}, offscreen Qt)
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 160
     strategy:
       fail-fast: false
       matrix:
@@ -63,7 +63,7 @@ jobs:
         run: python tests/ci_blas_threading_probe.py --rounds 0 --out machine-before.json --title "machine before the suite"
       - name: Run unit tests (full suite, one process)
         shell: bash
-        timeout-minutes: 80
+        timeout-minutes: 120
         run: |
           # CI-LINUX-PERF-ROOT-CAUSE-1: once a minute, beside the suite: load, free memory and swap, CPU time by kind.
           ( while true; do
