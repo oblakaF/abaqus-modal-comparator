@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -215,6 +216,110 @@ class RefusalTests(unittest.TestCase):
         mesh.sample(field, mesh.locate(interior_points(xy, 5)))
         np.testing.assert_array_equal(xy, before)
         np.testing.assert_array_equal(field, np.arange(len(xy), dtype=float))
+
+
+REFERENCE8 = np.array([(-1, -1), (1, -1), (1, 1), (-1, 1), (0, -1), (1, 0), (0, 1), (-1, 0)], dtype=float)
+SIZES = (1.0, 3.0, 5.0)  # mm
+OFFSETS = (0.0, 268.0, 400.0, 600.0, 1000.0)  # mm, along both axes
+
+
+def skewed_element(nodes: int, size: float):
+    """One parallelogram of ``size`` about the origin, 4 or 8 nodes in Abaqus order (mid-side nodes at mid-sides)."""
+    return 0.5 * size * REFERENCE8[:nodes] @ np.array([[1.0, 0.3], [0.1, 0.9]]).T
+
+
+class TranslationInvarianceTests(unittest.TestCase):
+    """MAC-MAPPING-04-F1: a small element far from the origin is located as well as the same element at the origin.
+
+    Before the fix the inverse map worked in global coordinates; its step could not fall below the round-off of the
+    coordinates and a point inside a 1 mm element at 268 mm raised 'did not converge'."""
+
+    def test_points_of_known_natural_coordinates_in_small_far_elements(self):
+        natural = np.random.default_rng(0).uniform(-0.98, 0.98, (300, 2))
+        slope = np.array([0.7, -1.1])
+        for nodes in (4, 8):
+            for size in SIZES:
+                local = skewed_element(nodes, size)
+                field = local @ slope + 2.0  # affine in the element: reproduced exactly by both element kinds
+                for offset in OFFSETS:
+                    with self.subTest(nodes=nodes, size=size, offset=offset):
+                        mesh = ei.QuadShellMesh(local + offset, [tuple(range(nodes))])
+                        points = np.array([ei.shape_functions(nodes, xi, eta)[0] @ local for xi, eta in natural])
+                        located = mesh.locate(points + offset)  # raised MeshRefused before the fix
+                        self.assertTrue(all(item.status == ei.INSIDE for item in located))
+                        got = np.array([(item.xi, item.eta) for item in located])
+                        # the only error left is the round-off of the point's global coordinates themselves
+                        allowance = 1e-12 * max(1.0, offset / size)
+                        np.testing.assert_allclose(got, natural, rtol=0, atol=allowance)
+                        np.testing.assert_allclose(mesh.sample(field, located), points @ slope + 2.0, rtol=0,
+                                                   atol=1e-12 * max(1.0, offset))
+
+    def test_a_translated_mesh_gives_the_same_locations(self):
+        for nodes in (4, 8):
+            for size in SIZES:
+                xy, elements = rect_mesh(nodes, nx=3, ny=2, hx=size, hy=0.8 * size, x0=0.0, y0=0.0)
+                xy = affine(xy, shift=(0.0, 0.0))
+                points = interior_points(xy, 80)
+                base = ei.QuadShellMesh(xy, elements).locate(points)
+                inside = [k for k, item in enumerate(base) if item.status == ei.INSIDE]
+                self.assertGreater(len(inside), 30)
+                points, base = points[inside], [base[k] for k in inside]
+                field = 0.4 - 0.9 * xy[:, 0] + 1.7 * xy[:, 1]
+                for offset in OFFSETS[1:]:
+                    with self.subTest(nodes=nodes, size=size, offset=offset):
+                        mesh = ei.QuadShellMesh(xy + offset, elements)
+                        moved = mesh.locate(points + offset)
+                        for a, b in zip(base, moved):
+                            self.assertEqual((a.status, a.element, a.rows), (b.status, b.element, b.rows))
+                            self.assertAlmostEqual(a.xi, b.xi, delta=1e-12 * offset / size)
+                            self.assertAlmostEqual(a.eta, b.eta, delta=1e-12 * offset / size)
+                            np.testing.assert_allclose(b.weights, a.weights, rtol=0, atol=1e-12 * offset / size)
+                        np.testing.assert_allclose(mesh.sample(field, moved), ei.QuadShellMesh(xy, elements).sample(
+                            field, base), rtol=0, atol=1e-11 * offset)
+
+    def test_shared_edges_and_corners_far_from_the_origin(self):
+        offset = 600.0
+        xy, elements = rect_mesh(8, nx=2, ny=2, hx=1.0, hy=1.0, x0=offset, y0=offset)
+        mesh = ei.QuadShellMesh(xy, elements)
+        edge = mesh.locate_one((offset + 1.0, offset + 0.3))
+        self.assertEqual((edge.status, edge.element, edge.hits), (ei.INSIDE, 0, 2))
+        self.assertEqual(len(edge.rows), 3)  # the three nodes of the shared side only
+        self.assertAlmostEqual(sum(edge.weights), 1.0, places=12)
+        corner = mesh.locate_one((offset + 1.0, offset + 1.0))
+        self.assertEqual((corner.status, corner.hits, len(corner.rows)), (ei.INSIDE, 4, 1))
+        self.assertAlmostEqual(corner.weights[0], 1.0, places=12)
+
+    def test_refusals_are_unchanged_far_from_the_origin(self):
+        offset = 600.0
+        xy, elements = rect_mesh(4, hx=1.0, hy=1.0, x0=offset, y0=offset)
+        mesh = ei.QuadShellMesh(xy, elements)
+        self.assertEqual(mesh.locate_one((offset - 1e-3, offset + 0.5)).status, ei.OUTSIDE)
+        self.assertEqual(mesh.locate_one((offset + 9.0, offset + 9.0)).status, ei.OUTSIDE)
+        overlap = np.array([(0, 0), (2, 0), (2, 2), (0, 2), (1, 1), (3, 1), (3, 3), (1, 3)], dtype=float) + offset
+        self.assertEqual(ei.QuadShellMesh(overlap, [(0, 1, 2, 3), (4, 5, 6, 7)]).locate_one(
+            (offset + 1.5, offset + 1.5)).status, ei.AMBIGUOUS)
+        hanging = np.array([(0, 0), (1, 0), (1, 1), (0, 1), (2, 0), (2, 0.5), (1, 0.5), (2, 1)], dtype=float) + offset
+        self.assertEqual(ei.QuadShellMesh(hanging, [(0, 1, 2, 3), (1, 4, 5, 6), (6, 5, 7, 2)]).locate_one(
+            (offset + 1.0, offset + 0.25)).status, ei.AMBIGUOUS)
+        square = np.array([(0, 0), (1, 0), (1, 1), (0, 1)], dtype=float) + offset
+        for name, element in {"bow tie": (0, 1, 3, 2), "repeated node": (0, 1, 2, 2)}.items():
+            with self.subTest(name), self.assertRaises(ei.MeshRefused):
+                ei.QuadShellMesh(square, [element])
+        xy8, elements8 = rect_mesh(8, nx=1, ny=1, hx=1.0, hy=1.0, x0=offset, y0=offset)
+        bad = xy8.copy()
+        bad[elements8[0][4]] = (offset + 0.15, offset)  # mid-side node past the quarter point: the Jacobian flips
+        with self.assertRaisesRegex(ei.MeshRefused, "Jacobian"):
+            ei.QuadShellMesh(bad, elements8)
+
+    def test_a_genuine_non_convergence_is_still_reported(self):
+        offset = 600.0
+        local = skewed_element(8, 1.0)
+        local[4] += (0.0, -0.1)  # a curved side: Newton needs several steps
+        mesh = ei.QuadShellMesh(local + offset, [tuple(range(8))])
+        point = ei.shape_functions(8, 0.6, -0.7)[0] @ local + offset
+        self.assertEqual(mesh.locate_one(point).status, ei.INSIDE)
+        with mock.patch.object(ei, "NEWTON_STEPS", 1), self.assertRaisesRegex(ei.MeshRefused, "did not converge"):
+            mesh.locate_one(point)
 
 
 class SourceGuards(unittest.TestCase):

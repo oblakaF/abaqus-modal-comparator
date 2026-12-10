@@ -141,13 +141,19 @@ class QuadShellMesh:
 
     def _inverse(self, e: int, p: np.ndarray) -> Optional[tuple]:
         element = self.elements[e]
+        # MAC-MAPPING-04-F1: solve in coordinates relative to the element's first node. The map is translation-invariant
+        # (the shape functions sum to one), so the solution is the same, but the residual no longer carries the
+        # round-off of large global coordinates, which kept the step of a small element far from the origin above
+        # NEWTON_STEP_ROUNDOFF and raised 'did not converge' for points inside it.
         c = self.xy[list(element)]
+        origin = c[0].copy()
+        c, q = c - origin, p - origin
         xi = eta = 0.0
         for _ in range(NEWTON_STEPS):
             n, dxi, deta = shape_functions(len(element), xi, eta)
             jac = np.column_stack([dxi @ c, deta @ c])
             try:
-                step = np.linalg.solve(jac, n @ c - p)
+                step = np.linalg.solve(jac, n @ c - q)
             except np.linalg.LinAlgError:
                 return None
             xi, eta = xi - float(step[0]), eta - float(step[1])
