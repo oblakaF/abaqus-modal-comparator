@@ -5,11 +5,16 @@ chooses a registration. MAC belongs to a pair of mode shapes over the mapped mea
 
 ABM-PLATE-POINT-MAC-GUI-1: the exploratory trial is ``services.trial_point_mac``'s. This module only starts it on the data
 read in this session, between two checks of the source identities, and words and draws what it returned.
+
+MAC-MAPPING-03: the trial has two mapping methods. The nearest FE node is the default and is unchanged. Shell element
+interpolation needs an INP the person chooses; ``services.fe_surface_mesh`` reads it and checks it against the FE data read
+here, the person states that it is the topology source of the ODB, and its content is hashed again before the run, after
+it and before an export. A missing, refused or changed INP stops the method: nothing falls back to the nearest node.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import io
 from pathlib import Path
 from typing import Optional
@@ -23,6 +28,7 @@ from new_gui import comparison_model as cm
 from new_gui import review_model as rv
 from new_gui import shape_model as sm
 from services import analysis_project as ap
+from services import fe_surface_mesh as fsm
 from services import trial_mac_export as te
 from services import trial_point_mac as tp
 
@@ -298,8 +304,9 @@ TRIAL_TITLE = "Trial MAC under unconfirmed placements (exploratory)"
 TRIAL_NOTE = ("An exploratory calculation, not a registration. Every placement is unconfirmed. The measured grid is placed "
               "on the FE model in 40 fixed ways: 2 faces x 4 quarter turns x 5 positions (centred by assumption, and "
               "shifts of 5 FE units along X and Y). It "
-              "assumes measured coordinates in metres and FE coordinates in millimetres, takes the nearest FE node of each "
-              "point and uses the measured Z component at every point. No placement is selected or ranked. The values make "
+              "assumes measured coordinates in metres and FE coordinates in millimetres, takes the FE displacement at each "
+              "point by the mapping method chosen below and uses the measured Z component at every point. No placement is "
+              "selected or ranked. The values make "
               "no mode pair, change no status, are not saved with the result and are not used for material estimation.")
 TRIAL_RUN, TRIAL_CANCEL = "Run trial MAC", "Cancel"
 TRIAL_NEEDS_RESULT = "Analyze both files first."
@@ -317,9 +324,100 @@ TRIAL_FAMILY_TITLE = "Placements with numerically equal matrices, side by side"
 TRIAL_FAMILY_NOTE = ("Centred placements whose matrices agree in every entry are drawn once. The letters follow the fixed "
                      "order of the placements; they are not a preference, and MAC does not decide which placement is physical.")
 TRIAL_ONE_TITLE = "One placement"
-TRIAL_SHAPE_NOTE = ("Measured Z at the points, the FE mode at the nearest nodes of this placement (one complex scale fitted "
-                    "to the measurement) and their difference.")
+TRIAL_SHAPE_NOTE = ("Measured Z at the points, the FE mode at the points of this placement by the result's mapping method "
+                    "(one complex scale fitted to the measurement) and their difference.")
 FACE_TEXT = {"T": "largest Z (scan +Z = FE +Z)", "B": "smallest Z (scan +Z = FE -Z)"}
+# MAC-MAPPING-03: the two mapping methods and the INP of the second
+METHOD_CAPTION = "Mapping method"
+METHOD_NEAREST, METHOD_ELEMENT = tp.MAPPING_NEAREST, tp.MAPPING_ELEMENT
+METHODS = ((METHOD_NEAREST, "Nearest FE node"), (METHOD_ELEMENT, "Shell element interpolation"))
+METHOD_TEXT = dict(METHODS)
+NOT_APPLICABLE = "N/A"
+INP_CHOOSE, INP_FILTER = "Choose INP...", "Abaqus input file (*.inp)"
+INP_NOTE = ("Shell element interpolation takes the FE displacement at each point from the S4, S4R, S8R or S8R5 shell element "
+            "that holds it, using the connectivity of an INP you choose. Points are not FE nodes. Nothing is extrapolated, and "
+            "nothing falls back to the nearest node.")
+INP_LIMITATION = ("Topology limitation: matching node labels and coordinates do not prove that the ODB was solved from this "
+                  "INP's element topology, because the extracted FE package holds no connectivity. Your statement below "
+                  "records which INP you chose as the topology source; it is not independent proof.")
+INP_ACKNOWLEDGE = "I state that this INP is the topology source of this ODB."
+INP_ACKNOWLEDGE_BOX = "Statement:"
+INP_NEEDED = "Choose the INP of this model to use shell element interpolation."
+INP_NEEDS_ACK = "Tick the statement that this INP is the topology source of this ODB to run."
+INP_OTHER_DATA = "The INP was checked against data that are no longer shown. Choose it again."
+INP_CHANGED = "The INP changed after it was checked, so no value of it is kept or exported. Choose the INP again."
+INP_NOT_USED = "The trial did not use the chosen INP, so no value is shown."
+INP_MISSING_FOR_EXPORT = "The INP of this element-interpolation result is not known here; nothing was exported."
+TRIAL_MAPPING_INFO_TITLE = "Mapping method of this result"
+TRIAL_MAPPING_INFO_HEADERS = ("Fact", "Value")
+TRIAL_POINTS_TITLE = "Points of the chosen placement (shell element interpolation)"
+TRIAL_POINT_HEADERS = ("Order", "EXP point", "Placed FE X", "Placed FE Y", "FE element", "xi", "eta",
+                       "Support nodes and weights", "State")
+TRIAL_POINT_IN = "In one conforming shell element"
+TRIAL_POINT_OUT = ("In no single conforming shell element of the face (outside the face's elements, or in overlapping or "
+                   "non-conforming ones); nothing is extrapolated")
+
+
+@dataclass(frozen=True)
+class InpChoice:
+    """An INP the person chose, read and checked against the FE data read in this session."""
+    path: str
+    name: str
+    sha256: str = ""
+    size: Optional[int] = None
+    problem: str = ""  # why it cannot be used; '' when it can
+    info: dict = field(default_factory=dict)  # the check against the FE data: shell types, differences, limitation
+    acknowledged: bool = False  # the person's statement that it is the topology source of this ODB
+
+    @property
+    def usable(self) -> bool:
+        return not self.problem and bool(self.sha256)
+
+
+def check_inp(path, inputs, analysis) -> InpChoice:
+    """Read the chosen INP (it is not changed) and check its shell nodes against the elastic FE modes read here."""
+    path = Path(path)
+    try:
+        model = fsm.read_inp(path)
+        size = path.stat().st_size
+    except fsm.InpRefused as error:
+        return InpChoice(str(path), path.name, problem=f"This INP cannot be used: {error}")
+    except (OSError, UnicodeError, ValueError) as error:
+        return InpChoice(str(path), path.name, problem=f"This INP could not be read ({type(error).__name__}: {error}).")
+    try:
+        fe, _experimental = trial_modes(inputs, analysis)
+        if not fe:
+            raise fsm.InpRefused("no elastic FE mode was read")
+        matched = fsm.match_package(model, fe[0].node_ids, fe[0].coordinates)
+    except fsm.InpRefused as error:
+        return InpChoice(str(path), path.name, model.sha256, size,
+                         f"This INP does not match the FE package read here: {error}")
+    return InpChoice(str(path), path.name, model.sha256, size, "", dict(matched.info))
+
+
+def confirm_inp(choice: InpChoice):
+    """The chosen INP read again: its content must be the content that was checked. Returns the shells read now."""
+    try:
+        model = fsm.read_inp(choice.path)
+    except (OSError, UnicodeError, ValueError) as error:
+        raise am.StepFailed(INP_CHANGED) from error
+    if model.sha256 != choice.sha256:
+        raise am.StepFailed(INP_CHANGED)
+    return model
+
+
+def inp_text(choice: Optional[InpChoice]) -> str:
+    if choice is None:
+        return ""
+    lines = [f"INP: {choice.name}", f"SHA-256: {choice.sha256 or NOT_APPLICABLE}"]
+    if choice.info:
+        info = choice.info
+        lines.append("Shell elements: " + ", ".join(f"{k} {v}" for k, v in info["shell_types"].items())
+                     + (f"; left out: {', '.join(f'{k} {v}' for k, v in info['other_types_left_out'].items())}"
+                        if info.get("other_types_left_out") else ""))
+        lines.append(f"Node labels and coordinates match the FE package read here (largest difference "
+                     f"{info['largest_coordinate_difference']:.3g}, round-off allowance {info['coordinate_allowance']:.3g}).")
+    return "\n".join(lines)
 
 
 @dataclass(frozen=True)
@@ -329,6 +427,7 @@ class TrialOutcome:
     family_image: bytes = b""
     error: str = ""
     cancelled: bool = False
+    inp: Optional[InpChoice] = None  # the INP of an element-interpolation run, checked before and after it
 
 
 def trial_problem(analysis, inputs, saved: bool) -> str:
@@ -349,17 +448,27 @@ def trial_modes(inputs, analysis) -> tuple:
     return fe, list(inputs.experimental.sets[analysis.set_index].dataset.sorted_modes())
 
 
-def run_trial(inputs, analysis, token: int, cancel_event) -> TrialOutcome:
-    """The service on the data of this session; both files must be the files that were read, before and after."""
+def run_trial(inputs, analysis, token: int, cancel_event, inp: Optional[InpChoice] = None) -> TrialOutcome:
+    """The service on the data of this session; both files must be the files that were read, before and after. With
+    ``inp`` the mapping is shell element interpolation, and the INP must be the content checked, before and after."""
     try:
+        if inp is not None and not (inp.usable and inp.acknowledged):
+            return TrialOutcome(token, error=inp.problem or INP_NEEDS_ACK)
         am.confirm_sources(inputs, cancel_event)
         fe, experimental = trial_modes(inputs, analysis)
-        run = tp.run_trials(fe, experimental, cancel_event)
+        if inp is None:
+            run = tp.run_trials(fe, experimental, cancel_event)
+        else:
+            run = tp.run_trials(fe, experimental, cancel_event, shell_model=confirm_inp(inp))
+            if run.mapping != tp.MAPPING_ELEMENT or run.mapping_info.get("inp_sha256") != inp.sha256:
+                return TrialOutcome(token, error=INP_NOT_USED)  # never a silent fall-back to the nearest node
         am.confirm_sources(inputs, cancel_event)
+        if inp is not None:
+            confirm_inp(inp)
         image = trial_family_plot(run)
         if cancel_event.is_set():
             return TrialOutcome(token, cancelled=True)
-        return TrialOutcome(token, run, image)
+        return TrialOutcome(token, run, image, inp=inp)
     except (am.StepCancelled, tp.TrialCancelled):
         return TrialOutcome(token, cancelled=True)
     except (am.StepFailed, tp.TrialUnavailable) as error:
@@ -415,15 +524,31 @@ def trial_export_provenance(inputs, analysis, cancel_event=None) -> dict:
     }
 
 
-def export_trial(inputs, analysis, run, path, token: int, cancel_event) -> TrialExport:
+def inp_provenance(inp: InpChoice) -> dict:
+    """The INP as checked, chosen and acknowledged; call it after ``confirm_inp``."""
+    return {"name": inp.name, "path": inp.path, "size": inp.size, "sha256": inp.sha256, "verified_at_export": True,
+            "acknowledged_topology_source": bool(inp.acknowledged), "acknowledgement": INP_ACKNOWLEDGE}
+
+
+def export_trial(inputs, analysis, run, path, token: int, cancel_event, inp: Optional[InpChoice] = None) -> TrialExport:
     """The archive of ``run`` at the new file ``path``; both sources must be the files that were read, before the
-    archive is written and again before it takes its name. Computes nothing and changes nothing but that one file."""
+    archive is written and again before it takes its name. Computes nothing and changes nothing but that one file.
+    An element-interpolation run also needs its INP, hashed again at the same two moments."""
+    element = te.is_element(run)
+
     def verify() -> None:
         am.confirm_sources(inputs, cancel_event)
+        if element:
+            confirm_inp(inp)
 
     try:
+        if element and (inp is None or inp.sha256 != run.mapping_info.get("inp_sha256")):
+            return TrialExport(token, error=INP_MISSING_FOR_EXPORT)
         verify()
-        written = te.write_archive(path, run, trial_export_provenance(inputs, analysis, cancel_event), verify)
+        provenance = trial_export_provenance(inputs, analysis, cancel_event)
+        if element:
+            provenance["inp"] = inp_provenance(inp)
+        written = te.write_archive(path, run, provenance, verify)
         return TrialExport(token, str(written))
     except am.StepCancelled:
         return TrialExport(token, cancelled=True)
@@ -439,16 +564,67 @@ def export_trial(inputs, analysis, run, path, token: int, cancel_event) -> Trial
 
 def trial_summary(run) -> str:
     grid, usable = run.grid, len(run.usable)
-    return (f"{len(run.point_ids)} measured points, grid {grid['counts'][0]} x {grid['counts'][1]}, pitch {grid['pitch']:.2f}, "
+    text = (f"{len(run.point_ids)} measured points, grid {grid['counts'][0]} x {grid['counts'][1]}, pitch {grid['pitch']:.2f}, "
             f"turned {grid['theta_deg']:.2f} deg in the scan plane. {len(run.experimental_numbers)} EXP modes against "
             f"{len(run.fe_numbers)} elastic FE modes. {usable} of {len(run.trials)} placements mapped every point; "
-            f"{len(run.trials) - usable} rejected. Distances in FE units.")
+            f"{len(run.trials) - usable} rejected.")
+    if te.is_element(run):
+        types = ", ".join(f"{k} {v}" for k, v in run.mapping_info["shell_types"].items())
+        return (f"{text} Mapping method: {METHOD_TEXT[tp.MAPPING_ELEMENT]} ({types}); points are not FE nodes. "
+                "Coordinates in FE units.")
+    return f"{text} Distances in FE units."
 
 
 def trial_mapping_rows(run) -> tuple:
+    """One row per placement. Under element interpolation there are no node counts or node distances: N/A."""
+    element = te.is_element(run)
     return tuple((t.name, FACE_TEXT[t.face], str(t.turn), f"{t.shift[0]:+g}", f"{t.shift[1]:+g}", f"{t.valid_points} of {t.points}",
-                  str(t.unique_nodes), f"{t.rms_distance:.3f}", f"{t.max_distance:.3f}", f"{t.edge_margin:.2f}",
+                  NOT_APPLICABLE if element else str(t.unique_nodes),
+                  NOT_APPLICABLE if element else f"{t.rms_distance:.3f}",
+                  NOT_APPLICABLE if element else f"{t.max_distance:.3f}", f"{t.edge_margin:.2f}",
                   "Mapped" if t.usable else f"Rejected: {t.rejected_because}") for t in run.trials)
+
+
+def trial_mapping_info_rows(run, inp: Optional[InpChoice]) -> tuple:
+    """What the result's mapping rests on; for the nearest node, only the method and its rule."""
+    if not te.is_element(run):
+        return ((METHOD_CAPTION, METHOD_TEXT[tp.MAPPING_NEAREST]),
+                ("Rule", "Each point takes the nearest FE node of the assumed face, within half a mesh diagonal "
+                         f"({run.half_mesh_diagonal:.4g} FE units), on a node of its own."))
+    info = run.mapping_info
+    accepted = sum(t.valid_points for t in run.usable)
+    rows = [(METHOD_CAPTION, METHOD_TEXT[tp.MAPPING_ELEMENT]),
+            ("Points accepted", f"{accepted} points in {len(run.usable)} of {len(run.trials)} placements"),
+            ("Element types used", ", ".join(f"{k}: {v}" for k, v in info["shell_types"].items())),
+            ("Element types left out", ", ".join(f"{k}: {v}" for k, v in info["other_types_left_out"].items()) or "none"),
+            ("Shell elements on each face", ", ".join(f"{k}: {v}" for k, v in info["face_elements"].items())),
+            ("INP", info["inp"]), ("INP SHA-256", info["inp_sha256"]),
+            ("Your statement", INP_ACKNOWLEDGE if inp is not None and inp.acknowledged else NOT_APPLICABLE),
+            ("Check against the FE package", f"node labels and coordinates match (largest difference "
+                                             f"{info['largest_coordinate_difference']:.3g}, allowance "
+                                             f"{info['coordinate_allowance']:.3g})"),
+            ("Acceptance", info["acceptance"]), ("Topology limitation", info["limitation"])]
+    return tuple(rows)
+
+
+def trial_point_rows(run, trial) -> tuple:
+    """Every point of one element-interpolation placement: its element, (xi, eta) and support, or why it maps nothing."""
+    if not te.is_element(run) or trial is None:
+        return ()
+    rows = []
+    for order, point in enumerate(run.point_ids):
+        located = bool(trial.element_ids[order])
+        x, y = trial.placed[order]
+        if trial.usable:
+            xi, eta = trial.parametric[order]
+            support = "; ".join(f"{node} x {weight:.4f}" for node, weight in trial.support[order])
+            rows.append((str(order + 1), str(point), f"{x:.3f}", f"{y:.3f}", trial.element_ids[order], f"{xi:.4f}",
+                         f"{eta:.4f}", support, TRIAL_POINT_IN))
+        else:
+            state = (TRIAL_POINT_IN if located else TRIAL_POINT_OUT) + f". Placement rejected: {trial.rejected_because}"
+            rows.append((str(order + 1), str(point), f"{x:.3f}", f"{y:.3f}", NOT_APPLICABLE, NOT_APPLICABLE,
+                         NOT_APPLICABLE, NOT_APPLICABLE, state))
+    return tuple(rows)
 
 
 def trial_matrix_headers(run) -> tuple:
@@ -525,8 +701,9 @@ def trial_shape_plot(run, trial, experimental_index: int, fe_index: int) -> byte
     fe_name = f"FE {run.fe_numbers[fe_index]}"
     size = max(6.0, min(60.0, 9000.0 / len(measured_line)))
     drawn = None
+    where = "interpolated at the points" if te.is_element(run) else "at the mapped nodes"
     for column, (values, title) in enumerate(((measured_line, f"{exp_name}, measured Z"),
-                                              (fe_line, f"{fe_name} at the mapped nodes"),
+                                              (fe_line, f"{fe_name} {where}"),
                                               (measured_line - fe_line, "Difference"))):
         axis = figure.add_subplot(1, 3, column + 1)
         drawn = axis.scatter(trial.placed[:, 0], trial.placed[:, 1], c=values, s=size, marker="s", cmap="RdBu_r",
@@ -549,4 +726,5 @@ def trial_shape_plot(run, trial, experimental_index: int, fe_index: int) -> byte
 
 __all__ = ["MAC_PLAIN", "READINESS_TITLE", "READY_QUESTIONS", "readiness_rows", "evidence_levels", "point_rows", "profile_lines", "profile_plot", "unavailable_reason",
            "TRIAL_LABEL", "TrialExport", "TrialOutcome", "export_trial", "run_trial", "trial_family_plot", "trial_mapping_rows", "trial_matrix_rows",
-           "trial_problem", "trial_shape_plot"]
+           "trial_problem", "trial_shape_plot", "InpChoice", "METHODS", "check_inp", "confirm_inp", "inp_text",
+           "trial_mapping_info_rows", "trial_point_rows"]

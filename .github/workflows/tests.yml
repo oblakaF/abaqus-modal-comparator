@@ -169,6 +169,12 @@ jobs:
             modules: >-
               test_orthotropic_nu_gui test_plate_direct_estimation test_universal_two_file_analysis test_new_gui1_qt
               test_isotropic_plate_estimation test_thin_plate_quick_estimation test_new_gui1_workspace
+          # MAC-MAPPING-03: the trial MAC mapping methods, their export and their page (test_new_gui1_workspace runs in the
+          # shard above)
+          - name: MAC mapping
+            modules: >-
+              test_fe_surface_mesh test_element_interpolation test_trial_point_mac test_trial_point_mac_export
+              test_new_gui_trial_mac_qt
     env:
       QT_QPA_PLATFORM: offscreen
       NEW_GUI_REQUIRE_QT: "1"

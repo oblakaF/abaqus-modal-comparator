@@ -574,6 +574,323 @@ class ExportTests(_Flow):
             self.assertEqual(window.stack.currentWidget().horizontalScrollBar().maximum(), 0, size)
 
 
+SHELL_TEXT, SHELL_COORDINATES = plate.shell_inp(8, instance_part=True)
+SHELL_TEXT = SHELL_TEXT.replace("*Instance, name=Plate-1,", "*Instance, name=Part-1,")  # the package's instance, any case
+
+
+def shell_nodes():
+    return [(label, x, y, 0.0) for label, (x, y) in SHELL_COORDINATES.items()]
+
+
+class _ElementFlow(_Flow):
+    """MAC-MAPPING-03: the same flow on a planar S8R plate, whose INP is written beside the inputs."""
+
+    nodes = staticmethod(shell_nodes)
+
+    def inp(self, text=SHELL_TEXT, name="plate shells.inp"):
+        path = self.inputs / name
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def chosen(self, card, path=None, acknowledge=True):
+        path = path or self.inp()
+        card.method_combo.setCurrentIndex(card.method_combo.findData(mp.METHOD_ELEMENT))
+        card.ask_inp_path = lambda: str(path)
+        card.choose_inp()
+        if acknowledge and card.inp_ack.isEnabled():
+            card.inp_ack.setChecked(True)
+        self.app.processEvents()
+        return path
+
+    def element_ran(self):
+        window, panel, card = self.ready()
+        path = self.chosen(card)
+        self.assertTrue(card.run(), card.inp_status.text())
+        self.finish(card)
+        self.assertIsNotNone(card.run_result, card.status.text())
+        return window, panel, card, path
+
+    def export(self, card, path):
+        card.ask_export_path = lambda: str(path)
+        result = card.export()
+        end = time.monotonic() + 120.0
+        while (card.busy() or card._exporting is not None) and time.monotonic() < end:
+            self.app.processEvents()
+            time.sleep(0.01)
+        self.app.processEvents()
+        return result
+
+
+class ElementMethodTests(_ElementFlow):
+    def test_two_explicit_methods_with_the_nearest_node_by_default(self):
+        _window, _panel, card = self.ready()
+        self.assertEqual([card.method_combo.itemText(i) for i in range(card.method_combo.count())],
+                         ["Nearest FE node", "Shell element interpolation"])
+        self.assertEqual(card.method(), mp.METHOD_NEAREST)
+        self.assertTrue(card.inp_box.isHidden())
+        self.assertTrue(card.run_button.isEnabled())
+        card.method_combo.setCurrentIndex(1)
+        self.assertFalse(card.inp_box.isHidden())
+        self.assertFalse(card.run_button.isEnabled())  # no INP: no run, and no fall-back to the nearest node
+        self.assertEqual(card.inp_status.text(), mp.INP_NEEDED)
+        self.assertIn("do not prove", card.inp_limitation.text())
+        with mock.patch.object(tp, "run_trials", side_effect=AssertionError("nothing runs without the INP")):
+            self.assertFalse(card.run())
+        card.method_combo.setCurrentIndex(0)
+        self.assertTrue(card.run_button.isEnabled())
+
+    def test_a_chosen_inp_is_checked_shown_and_needs_the_statement(self):
+        _window, _panel, card = self.ready()
+        path = self.chosen(card, acknowledge=False)
+        choice = card.inp_choice
+        self.assertTrue(choice.usable, choice.problem)
+        sha = base.sha(path)
+        self.assertEqual(choice.sha256, sha)
+        for words in ("plate shells.inp", sha, "S8R 320", "Node labels and coordinates match"):
+            self.assertIn(words, card.inp_label.text())
+        self.assertFalse(card.inp_ack.isChecked())  # never acknowledged in advance
+        self.assertEqual(card.inp_status.text(), mp.INP_NEEDS_ACK)
+        self.assertFalse(card.run_button.isEnabled())
+        card.inp_ack.setChecked(True)
+        self.assertEqual(card.inp_status.text(), "")
+        self.assertTrue(card.run_button.isEnabled())
+        self.assertEqual(path.read_text(encoding="utf-8"), SHELL_TEXT)  # read, never changed
+
+    def test_an_inp_of_another_topology_or_an_unreadable_one_is_refused(self):
+        _window, _panel, card = self.ready()
+        moved = SHELL_TEXT.replace("\n2, 0.0, 1.5, 0.\n", "\n2, 0.0, 1.6, 0.\n")
+        self.assertNotEqual(moved, SHELL_TEXT)
+        rotated = SHELL_TEXT.replace("name=Part-1, part=Plate\n", "name=Part-1, part=Plate\n0., 0., 0.\n0,0,0,0,0,1,90.\n")
+        for text, words in ((moved, "does not match the FE package"), (rotated, "cannot be used"),
+                            (SHELL_TEXT.replace("Part-1", "Part-9"), "does not match the FE package"),
+                            ("not an input file", "cannot be used")):
+            with self.subTest(words=words, text=text[:40]):
+                self.chosen(card, self.inp(text, "other.inp"))
+                self.assertIn(words, card.inp_status.text())
+                self.assertFalse(card.inp_ack.isEnabled())
+                self.assertFalse(card.run_button.isEnabled())
+                self.assertFalse(card.run())
+        self.chosen(card, self.inp(SHELL_TEXT, "missing.inp")).unlink()
+        self.chosen(card, self.inputs / "missing.inp")
+        self.assertIn("could not be read", card.inp_status.text())
+
+
+class ElementRunTests(_ElementFlow):
+    def test_the_result_shows_the_method_the_inp_elements_xi_eta_and_weights(self):
+        _window, panel, card, path = self.element_ran()
+        run = card.run_result
+        from services import fe_surface_mesh as fsm
+        expected = tp.run_trials(*mp.trial_modes(panel.inputs, panel.analysis), shell_model=fsm.read_inp(path))
+        self.assertEqual((run.mapping, len(run.trials), len(run.usable)), (tp.MAPPING_ELEMENT, 40, 40))
+        self.assertEqual(run.label, tp.LABEL)
+        self.assertEqual([t.name for t in run.trials], [t.name for t in expected.trials])
+        for got, want in zip(run.trials, expected.trials):
+            np.testing.assert_array_equal(got.mac, want.mac)
+        self.assertIn("Mapping method: Shell element interpolation (S8R 320); points are not FE nodes", card.summary.text())
+        info = dict(cells(card.info_table))
+        self.assertEqual(info["Mapping method"], "Shell element interpolation")
+        self.assertEqual(info["Points accepted"], "1000 points in 40 of 40 placements")
+        self.assertEqual(info["Element types used"], "S8R: 320")
+        self.assertEqual(info["INP SHA-256"], base.sha(path))
+        self.assertEqual(info["Your statement"], mp.INP_ACKNOWLEDGE)
+        self.assertIn("does not prove", info["Topology limitation"])
+        for row in cells(card.mapping_table):  # no node count or node distance is shown as a measurement
+            self.assertEqual(row[6:9], ["N/A", "N/A", "N/A"])
+            self.assertEqual((row[5], row[10]), ("25 of 25", "Mapped"))
+        card.trial_combo.setCurrentIndex(6)
+        self.app.processEvents()
+        trial = run.trials[6]
+        rows = cells(card.point_table)
+        self.assertEqual(len(rows), 25)
+        for order, row in enumerate(rows):
+            self.assertEqual(row[1], run.point_ids[order])
+            self.assertEqual(row[4], trial.element_ids[order])
+            self.assertEqual(row[5:7], [f"{v:.4f}" for v in trial.parametric[order]])
+            self.assertEqual(row[7], "; ".join(f"{n} x {w:.4f}" for n, w in trial.support[order]))
+            self.assertEqual(row[8], mp.TRIAL_POINT_IN)
+        self.assertFalse(card.points_title.isHidden())
+        self.assertEqual(card.run_result.families, (("T0_C", "T2_C", "B0_C", "B2_C"), ("T1_C", "T3_C", "B1_C", "B3_C")))
+        shown = " ".join(label.text() for label in card.findChildren(QLabel)).lower()
+        for word in ("best", "preferred", "recommended", "most likely", "correct placement"):
+            self.assertNotIn(word, shown, word)
+
+    def test_rejected_points_are_shown_with_their_reasons(self):
+        _window, _panel, card = self.ready()
+        self.chosen(card)
+        real = tp.run_trials
+        with mock.patch.object(tp, "run_trials", side_effect=lambda *a, **k: real(*a, scale=1600.0, **k)):
+            self.assertTrue(card.run())
+            self.finish(card)
+        run = card.run_result
+        rejected = [i for i, t in enumerate(run.trials) if not t.usable]
+        self.assertTrue(rejected)
+        card.trial_combo.setCurrentIndex(rejected[0])
+        self.app.processEvents()
+        trial = run.trials[rejected[0]]
+        rows = cells(card.point_table)
+        self.assertEqual(len(rows), 25)
+        for row in rows:
+            self.assertEqual(row[4:8], ["N/A"] * 4)
+            self.assertIn(f"Placement rejected: {trial.rejected_because}", row[8])
+        self.assertTrue(any(row[8].startswith(mp.TRIAL_POINT_OUT) for row in rows))
+        self.assertIsNone(card.matrix_table)
+
+    def test_the_nearest_node_result_has_no_element_table_and_both_methods_run_in_one_session(self):
+        _window, _panel, card = self.ready()
+        self.assertTrue(card.run())
+        self.finish(card)
+        self.assertEqual(card.run_result.mapping, tp.MAPPING_NEAREST)  # S8R mid-side nodes: rejected by distance
+        self.assertEqual(len(card.run_result.usable), 0)
+        self.assertEqual(dict(cells(card.info_table))["Mapping method"], "Nearest FE node")
+        self.assertIsNone(card.point_table)
+        self.assertTrue(card.points_title.isHidden())
+        self.chosen(card)
+        self.assertTrue(card.run())
+        self.finish(card)
+        self.assertEqual((card.run_result.mapping, len(card.run_result.usable)), (tp.MAPPING_ELEMENT, 40))
+
+    def test_a_trial_that_does_not_use_the_inp_is_never_shown(self):
+        _window, _panel, card = self.ready()
+        self.chosen(card)
+        real = tp.run_trials
+        with mock.patch.object(tp, "run_trials", side_effect=lambda fe, exp, cancel, **_k: real(fe, exp, cancel)):
+            self.assertTrue(card.run())
+            self.finish(card)
+        self.assertIsNone(card.run_result)
+        self.assertEqual(card.status.text(), mp.INP_NOT_USED)
+
+    def test_an_inp_changed_before_or_during_the_run_gives_no_value(self):
+        _window, _panel, card = self.ready()
+        path = self.chosen(card)
+        path.write_text(SHELL_TEXT + "** changed\n", encoding="utf-8")
+        with mock.patch.object(tp, "run_trials", side_effect=AssertionError("a changed INP is not used")):
+            self.assertTrue(card.run())
+            self.finish(card)
+        self.assertIsNone(card.run_result)
+        self.assertEqual(card.status.text(), mp.INP_CHANGED)
+        self.assertIsNone(card.inp_choice)  # chosen, checked and acknowledged again
+        self.assertFalse(card.run_button.isEnabled())
+        path = self.chosen(card, self.inp())
+        real = tp.run_trials
+
+        def then_changed(*args, **kwargs):
+            run = real(*args, **kwargs)
+            path.write_text(SHELL_TEXT + "** changed again\n", encoding="utf-8")
+            return run
+
+        with mock.patch.object(tp, "run_trials", side_effect=then_changed):
+            self.assertTrue(card.run())
+            self.finish(card)
+        self.assertIsNone(card.run_result)
+        self.assertEqual(card.status.text(), mp.INP_CHANGED)
+
+    def test_cancel_and_controls_locked_while_running(self):
+        window, _panel, card = self.ready()
+        self.chosen(card)
+        started = threading.Event()
+
+        def slow(_fe, _experimental, cancel_event=None, **_more):
+            started.set()
+            cancel_event.wait(30)
+            raise tp.TrialCancelled()
+
+        with mock.patch.object(tp, "run_trials", side_effect=slow):
+            self.assertTrue(card.run())
+            self.assertTrue(started.wait(30))
+            self.app.processEvents()
+            self.assertFalse(card.method_combo.isEnabled())
+            self.assertFalse(card.inp_button.isEnabled())
+            self.assertFalse(card.inp_ack.isEnabled())
+            self.assertFalse(card.choose_inp())
+            card.cancel()
+            self.finish(card)
+        self.assertIsNone(card.run_result)
+        self.assertEqual(card.status.text(), mp.TRIAL_CANCELLED)
+        self.assertTrue(card.run_button.isEnabled())  # the checked, acknowledged INP stays chosen for these data
+        self.assertFalse(window.busy())
+
+    def test_a_new_analysis_removes_the_values_and_the_inp_choice(self):
+        _window, panel, card, _path = self.element_ran()
+        self.run_analysis(panel)
+        self.assertIsNone(card.run_result)
+        self.assertIsNone(card.run_inp)
+        self.assertIsNone(card.inp_choice)
+        self.assertFalse(card.inp_ack.isChecked())
+        self.assertEqual(card.method(), mp.METHOD_ELEMENT)
+        self.assertEqual(card.inp_status.text(), mp.INP_NEEDED)
+        self.assertFalse(card.run_button.isEnabled())
+        self.assertFalse(card.export_button.isEnabled())
+
+    def test_the_element_controls_do_not_make_the_page_scroll_sideways(self):
+        window, _panel, card, _path = self.element_ran()
+        for size in ((900, 680), (1366, 768)):
+            window.resize(*size)
+            self.app.processEvents()
+            self.assertFalse(card.inp_box.isHidden())
+            self.assertEqual(window.stack.currentWidget().horizontalScrollBar().maximum(), 0, size)
+
+
+class ElementExportTests(_ElementFlow):
+    def test_the_archive_is_the_versioned_element_format_with_the_inp(self):
+        _window, panel, card, path = self.element_ran()
+        run, target = card.run_result, self.inputs / "element trials.zip"
+        self.assertTrue(self.export(card, target))
+        self.assertEqual(card.export_status.text(), f"Exported to {target}")
+        with zipfile.ZipFile(target) as archive:
+            names = archive.namelist()
+            manifest = json.loads(archive.read("manifest.json"))
+            readme = archive.read("README.txt").decode("utf-8-sig")
+            points = list(csv.reader(io.StringIO(archive.read("point_mapping.csv").decode("utf-8-sig"))))
+            self.assertNotIn(path.read_bytes(), [archive.read(n) for n in names])  # the INP is not copied
+        self.assertIn("interpolation_weights.csv", names)
+        self.assertEqual(manifest["schema"], te.SCHEMA_ELEMENT)
+        inp = manifest["mapping"]["inp"]
+        self.assertEqual((inp["sha256"], inp["name"], inp["verified_at_export"], inp["acknowledged_topology_source"]),
+                         (base.sha(path), "plate shells.inp", True, True))
+        self.assertEqual(inp["path"], str(path))
+        self.assertIn("does not prove", manifest["mapping"]["topology_limitation"])
+        self.assertEqual(manifest["sources"]["experimental"]["sha256"], base.sha(self.exp_path))
+        self.assertIn(base.sha(path), readme)
+        self.assertEqual(len(points), 1 + 40 * 25)
+        header = points[0]
+        self.assertNotIn("assumed_fe_node_id", header)
+        first = dict(zip(header, points[1]))
+        self.assertEqual(first["assumed_fe_element_id"], run.trials[0].element_ids[0])
+
+    def test_an_inp_changed_after_the_run_is_not_exported_and_the_values_go(self):
+        _window, _panel, card, path = self.element_ran()
+        path.write_text(SHELL_TEXT + "** later\n", encoding="utf-8")
+        with mock.patch.object(te, "write_archive", side_effect=AssertionError("a changed INP is not exported")):
+            self.export(card, self.inputs / "stale.zip")
+        self.assertFalse((self.inputs / "stale.zip").exists())
+        self.assertIsNone(card.run_result)
+        self.assertEqual(card.status.text(), mp.INP_CHANGED)
+        self.assertIsNone(card.inp_choice)
+        self.assertFalse(card.export_button.isEnabled())
+
+    def test_an_inp_changed_while_the_archive_is_written_leaves_no_archive(self):
+        _window, _panel, card, path = self.element_ran()
+        real = te.build_files
+
+        def then_changed(*args, **kwargs):
+            files = real(*args, **kwargs)
+            path.write_text(SHELL_TEXT + "** meanwhile\n", encoding="utf-8")
+            return files
+
+        with mock.patch.object(te, "build_files", side_effect=then_changed):
+            self.export(card, self.inputs / "late.zip")
+        self.assertEqual(sorted(p.name for p in self.inputs.iterdir() if p.suffix in (".zip", ".partial")), [])
+        self.assertIsNone(card.run_result)
+        self.assertEqual(card.status.text(), mp.INP_CHANGED)
+
+    def test_an_element_result_without_its_inp_is_not_exported(self):
+        _window, panel, card, _path = self.element_ran()
+        outcome = mp.export_trial(panel.inputs, panel.analysis, card.run_result, self.inputs / "no inp.zip", 1,
+                                  threading.Event())
+        self.assertEqual(outcome.error, mp.INP_MISSING_FOR_EXPORT)
+        self.assertFalse((self.inputs / "no inp.zip").exists())
+
+
 class SeparationTests(r2._Project):
     """PREVIEW-01-MAC-TRIAL-SEPARATION-01: beside a comparison with mode pairs the exploratory card is closed until it is
     opened on purpose, so its label is not read as the status of the registered comparison."""

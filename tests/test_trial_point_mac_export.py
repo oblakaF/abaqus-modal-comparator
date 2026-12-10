@@ -328,6 +328,186 @@ class SafeWriteTests(_Folder):
         self.assertEqual(self.left(), [])
 
 
+def element_run(scale: float = tp.EXPERIMENTAL_TO_FE):
+    """MAC-MAPPING-03: a trial mapped by S8R interpolation on the synthetic plate, and the provenance its export needs."""
+    from services import fe_surface_mesh as fsm
+
+    text, coordinates = plate.shell_inp(8)
+    model = fsm.parse_inp(text, "s8r_plate.inp")
+    run = tp.run_trials(plate.shell_fe_modes(coordinates, shape=plate.polynomial), plate.experimental_modes(), scale=scale,
+                        shell_model=model)
+    provenance = dict(PROVENANCE, inp={"name": "s8r_plate.inp", "path": "D:/synthetic/s8r_plate.inp", "size": len(text),
+                                       "sha256": model.sha256, "verified_at_export": True,
+                                       "acknowledged_topology_source": True,
+                                       "acknowledgement": "I state that this INP is the topology source of this ODB."})
+    return run, provenance, coordinates
+
+
+class ElementArchiveTests(_Folder):
+    """MAC-MAPPING-03: the versioned archive of an element-interpolation trial; its data exactly as the run holds them."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.run_, cls.provenance, cls.coordinates = element_run()
+
+    def setUp(self):
+        super().setUp()
+        te.write_archive(self.target, self.run_, self.provenance)
+        self.files = members(self.target)
+
+    def test_the_archive_names_the_element_files_and_never_an_fe_node_column(self):
+        self.assertEqual(list(self.files), ["README.txt", "manifest.json", "placements.csv", "point_mapping.csv",
+                                            "interpolation_weights.csv", "families.csv"]
+                         + [f"matrices/{t.name}.csv" for t in self.run_.trials])
+        for headers in (te.ELEMENT_PLACEMENT_HEADERS, te.ELEMENT_POINT_HEADERS, te.WEIGHT_HEADERS):
+            self.assertFalse([h for h in headers if "fe_node_id" in h and h != "support_fe_node_id"], headers)
+            for word in ("distance", "different_fe_nodes", "near_a_node"):
+                self.assertFalse([h for h in headers if word in h], (word, headers))
+
+    def test_the_manifest_is_versioned_and_names_the_inp_and_the_limitation(self):
+        manifest = json.loads(self.files["manifest.json"])
+        info = self.run_.mapping_info
+        self.assertEqual((manifest["schema"], manifest["label"]), ("trial-mac-export/2", LABEL))
+        mapping = manifest["mapping"]
+        self.assertEqual(mapping["method"], tp.MAPPING_ELEMENT)
+        self.assertIs(mapping["points_are_fe_nodes"], False)
+        self.assertEqual(mapping["inp"]["sha256"], info["inp_sha256"])
+        self.assertEqual(mapping["inp"]["file"], "s8r_plate.inp")
+        self.assertIs(mapping["inp"]["acknowledged_topology_source"], True)
+        self.assertIs(mapping["inp"]["verified_at_export"], True)
+        self.assertEqual(mapping["topology_limitation"], info["limitation"])
+        self.assertIn("does not prove", mapping["topology_limitation"])
+        self.assertEqual(mapping["shell_types"], {"S8R": 320})
+        self.assertEqual(mapping["acceptance"], tp.ELEMENT_ACCEPTANCE)
+        self.assertNotIn("distance_limit_half_mesh_diagonal", manifest["assumptions"])
+        self.assertEqual(manifest["placements"]["usable"], [t.name for t in self.run_.trials])
+        self.assertEqual(set(manifest["files"]), set(self.files) - {"README.txt", "manifest.json"})
+
+    def test_the_readme_states_the_method_the_inp_and_the_limitation(self):
+        text = self.files["README.txt"].decode("utf-8-sig")
+        self.assertTrue(text.startswith(LABEL + "\n"))
+        for words in ("SHELL ELEMENT INTERPOLATION", "NOT an FE node", self.run_.mapping_info["inp_sha256"],
+                      "s8r_plate.inp", "does not prove", "acknowledged it as the topology source", "S8R 320",
+                      "interpolation_weights.csv", "No placement is selected, preferred or put in an order"):
+            self.assertIn(words, text)
+        self.assertNotIn("takes the nearest FE node", text)
+        self.assertNotIn("ASSUMED FE node", text)
+
+    def test_every_point_has_its_element_natural_coordinates_and_weights_exactly(self):
+        rows = table(self.files["point_mapping.csv"])
+        self.assertEqual(tuple(rows[0]), te.ELEMENT_POINT_HEADERS)
+        self.assertEqual(len(rows), 1 + 40 * 25)
+        body = iter(rows[1:])
+        for trial in self.run_.trials:
+            for order, point in enumerate(self.run_.point_ids):
+                cell = dict(zip(rows[0], next(body)))
+                self.assertEqual((cell["placement"], int(cell["point_order"]), cell["exp_point_id"]),
+                                 (trial.name, order + 1, point))
+                self.assertEqual((cell["mapping_method"], cell["point_state"], cell["assumed_fe_element_id"]),
+                                 (tp.MAPPING_ELEMENT, te.IN_ELEMENT, trial.element_ids[order]))
+                self.assertEqual((float(cell["xi"]), float(cell["eta"])), tuple(trial.parametric[order]))
+                support = [part.rsplit("=", 1) for part in cell["support_nodes"].split(";")]
+                self.assertEqual([(n, float(w)) for n, w in support], list(trial.support[order]))
+                self.assertEqual((float(cell["placed_fe_x"]), float(cell["placed_fe_y"])), tuple(trial.placed[order]))
+
+    def test_the_reopened_weights_rebuild_the_exported_fe_values_exactly(self):
+        rows = table(self.files["interpolation_weights.csv"])
+        self.assertEqual(tuple(rows[0]), te.WEIGHT_HEADERS)
+        self.assertEqual(len(rows) - 1, sum(len(s) for t in self.run_.usable for s in t.support))
+        fe = plate.shell_fe_modes(self.coordinates, shape=plate.polynomial)
+        row_of = {str(node): k for k, node in enumerate(fe[0].node_ids)}
+        values = np.column_stack([np.asarray(m.vectors)[:, 2] for m in fe])
+        rebuilt: dict = {}
+        for status, placement, order, _point, element, node, weight in rows[1:]:
+            self.assertEqual(status, "UNCONFIRMED")
+            key = (placement, int(order) - 1)
+            rebuilt[key] = rebuilt.get(key, 0) + float(weight) * values[row_of[node]]
+            self.assertEqual(element, self.run_.trial(placement).element_ids[int(order) - 1])
+        for trial in self.run_.trials:
+            sign = 1.0 if trial.face == "T" else -1.0
+            got = np.array([sign * rebuilt[(trial.name, k)] for k in range(trial.points)])
+            np.testing.assert_allclose(got, trial.fe_at, rtol=0, atol=1e-13, err_msg=trial.name)
+            matrix = table(self.files[f"matrices/{trial.name}.csv"])
+            np.testing.assert_array_equal(np.array([[float(v) for v in r[2:]] for r in matrix[1:]]), trial.mac)
+
+    def test_placements_carry_the_method_and_no_node_distances(self):
+        rows = table(self.files["placements.csv"])
+        self.assertEqual(tuple(rows[0]), te.ELEMENT_PLACEMENT_HEADERS)
+        for row, trial in zip(rows[1:], self.run_.trials):
+            cell = dict(zip(rows[0], row))
+            self.assertEqual((cell["placement"], cell["mapping_method"], int(cell["points_inside_and_in_one_shell_element"]),
+                              cell["usable"]), (trial.name, tp.MAPPING_ELEMENT, 25, "yes"))
+
+
+class ElementRejectedAndRefusedTests(_Folder):
+    def test_a_rejected_placement_has_no_element_no_coordinates_and_no_weights(self):
+        run, provenance, _coordinates = element_run(scale=1600.0)
+        rejected = {t.name for t in run.trials if not t.usable}
+        self.assertTrue(rejected)
+        te.write_archive(self.target, run, provenance)
+        files = members(self.target)
+        for row in table(files["point_mapping.csv"])[1:]:
+            cell = dict(zip(te.ELEMENT_POINT_HEADERS, row))
+            if cell["placement"] in rejected:
+                self.assertTrue(cell["placement_state"].startswith("rejected: "))
+                self.assertEqual((cell["assumed_fe_element_id"], cell["xi"], cell["eta"], cell["support_nodes"]),
+                                 ("", "", "", ""))
+                self.assertIn(cell["point_state"], (te.IN_ELEMENT, te.NOT_IN_ELEMENT))
+        self.assertFalse({r[1] for r in table(files["interpolation_weights.csv"])[1:]} & rejected)
+        states = {dict(zip(te.ELEMENT_POINT_HEADERS, r))["point_state"] for r in table(files["point_mapping.csv"])[1:]}
+        self.assertIn(te.NOT_IN_ELEMENT, states)
+
+    def test_incomplete_or_inconsistent_records_are_refused_and_nothing_is_written(self):
+        run, provenance, _coordinates = element_run()
+        first = run.trials[0]
+        bad_support = ((("PART-1-1:1", 0.5),),) + first.support[1:]
+        info = dict(run.mapping_info)
+        info.pop("inp_sha256")
+        cases = {
+            "no INP provenance": (run, PROVENANCE),
+            "another INP": (run, dict(provenance, inp=dict(provenance["inp"], sha256="0" * 64))),
+            "not acknowledged": (run, dict(provenance, inp=dict(provenance["inp"], acknowledged_topology_source=False))),
+            "no INP identity": (replace(run, mapping_info=info), provenance),
+            "a point as an FE node": (replace(run, trials=(replace(first, node_ids=("PART-1-1:1",) * 25),) + run.trials[1:]),
+                                      provenance),
+            "weights not summing to one": (replace(run, trials=(replace(first, support=bad_support),) + run.trials[1:]),
+                                           provenance),
+            "a point without element": (replace(run, trials=(replace(first, element_ids=("",) + first.element_ids[1:]),)
+                                                + run.trials[1:]), provenance),
+            "missing natural coordinates": (replace(run, trials=(replace(first, parametric=None),) + run.trials[1:]),
+                                            provenance),
+            "one record short": (replace(run, trials=(replace(first, support=first.support[:-1]),) + run.trials[1:]),
+                                 provenance),
+            "mixed methods": (replace(run, trials=(replace(first, mapping=tp.MAPPING_NEAREST),) + run.trials[1:]),
+                              provenance),
+            "unknown method": (replace(run, mapping="something else"), provenance),
+        }
+        for name, (candidate, given) in cases.items():
+            with self.subTest(name), self.assertRaises(te.ExportRefused):
+                te.write_archive(self.target, candidate, given)
+            self.assertEqual(self.left(), [], name)
+
+    def test_a_nearest_node_run_with_element_records_is_refused(self):
+        run = tp.run_trials(plate.fe_modes(), plate.experimental_modes())
+        first = replace(run.trials[0], element_ids=("E",) * 25)
+        with self.assertRaisesRegex(te.ExportRefused, "element-interpolation records in a nearest-node trial"):
+            te.write_archive(self.target, replace(run, trials=(first,) + run.trials[1:]), PROVENANCE)
+        self.assertEqual(self.left(), [])
+
+    def test_the_nearest_node_archive_is_unchanged_by_the_second_format(self):
+        run = tp.run_trials(plate.fe_modes(), plate.experimental_modes())
+        files = te.build_files(run, PROVENANCE, created="2026-01-01T00:00:00Z")
+        manifest = json.loads(files["manifest.json"])
+        self.assertEqual(manifest["schema"], "trial-mac-export/1")
+        self.assertNotIn("mapping", manifest)
+        self.assertNotIn("interpolation_weights.csv", files)
+        self.assertEqual(table(files["point_mapping.csv"])[0], list(te.POINT_HEADERS))
+        self.assertEqual(table(files["placements.csv"])[0], list(te.PLACEMENT_HEADERS))
+        self.assertIn("takes the nearest FE node of the assumed face", files["README.txt"].decode("utf-8-sig"))
+        self.assertEqual(files, te.build_files(run, dict(PROVENANCE, inp={"sha256": "x"}), created="2026-01-01T00:00:00Z")
+                         | {"manifest.json": files["manifest.json"]})
+
+
 class SourceGuards(unittest.TestCase):
     def test_the_export_computes_nothing_starts_nothing_and_chooses_nothing(self):
         text = (ROOT / "src" / "services" / "trial_mac_export.py").read_text(encoding="utf-8")

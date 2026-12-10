@@ -377,7 +377,10 @@ class SeparationTests(unittest.TestCase):
     # shape packs; it writes only the export files the user asks for and starts no process
     # TRIAL-MAC-EXPORT-1: trial_mac_export takes numpy and trial_point_mac's constants only; it computes no MAC, starts no
     # process and writes only the one new ZIP file the user asks for
-    REVIEWED_SERVICES = {"mac_points_model.py": {"analysis_project", "trial_mac_export", "trial_point_mac"},
+    # MAC-MAPPING-03: mac_points_model reads and checks the INP the person chooses with fe_surface_mesh (read only; it
+    # writes nothing and starts no process); mac_points_panel takes no service of its own
+    REVIEWED_SERVICES = {"mac_points_model.py": {"analysis_project", "fe_surface_mesh", "trial_mac_export",
+                                                 "trial_point_mac"},
                          "materials_study_model.py": {"materials_project"},
                          "materials_study_panel.py": {"analysis_project", "materials_project"},
                          "materials_workspace_model.py": {"odb_import_service"},

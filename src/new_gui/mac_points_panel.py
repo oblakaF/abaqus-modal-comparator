@@ -6,13 +6,15 @@ point correspondence, the coverage, the pictures of a chosen pair and the line p
 
 from __future__ import annotations
 
+from dataclasses import replace
 import html
 from pathlib import Path
 import threading
 from typing import Optional
 
 from PySide6.QtCore import QObject, Qt, Signal
-from PySide6.QtWidgets import QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (QCheckBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QVBoxLayout,
+                               QWidget)
 
 from new_gui import comparison_model as cm
 from new_gui import mac_points_model as mp
@@ -71,7 +73,11 @@ class TrialMacCard(QFrame):
         self._export_bridge = _Bridge(self)
         self._export_bridge.done.connect(self._exported)
         self.ask_export_path = self._export_dialog_path
-        self.mapping_table = self.matrix_table = None
+        self.ask_inp_path = self._inp_dialog_path
+        self.inp_choice: Optional[mp.InpChoice] = None  # MAC-MAPPING-03: the INP chosen for element interpolation
+        self._inp_key = None  # the data it was checked against
+        self.run_inp: Optional[mp.InpChoice] = None  # the INP of the element-interpolation result shown
+        self.mapping_table = self.matrix_table = self.info_table = self.point_table = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(8)
@@ -95,6 +101,45 @@ class TrialMacCard(QFrame):
         outer.addWidget(self.body)
         layout.addWidget(self._badge())
         layout.addWidget(_label(mp.TRIAL_NOTE, "hint"))
+        methods = QGridLayout()
+        methods.setColumnStretch(1, 1)
+        self.method_combo = _combo("trialMacMethod")
+        for value, text in mp.METHODS:
+            self.method_combo.addItem(text, value)
+        self.method_combo.currentIndexChanged.connect(lambda _index: self._method_changed())
+        methods.addWidget(QLabel(mp.METHOD_CAPTION), 0, 0)
+        methods.addWidget(self.method_combo, 0, 1)
+        layout.addLayout(methods)
+        self.inp_box = QWidget()
+        self.inp_box.setObjectName("trialMacInpBox")
+        box = QVBoxLayout(self.inp_box)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(6)
+        box.addWidget(_label(mp.INP_NOTE, "hint"))
+        row = QHBoxLayout()
+        self.inp_button = QPushButton(mp.INP_CHOOSE)
+        self.inp_button.setObjectName("trialMacChooseInp")
+        self.inp_button.clicked.connect(lambda: self.choose_inp())
+        row.addWidget(self.inp_button)
+        row.addStretch(1)
+        box.addLayout(row)
+        self.inp_label = _label("", "hint")
+        box.addWidget(self.inp_label)
+        self.inp_limitation = _label(mp.INP_LIMITATION, "warnings")
+        box.addWidget(self.inp_limitation)
+        row = QHBoxLayout()  # the statement wraps beside its box: a check box's own text would widen the page at 900 px
+        self.inp_ack = QCheckBox(mp.INP_ACKNOWLEDGE_BOX)
+        self.inp_ack.setObjectName("trialMacInpAck")
+        self.inp_ack.setAccessibleName(mp.INP_ACKNOWLEDGE)
+        self.inp_ack.setToolTip(mp.INP_ACKNOWLEDGE)
+        self.inp_ack.toggled.connect(lambda _checked: self._buttons())
+        row.addWidget(self.inp_ack, 0, Qt.AlignmentFlag.AlignTop)
+        self.inp_ack_text = _label(mp.INP_ACKNOWLEDGE, "hint")
+        row.addWidget(self.inp_ack_text, 1)
+        box.addLayout(row)
+        self.inp_status = _label("", "warnings")
+        box.addWidget(self.inp_status)
+        layout.addWidget(self.inp_box)
         row = QHBoxLayout()
         self.run_button, self.cancel_button = QPushButton(mp.TRIAL_RUN), QPushButton(mp.TRIAL_CANCEL)
         self.run_button.setObjectName("trialMacRun")
@@ -123,6 +168,9 @@ class TrialMacCard(QFrame):
         inner.setSpacing(8)
         self.summary = _label("", "hint")
         inner.addWidget(self.summary)
+        inner.addWidget(_label(mp.TRIAL_MAPPING_INFO_TITLE, "sectionTitle"))
+        self.info_box = QVBoxLayout()
+        inner.addLayout(self.info_box)
         inner.addWidget(_label(mp.TRIAL_MAPPING_TITLE, "sectionTitle"))
         inner.addWidget(self._badge())
         self.mapping_box = QVBoxLayout()
@@ -148,6 +196,10 @@ class TrialMacCard(QFrame):
         inner.addLayout(choices)
         self.matrix_box = QVBoxLayout()
         inner.addLayout(self.matrix_box)
+        self.points_title = _label(mp.TRIAL_POINTS_TITLE, "sectionTitle")
+        inner.addWidget(self.points_title)
+        self.point_box = QVBoxLayout()
+        inner.addLayout(self.point_box)
         inner.addWidget(_label(mp.TRIAL_SHAPE_NOTE, "hint"))
         self.shape_image = ImageView()
         inner.addWidget(self.shape_image)
@@ -167,6 +219,62 @@ class TrialMacCard(QFrame):
 
     def problem(self) -> str:
         return mp.trial_problem(self.analyze.analysis, self.analyze.inputs, self.analyze.snapshot is not None)
+
+    # ---------------------------------------------------------------------------------- MAC-MAPPING-03: mapping method
+
+    def method(self) -> str:
+        return self.method_combo.currentData() or mp.METHOD_NEAREST
+
+    def element_chosen(self) -> bool:
+        return self.method() == mp.METHOD_ELEMENT
+
+    def mapping_problem(self) -> str:
+        """Why the chosen method cannot run now, or ''. The nearest node needs nothing more."""
+        if not self.element_chosen():
+            return ""
+        choice = self.inp_choice
+        if choice is None:
+            return mp.INP_NEEDED
+        if choice.problem:
+            return choice.problem
+        if not self._same_data(self._inp_key):
+            return mp.INP_OTHER_DATA
+        if not self.inp_ack.isChecked():
+            return mp.INP_NEEDS_ACK
+        return ""
+
+    def _same_data(self, key) -> bool:
+        now = self._current_key()
+        return key is not None and now is not None and key[0] is now[0] and key[1:] == now[1:]
+
+    def _inp_dialog_path(self) -> str:
+        path, _filter = QFileDialog.getOpenFileName(self, mp.INP_CHOOSE, "", mp.INP_FILTER)
+        return path
+
+    def choose_inp(self) -> bool:
+        """Read and check an INP the person names; nothing runs. A new choice is never acknowledged in advance."""
+        if self._cancel is not None or self._exporting is not None or not self.inp_button.isEnabled():
+            return False
+        path = self.ask_inp_path()
+        key = self._current_key()
+        if not path or key is None:
+            return False
+        self.inp_choice = mp.check_inp(path, self.analyze.inputs, self.analyze.analysis)
+        self._inp_key = key
+        self.inp_ack.setChecked(False)
+        self.inp_label.setText(mp.inp_text(self.inp_choice))
+        self._buttons()
+        return self.inp_choice.usable
+
+    def _drop_inp(self) -> None:
+        self.inp_choice, self._inp_key = None, None
+        self.inp_ack.blockSignals(True)
+        self.inp_ack.setChecked(False)
+        self.inp_ack.blockSignals(False)
+        self.inp_label.setText("")
+
+    def _method_changed(self) -> None:
+        self._buttons()
 
     def _current_key(self):
         analysis, inputs = self.analyze.analysis, self.analyze.inputs
@@ -191,6 +299,8 @@ class TrialMacCard(QFrame):
         if stale:
             self._stop()
             self._clear()
+        if self.inp_choice is not None and not self._same_data(self._inp_key):
+            self._drop_inp()  # checked against data no longer shown: chosen and acknowledged again, or not used
         if self.analyze.analysis is not self._seen:  # another result: closed again, unless a trial of these data still runs
             self._seen = self.analyze.analysis
             self.toggle.blockSignals(True)
@@ -203,10 +313,19 @@ class TrialMacCard(QFrame):
 
     def _buttons(self) -> None:
         running = self._cancel is not None
-        self.run_button.setEnabled(not running and not self.problem())
+        self.run_button.setEnabled(not running and not self.problem() and not self.mapping_problem())
         self.cancel_button.setEnabled(running)
         exporting = self._exporting is not None
         self.run_button.setEnabled(self.run_button.isEnabled() and not exporting)
+        idle = not running and not exporting
+        self.method_combo.setEnabled(idle)
+        self.inp_box.setVisible(self.element_chosen())
+        self.inp_button.setEnabled(idle and self._current_key() is not None)
+        self.inp_ack.setEnabled(idle and self.inp_choice is not None and self.inp_choice.usable
+                                and self._same_data(self._inp_key))
+        self.inp_status.setText(self.mapping_problem() if self.element_chosen() else "")
+        self.inp_status.setVisible(bool(self.inp_status.text()))
+        self.inp_label.setVisible(bool(self.inp_label.text()))
         self.export_button.setEnabled(self.run_result is not None and not running and not exporting
                                       and self._same(self._current_key()))
         registered = self.registered()
@@ -229,12 +348,12 @@ class TrialMacCard(QFrame):
     def _clear(self) -> None:
         self._stop_export()
         self.export_status.setText("")
-        self.run_result, self._key = None, None
+        self.run_result, self._key, self.run_inp = None, None, None
         for combo in (self.trial_combo, self.exp_combo, self.fe_combo):
             combo.blockSignals(True)
             combo.clear()
             combo.blockSignals(False)
-        for name in ("mapping_table", "matrix_table"):
+        for name in ("mapping_table", "matrix_table", "info_table", "point_table"):
             table = getattr(self, name)
             if table is not None:
                 table.setParent(None)
@@ -244,8 +363,9 @@ class TrialMacCard(QFrame):
         self.shape_image.clear_image()
 
     def run(self) -> bool:
-        if self._cancel is not None or self._exporting is not None or self.problem():
+        if self._cancel is not None or self._exporting is not None or self.problem() or self.mapping_problem():
             return False
+        inp = replace(self.inp_choice, acknowledged=True) if self.element_chosen() else None
         self._clear()
         self._key = self._current_key()
         self.token += 1
@@ -254,7 +374,10 @@ class TrialMacCard(QFrame):
         self._cancel = cancel
 
         def work() -> None:
-            outcome = mp.run_trial(inputs, analysis, token, cancel)
+            if inp is None:
+                outcome = mp.run_trial(inputs, analysis, token, cancel)
+            else:
+                outcome = mp.run_trial(inputs, analysis, token, cancel, inp=inp)
             try:
                 bridge.done.emit(outcome)
             except RuntimeError:
@@ -286,6 +409,8 @@ class TrialMacCard(QFrame):
             return
         self._cancel = None
         if outcome.cancelled or outcome.error or not self._same(self._current_key()):
+            if outcome.error == mp.INP_CHANGED:
+                self._drop_inp()  # the content checked is gone: chosen, checked and acknowledged again
             self._clear()
             self.status.setText(mp.TRIAL_CANCELLED if outcome.cancelled else outcome.error or mp.TRIAL_STALE)
             self._buttons()
@@ -308,11 +433,14 @@ class TrialMacCard(QFrame):
         target = target if target.suffix else target.with_name(target.name + ".zip")
         self.export_token += 1
         token, cancel, bridge = self.export_token, threading.Event(), self._export_bridge
-        inputs, analysis, run = self.analyze.inputs, self.analyze.analysis, self.run_result
+        inputs, analysis, run, inp = self.analyze.inputs, self.analyze.analysis, self.run_result, self.run_inp
         self._exporting = cancel
 
         def work() -> None:
-            outcome = mp.export_trial(inputs, analysis, run, target, token, cancel)
+            if inp is None:
+                outcome = mp.export_trial(inputs, analysis, run, target, token, cancel)
+            else:
+                outcome = mp.export_trial(inputs, analysis, run, target, token, cancel, inp=inp)
             try:
                 bridge.done.emit(outcome)
             except RuntimeError:
@@ -330,6 +458,8 @@ class TrialMacCard(QFrame):
             return
         self._exporting = None
         if outcome.stale:  # a source changed after it was read: these values are of no current file
+            if outcome.error == mp.INP_CHANGED:
+                self._drop_inp()
             self._stop()
             self._clear()
             self.status.setText(outcome.error)
@@ -342,8 +472,13 @@ class TrialMacCard(QFrame):
 
     def _show(self, outcome: mp.TrialOutcome) -> None:
         run = self.run_result = outcome.run
+        self.run_inp = outcome.inp
         self.status.setText("")
         self.summary.setText(mp.trial_summary(run))
+        self.info_table = DiagnosticTable(mp.TRIAL_MAPPING_INFO_HEADERS, mp.trial_mapping_info_rows(run, outcome.inp), 1,
+                                        text_columns=(0, 1))
+        self.info_table.setObjectName("trialMacMappingInfo")
+        self.info_box.addWidget(self.info_table)
         self.mapping_table = _BoundedTable(mp.TRIAL_MAPPING_HEADERS, mp.trial_mapping_rows(run), 10, text_columns=(0, 1))
         self.mapping_table.setObjectName("trialMacMapping")
         self.mapping_box.addWidget(self.mapping_table)
@@ -369,12 +504,22 @@ class TrialMacCard(QFrame):
             self.matrix_table.setParent(None)
             self.matrix_table.deleteLater()
             self.matrix_table = None
+        if self.point_table is not None:
+            self.point_table.setParent(None)
+            self.point_table.deleteLater()
+            self.point_table = None
         trial = self.chosen_trial()
         if trial is not None and trial.usable:
             self.matrix_table = _BoundedTable(mp.trial_matrix_headers(self.run_result),
                                               mp.trial_matrix_rows(self.run_result, trial), len(self.run_result.fe_numbers))
             self.matrix_table.setObjectName("trialMacMatrix")
             self.matrix_box.addWidget(self.matrix_table)
+        rows = mp.trial_point_rows(self.run_result, trial) if self.run_result is not None else ()
+        self.points_title.setVisible(bool(rows))
+        if rows:  # MAC-MAPPING-03: element interpolation only; a point is never shown as an FE node
+            self.point_table = _BoundedTable(mp.TRIAL_POINT_HEADERS, rows, 7, text_columns=(1, 4, 7, 8))
+            self.point_table.setObjectName("trialMacPoints")
+            self.point_box.addWidget(self.point_table)
         self.draw_shape()
 
     def draw_shape(self, _index=0) -> bool:
