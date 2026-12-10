@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from modal_core import ModeShape  # noqa: E402
 from services import trial_point_mac as tp  # noqa: E402
+from services import fe_surface_mesh as fsm  # noqa: E402
 
 LX, LY, THICK, MESH = 60.0, 48.0, 1.0, 3.0  # FE plate, millimetres; no measured point falls midway between two nodes
 GRID, PITCH, THETA = 5, 0.008, 30.0  # measured grid: 5 x 5, metres, turned in the scan plane
@@ -232,6 +233,217 @@ class CancellationTests(unittest.TestCase):
         with self.assertRaises(tp.TrialCancelled):
             tp.run_trials(fe_modes(), experimental_modes(), event, progress)
         self.assertEqual(len(seen), 7)
+
+
+def shell_inp(nodes_per_element: int, instance_part: bool = False):
+    """INP text of a planar S4R or S8R mesh of the FE plate at z = 0, and the (label -> x, y) of its nodes."""
+    step = 1 if nodes_per_element == 4 else 2
+    nx, ny = int(LX / MESH), int(LY / MESH)
+    labels, coordinates, lines = {}, {}, ["*Node"]
+    for i in range(step * nx + 1):
+        for j in range(step * ny + 1):
+            if step == 2 and i % 2 and j % 2:
+                continue
+            label = len(labels) + 1
+            labels[(i, j)] = label
+            coordinates[label] = (MESH * i / step, MESH * j / step)
+            lines.append(f"{label}, {coordinates[label][0]!r}, {coordinates[label][1]!r}, 0.")
+    lines.append(f"*Element, type={'S4R' if step == 1 else 'S8R'}")
+    number = 1
+    for i in range(nx):
+        for j in range(ny):
+            a, b = step * i, step * j
+            element = [labels[(a, b)], labels[(a + step, b)], labels[(a + step, b + step)], labels[(a, b + step)]]
+            if step == 2:
+                element += [labels[(a + 1, b)], labels[(a + 2, b + 1)], labels[(a + 1, b + 2)], labels[(a, b + 1)]]
+            lines.append(f"{number}, " + ", ".join(str(v) for v in element))
+            number += 1
+    text = "\n".join(lines) + "\n"
+    if instance_part:
+        text = ("*Part, name=Plate\n" + text + "*End Part\n*Assembly, name=Assembly\n*Instance, name=Plate-1, part=Plate\n"
+                "*End Instance\n*End Assembly\n")
+    return text, coordinates
+
+
+def polynomial(k: int, x, y):
+    """A complex field the S8R serendipity functions reproduce exactly on rectangles."""
+    x, y = np.asarray(x) / LX, np.asarray(y) / LY
+    terms = (1 + 0 * x, x, y, x * x, x * y, y * y, x * x * y, x * y * y)
+    rng = np.random.default_rng(11 + k)
+    weights = rng.normal(size=8) + 1j * rng.normal(size=8)
+    return sum(w * t for w, t in zip(weights, terms))
+
+
+def shell_fe_modes(coordinates: dict, instance: str = "PART-1-1", count: int = 6, shape=None):
+    labels = list(coordinates)[::-1]  # an extraction's order is not the INP's
+    ids = [f"{instance}:{label}" for label in labels]
+    xyz = np.array([(*coordinates[label], 0.0) for label in labels])
+    modes = []
+    for k in range(count):
+        vectors = np.zeros((len(ids), 3), dtype=complex)
+        vectors[:, 2] = (shape or (lambda kk, x, y: field(kk, x, y)))(k, xyz[:, 0], xyz[:, 1])
+        modes.append(ModeShape(7 + k, 20.0 * (k + 1), ids, xyz, vectors))
+    return modes
+
+
+class ElementInterpolationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        text, coordinates = shell_inp(8)
+        cls.model = fsm.parse_inp(text, "s8r_plate.inp")
+        cls.fe = shell_fe_modes(coordinates, shape=polynomial)
+        cls.experimental = experimental_modes()
+        cls.nearest = tp.run_trials(cls.fe, cls.experimental)
+        cls.element = tp.run_trials(cls.fe, cls.experimental, shell_model=cls.model)
+
+    def test_the_nearest_node_rule_rejects_every_s8r_placement_by_distance_alone(self):
+        self.assertEqual(self.nearest.mapping, tp.MAPPING_NEAREST)
+        self.assertEqual(len(self.nearest.usable), 0)
+        for trial in self.nearest.trials:  # the points are inside the plate: a distance rejection, not a coverage one
+            self.assertIn("farther than half a mesh diagonal", trial.rejected_because)
+            self.assertNotIn("outside the FE outline", trial.rejected_because)
+        self.assertAlmostEqual(self.nearest.half_mesh_diagonal, 0.5 * np.hypot(MESH / 2, MESH / 2))
+
+    def test_element_interpolation_recovers_every_geometrically_valid_placement(self):
+        names = [f"{face}{turn}_{shift}" for face in "TB" for turn in range(4) for shift in ("C", "X+5", "X-5", "Y+5", "Y-5")]
+        self.assertEqual([t.name for t in self.element.trials], names)
+        self.assertEqual(self.element.label, tp.LABEL)
+        self.assertEqual(self.element.mapping, tp.MAPPING_ELEMENT)
+        self.assertEqual(len(self.element.usable), 40)
+        for near, trial in zip(self.nearest.trials, self.element.trials):
+            self.assertEqual(trial.mapping, tp.MAPPING_ELEMENT)
+            self.assertAlmostEqual(trial.determinant, 1.0, places=12)
+            np.testing.assert_array_equal(trial.placed, near.placed)  # the same hypothesis, another mapping
+            self.assertEqual((trial.points, trial.valid_points, trial.rejected_because), (25, 25, ""))
+            self.assertEqual(trial.mac.shape, (4, 6))
+
+    def test_interpolated_points_are_never_recorded_as_fe_nodes(self):
+        node_ids = set(str(v) for v in self.fe[0].node_ids)
+        for trial in self.element.trials:
+            self.assertEqual(trial.node_ids, ())
+            self.assertEqual(trial.unique_nodes, 0)
+            self.assertTrue(np.isnan(trial.rms_distance) and np.isnan(trial.max_distance))
+            self.assertEqual(len(trial.element_ids), 25)
+            self.assertTrue(all(e.startswith("PART-1-1:") for e in trial.element_ids))
+            self.assertEqual(trial.parametric.shape, (25, 2))
+            self.assertTrue((np.abs(trial.parametric) <= 1 + 1e-9).all())
+            for support in trial.support:
+                self.assertTrue({node for node, _w in support} <= node_ids)
+                self.assertAlmostEqual(sum(w for _n, w in support), 1.0, places=12)
+        info = self.element.mapping_info
+        self.assertEqual((info["method"], info["inp"]), (tp.MAPPING_ELEMENT, "s8r_plate.inp"))
+        self.assertEqual(info["inp_sha256"], self.model.sha256)
+        self.assertEqual(info["shell_types"], {"S8R": 320})
+        self.assertEqual(info["face_elements"], {"T": 320, "B": 320})
+        self.assertIn("does not prove", info["limitation"])
+        self.assertIn("no extrapolation", info["acceptance"])
+
+    def test_the_fe_displacement_at_each_point_is_the_exact_field_with_the_face_sign(self):
+        for name in ("T1_C", "B2_X+5", "B3_Y-5"):
+            trial = self.element.trial(name)
+            sign = 1.0 if trial.face == "T" else -1.0
+            x, y = trial.placed.T
+            for k in range(len(self.fe)):
+                np.testing.assert_allclose(trial.fe_at[:, k], sign * polynomial(k, x, y), rtol=0, atol=1e-11)
+
+    def test_the_mac_is_the_complex_mac_of_measured_z_against_the_interpolated_fe_u3(self):
+        trial = self.element.trial("T1_C")
+        for i, measured in enumerate(self.experimental):
+            e = np.asarray(measured.vectors)[:, 2]
+            for j in range(len(self.fe)):
+                f = trial.fe_at[:, j]
+                direct = abs(np.vdot(f, e)) ** 2 / (np.vdot(f, f).real * np.vdot(e, e).real)
+                self.assertAlmostEqual(trial.mac[i, j], direct, places=12)
+
+    def test_the_families_are_grouped_the_same_way_and_nothing_is_ranked(self):
+        run = tp.run_trials(shell_fe_modes(shell_inp(8)[1]), self.experimental, shell_model=self.model)
+        self.assertEqual(run.families, (("T0_C", "T2_C", "B0_C", "B2_C"), ("T1_C", "T3_C", "B1_C", "B3_C")))
+        for name in ("best", "preferred", "selected", "rank", "score", "recommended"):
+            self.assertFalse(hasattr(run, name), name)
+
+    def test_s4r_interpolation_of_a_bilinear_field_is_exact_and_agrees_with_the_node_at_a_node(self):
+        text, coordinates = shell_inp(4, instance_part=True)
+        bilinear = lambda k, x, y: (1 + 0.5j * k) * (0.3 + x / LX - (0.7 + 0.2j) * y / LY + 1.4 * x * y / (LX * LY))  # noqa: E731
+        fe = shell_fe_modes(coordinates, "PLATE-1", 3, bilinear)
+        run = tp.run_trials(fe, experimental_modes(), shell_model=fsm.parse_inp(text, "s4r.inp"))
+        self.assertEqual(len(run.usable), 40)
+        self.assertEqual(run.mapping_info["shell_types"], {"S4R": 320})
+        for trial in run.trials[:5]:
+            x, y = trial.placed.T
+            for k in range(3):
+                np.testing.assert_allclose(trial.fe_at[:, k], bilinear(k, x, y), rtol=0, atol=1e-12)
+
+    def test_a_placement_beyond_the_plate_is_rejected_whole_with_its_reasons(self):
+        run = tp.run_trials(self.fe, self.experimental, scale=1600.0, shell_model=self.model)
+        rejected = [t for t in run.trials if not t.usable]
+        self.assertTrue(rejected)
+        for trial in rejected:
+            self.assertIsNone(trial.mac)
+            self.assertIsNone(trial.fe_at)
+            self.assertIn("outside the FE outline", trial.rejected_because)
+            self.assertIn("in no shell element of the face (nothing is extrapolated)", trial.rejected_because)
+            self.assertEqual(trial.points, 25)
+            self.assertIn("", trial.element_ids)
+
+    def test_an_inp_of_another_model_is_refused(self):
+        text, coordinates = shell_inp(8)
+        moved = text.replace("\n2, 0.0, 1.5, 0.\n", "\n2, 0.0, 1.6, 0.\n")
+        self.assertNotEqual(moved, text)
+        with self.assertRaisesRegex(tp.TrialUnavailable, "cannot be used for element interpolation"):
+            tp.run_trials(self.fe, self.experimental, shell_model=fsm.parse_inp(moved))
+        with self.assertRaisesRegex(tp.TrialUnavailable, "cannot be used for element interpolation"):
+            tp.run_trials(fe_modes(), self.experimental, shell_model=self.model)
+
+    def test_a_shell_element_off_the_face_plane_is_refused(self):
+        text, coordinates = shell_inp(4)
+        # node 1 below the plane, with four free nodes beside it so that both faces still exist
+        extra = {9001 + k: (10.0 + k, 10.0, -0.5) for k in range(4)}
+        tilted = text.replace("\n1, 0.0, 0.0, 0.\n", "\n1, 0.0, 0.0, -0.5\n" + "".join(
+            f"{label}, {x}, {y}, {z}\n" for label, (x, y, z) in extra.items()))
+        model = fsm.parse_inp(tilted)
+        fe = []
+        for mode in shell_fe_modes(coordinates):
+            ids = list(mode.node_ids) + [f"PART-1-1:{label}" for label in extra]
+            xyz = np.vstack([mode.coordinates, list(extra.values())])
+            xyz[ids.index("PART-1-1:1"), 2] = -0.5
+            fe.append(ModeShape(mode.number, mode.frequency_hz, ids, xyz, np.vstack([mode.vectors, np.zeros((4, 3))])))
+        with self.assertRaisesRegex(tp.TrialUnavailable, "planar shell face"):
+            tp.run_trials(fe, self.experimental, shell_model=model)
+
+    def test_cancelling_the_element_route_returns_nothing(self):
+        event, seen = threading.Event(), []
+
+        def progress(text):
+            seen.append(text)
+            if len(seen) == 3:
+                event.set()
+
+        with self.assertRaises(tp.TrialCancelled):
+            tp.run_trials(self.fe, self.experimental, event, progress, shell_model=self.model)
+        self.assertEqual(len(seen), 3)
+
+
+class NearestNodeUnchangedTests(unittest.TestCase):
+    def test_the_default_mapping_is_the_nearest_node_and_records_nothing_of_elements(self):
+        default, explicit = tp.run_trials(fe_modes(), experimental_modes()), tp.run_trials(fe_modes(), experimental_modes(),
+                                                                                            shell_model=None)
+        for run in (default, explicit):
+            self.assertEqual(run.mapping, tp.MAPPING_NEAREST)
+            self.assertEqual(run.mapping_info, {"method": tp.MAPPING_NEAREST})
+        for a, b in zip(default.trials, explicit.trials):
+            self.assertEqual((a.mapping, a.element_ids, a.parametric, a.support), (tp.MAPPING_NEAREST, (), None, ()))
+            self.assertEqual((a.node_ids, a.usable, a.rejected_because, a.unique_nodes), (b.node_ids, b.usable,
+                                                                                          b.rejected_because, b.unique_nodes))
+            self.assertEqual((a.rms_distance, a.max_distance), (b.rms_distance, b.max_distance))
+            np.testing.assert_array_equal(a.mac, b.mac)
+        self.assertEqual(default.half_mesh_diagonal, 0.5 * np.hypot(MESH, MESH))
+
+    def test_the_nearest_node_tolerances_are_unchanged(self):
+        self.assertEqual(tp._EDGE, 1.0e-6)
+        self.assertEqual(tp.EXPERIMENTAL_TO_FE, 1000.0)
+        self.assertEqual(tp.FAMILY_TOLERANCE, 1.0e-6)
+        self.assertEqual(tp.SHIFTS, (("C", 0.0, 0.0), ("X+5", 5.0, 0.0), ("X-5", -5.0, 0.0), ("Y+5", 0.0, 5.0),
+                                     ("Y-5", 0.0, -5.0)))
 
 
 class SourceGuards(unittest.TestCase):

@@ -13,11 +13,19 @@ point takes the nearest FE node of the assumed face; a hypothesis is used only w
 within half a mesh diagonal of its node and on a node of its own. No point is ever dropped.
 
 Only the measured Z component is used. MAC is ``modal_core.modal_assurance_criterion`` on complex vectors.
+
+MAC-MAPPING-02: an optional second mapping, ``shell_model`` (shell connectivity read by ``services.fe_surface_mesh`` from
+an INP the caller names). Each point then takes the FE displacement interpolated by the shape functions of the S4, S4R,
+S8R or S8R5 element of the assumed face that holds it (``services.element_interpolation``); a hypothesis is used only
+when every point is inside the outline and inside exactly one conforming shell element. Nothing is extrapolated and no
+point is dropped; the half-mesh-diagonal and own-node rules belong to the nearest-node mapping alone, which is unchanged
+and stays the default. An interpolated point is recorded with its element, its parametric place and its nodal weights,
+never as an FE node. The 40 hypotheses, the label and the families are the same for both mappings.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Optional, Sequence
 
 import numpy as np
@@ -25,6 +33,8 @@ from scipy.spatial import cKDTree
 
 from modal_core import modal_assurance_criterion
 from reviewed_core import experimental_measurement_masks
+from services import element_interpolation as ei
+from services import fe_surface_mesh as fsm
 
 LABEL = "EXPLORATORY MAC — UNCONFIRMED GEOMETRIC MAPPING"
 SHIFTS = (("C", 0.0, 0.0), ("X+5", 5.0, 0.0), ("X-5", -5.0, 0.0), ("Y+5", 0.0, 5.0), ("Y-5", 0.0, -5.0))  # FE units
@@ -33,6 +43,11 @@ TURNS = (0, 1, 2, 3)
 EXPERIMENTAL_TO_FE = 1000.0  # ASSUMPTION: measured coordinates in metres, FE coordinates in millimetres
 FAMILY_TOLERANCE = 1.0e-6  # two centred matrices closer than this in every entry are one family
 _EDGE = 1.0e-6  # relative slack of the outline and of the half-diagonal limit (rounding only)
+MAPPING_NEAREST = "nearest FE node"
+MAPPING_ELEMENT = "element interpolation"
+ELEMENT_ACCEPTANCE = ("every point inside the FE outline and inside exactly one conforming shell element of the assumed "
+                      "face; no extrapolation; the half-mesh-diagonal and own-node rules of the nearest-node mapping do "
+                      "not apply")
 
 
 class TrialUnavailable(ValueError):
@@ -55,16 +70,20 @@ class Trial:
     determinant: float  # of the 3-D transform: always +1
     points: int
     valid_points: int
-    unique_nodes: int
-    rms_distance: float
+    unique_nodes: int  # nearest-node mapping only; 0 under element interpolation
+    rms_distance: float  # to the nearest node: nearest-node mapping only; NaN under element interpolation
     max_distance: float
     edge_margin: float  # smallest distance from a placed point to an edge of the outline
     usable: bool
     rejected_because: str
     mac: Optional[np.ndarray] = None  # experimental modes x FE modes; None for a rejected hypothesis
-    node_ids: tuple = ()  # the FE node of each measured point, in the order of the points
+    node_ids: tuple = ()  # the FE node of each measured point (nearest-node mapping only; empty otherwise)
     placed: Optional[np.ndarray] = None  # the points in FE in-plane coordinates
     fe_at: Optional[np.ndarray] = None  # FE displacement along scan +z at the points, per FE mode
+    mapping: str = MAPPING_NEAREST
+    element_ids: tuple = ()  # element interpolation: the shell element of each point ("" where none holds it)
+    parametric: Optional[np.ndarray] = None  # element interpolation: (xi, eta) of each point in its element; NaN if none
+    support: tuple = ()  # element interpolation: per point, ((FE node, weight), ...) of the interpolation
 
     @property
     def base(self) -> str:
@@ -86,6 +105,8 @@ class TrialRun:
     scale: float
     trials: tuple
     families: tuple  # tuples of centred trial names with numerically equal matrices, in the predefined order
+    mapping: str = MAPPING_NEAREST
+    mapping_info: dict = field(default_factory=dict)  # element interpolation: INP identity, checks and limitation
 
     def trial(self, name: str) -> Trial:
         return next(item for item in self.trials if item.name == name)
@@ -137,9 +158,50 @@ def _pitch(values: np.ndarray, span: float) -> float:
     return float(np.diff(levels).max()) if len(levels) > 1 else 0.0
 
 
+def _element_meshes(shell_model, fe_node_ids, fe_xyz: np.ndarray, face_z: dict, flat: float) -> tuple:
+    """The shell elements of each face as an interpolation mesh over the FE rows, and the record of how they were found."""
+    try:
+        matched = fsm.match_package(shell_model, fe_node_ids, fe_xyz)
+    except fsm.InpRefused as error:
+        raise TrialUnavailable(f"The INP cannot be used for element interpolation: {error}") from error
+    order = []
+    for element_id in matched.element_ids:
+        instance, _sep, label = element_id.rpartition(":")
+        order.append((instance, int(label)))
+    meshes, counts, built = {}, {}, {}
+    for name, z in face_z.items():
+        on_face = np.abs(fe_xyz[:, 2] - z) <= flat
+        chosen = []
+        for k, rows in enumerate(matched.rows):
+            on = on_face[list(rows)]
+            if on.all():
+                chosen.append(k)
+            elif on.any():
+                raise TrialUnavailable(f"Shell element {matched.element_ids[k]} crosses the plane of face {name}: "
+                                       "element interpolation is defined for a planar shell face only.")
+        if not chosen:
+            raise TrialUnavailable(f"No S4, S4R, S8R or S8R5 element of the INP lies on face {name}.")
+        key = tuple(chosen)
+        if key not in built:
+            try:
+                built[key] = ei.QuadShellMesh(fe_xyz[:, :2], [matched.rows[k] for k in chosen],
+                                              [matched.element_ids[k] for k in chosen], [order[k] for k in chosen])
+            except ei.MeshRefused as error:
+                raise TrialUnavailable(f"The shell mesh of face {name} cannot be interpolated: {error}") from error
+        meshes[name], counts[name] = built[key], len(chosen)
+    info = dict(matched.info)
+    info.update({"method": MAPPING_ELEMENT, "acceptance": ELEMENT_ACCEPTANCE, "face_elements": counts,
+                 "parametric_roundoff": ei.PARAMETRIC_ROUNDOFF})
+    return meshes, info
+
+
 def run_trials(fe_modes: Sequence, experimental_modes: Sequence, cancel_event=None,
-               progress: Optional[Callable[[str], None]] = None, scale: float = EXPERIMENTAL_TO_FE) -> TrialRun:
-    """All 40 fixed hypotheses for the given elastic FE modes and fitted experimental modes. Reads only; changes nothing."""
+               progress: Optional[Callable[[str], None]] = None, scale: float = EXPERIMENTAL_TO_FE,
+               shell_model=None) -> TrialRun:
+    """All 40 fixed hypotheses for the given elastic FE modes and fitted experimental modes. Reads only; changes nothing.
+
+    Without ``shell_model`` every point takes its nearest FE node (unchanged). With a ``fe_surface_mesh.ShellModel`` of
+    the same FE model every point takes the shell-element interpolation of the FE displacement instead."""
     fe_modes, experimental_modes = list(fe_modes), list(experimental_modes)
     if not fe_modes or not experimental_modes:
         raise TrialUnavailable("The trial needs at least one elastic FE mode and one fitted experimental mode.")
@@ -182,6 +244,11 @@ def run_trials(fe_modes: Sequence, experimental_modes: Sequence, cancel_event=No
     limit = half_diagonal * (1.0 + _EDGE)
     slack = span * _EDGE
     count = len(point_ids)
+    mapping, mapping_info, meshes = MAPPING_NEAREST, {"method": MAPPING_NEAREST}, {}
+    if shell_model is not None:
+        mapping = MAPPING_ELEMENT
+        meshes, mapping_info = _element_meshes(shell_model, fe_node_ids, fe_xyz, face_z, flat)
+        stop()
 
     trials = []
     for face, sign in FACES:
@@ -202,6 +269,12 @@ def run_trials(fe_modes: Sequence, experimental_modes: Sequence, cancel_event=No
                 placed = uv @ plane.T + centre + np.array([dx, dy])
                 inside = ((placed[:, 0] >= low[0] - slack) & (placed[:, 0] <= high[0] + slack)
                           & (placed[:, 1] >= low[1] - slack) & (placed[:, 1] <= high[1] + slack))
+                margin = float(min(placed[:, 0].min() - low[0], high[0] - placed[:, 0].max(),
+                                   placed[:, 1].min() - low[1], high[1] - placed[:, 1].max()))
+                if mapping == MAPPING_ELEMENT:
+                    trials.append(_element_trial(name, face, turn, shift_name, (dx, dy), plane, rotation, sign, placed,
+                                                 inside, margin, meshes[face], fe_z, fe_node_ids, experimental_z))
+                    continue
                 distance, nearest = tree.query(placed)
                 near = distance <= limit
                 nodes = rows[nearest]
@@ -214,18 +287,10 @@ def run_trials(fe_modes: Sequence, experimental_modes: Sequence, cancel_event=No
                     reasons.append(f"{int((~near).sum())} points farther than half a mesh diagonal from an FE node")
                 if unique != count:
                     reasons.append(f"{count - unique} points share an FE node")
-                margin = float(min(placed[:, 0].min() - low[0], high[0] - placed[:, 0].max(),
-                                   placed[:, 1].min() - low[1], high[1] - placed[:, 1].max()))
                 mac = fe_at = None
                 if usable:
                     fe_at = sign * fe_z[nodes, :]
-                    mac = np.full((experimental_z.shape[1], fe_at.shape[1]), np.nan)
-                    for i in range(mac.shape[0]):
-                        for j in range(mac.shape[1]):
-                            value = modal_assurance_criterion(fe_at[:, j], experimental_z[:, i])
-                            if value is not None:
-                                mac[i, j] = value
-                    mac.flags.writeable = False
+                    mac = _mac(fe_at, experimental_z)
                 trials.append(Trial(name, face, turn, shift_name, (dx, dy), tuple(plane[:, 0].round(6).tolist()),
                                     tuple(plane[:, 1].round(6).tolist()), float(np.linalg.det(rotation)), count,
                                     int((inside & near).sum()), unique, float(np.sqrt(np.mean(distance ** 2))),
@@ -235,7 +300,48 @@ def run_trials(fe_modes: Sequence, experimental_modes: Sequence, cancel_event=No
     return TrialRun(LABEL, tuple(int(m.number) for m in fe_modes), tuple(float(m.frequency_hz) for m in fe_modes),
                     tuple(int(m.number) for m in experimental_modes), tuple(float(m.frequency_hz) for m in experimental_modes),
                     tuple(point_ids), experimental_z, grid, face_z, half_diagonal, float(scale), tuple(trials),
-                    _families(trials))
+                    _families(trials), mapping, mapping_info)
+
+
+def _mac(fe_at: np.ndarray, experimental_z: np.ndarray) -> np.ndarray:
+    mac = np.full((experimental_z.shape[1], fe_at.shape[1]), np.nan)
+    for i in range(mac.shape[0]):
+        for j in range(mac.shape[1]):
+            value = modal_assurance_criterion(fe_at[:, j], experimental_z[:, i])
+            if value is not None:
+                mac[i, j] = value
+    mac.flags.writeable = False
+    return mac
+
+
+def _element_trial(name, face, turn, shift_name, shift, plane, rotation, sign, placed, inside, margin, mesh, fe_z,
+                   fe_node_ids, experimental_z) -> Trial:
+    """One hypothesis under element interpolation: the same placement, another way of taking the FE displacement."""
+    count = len(placed)
+    locations = mesh.locate(placed)
+    located = np.array([item.status == ei.INSIDE for item in locations])
+    ambiguous = int(sum(item.status == ei.AMBIGUOUS for item in locations))
+    missing = int(sum(item.status == ei.OUTSIDE for item in locations))
+    usable = bool(inside.all() and located.all())
+    reasons = []
+    if not inside.all():
+        reasons.append(f"{int((~inside).sum())} points outside the FE outline")
+    if missing:
+        reasons.append(f"{missing} points in no shell element of the face (nothing is extrapolated)")
+    if ambiguous:
+        reasons.append(f"{ambiguous} points in overlapping or non-conforming shell elements")
+    mac = fe_at = None
+    if usable:
+        fe_at = sign * mesh.sample(fe_z, locations)
+        mac = _mac(fe_at, experimental_z)
+    elements = tuple(mesh.labels[item.element] if item.status == ei.INSIDE else "" for item in locations)
+    parametric = np.array([(item.xi, item.eta) for item in locations], dtype=float).reshape(count, 2)
+    parametric.flags.writeable = False
+    support = tuple(tuple((str(fe_node_ids[r]), w) for r, w in zip(item.rows, item.weights)) for item in locations)
+    return Trial(name, face, turn, shift_name, shift, tuple(plane[:, 0].round(6).tolist()),
+                 tuple(plane[:, 1].round(6).tolist()), float(np.linalg.det(rotation)), count,
+                 int((inside & located).sum()), 0, float("nan"), float("nan"), margin, usable, "; ".join(reasons), mac,
+                 (), placed, fe_at, MAPPING_ELEMENT, elements, parametric, support)
 
 
 def _families(trials) -> tuple:
@@ -253,5 +359,5 @@ def _families(trials) -> tuple:
     return tuple(tuple(trial.name for trial in group) for group in groups)
 
 
-__all__ = ["EXPERIMENTAL_TO_FE", "FACES", "FAMILY_TOLERANCE", "LABEL", "SHIFTS", "TURNS", "Trial", "TrialCancelled",
-           "TrialRun", "TrialUnavailable", "run_trials"]
+__all__ = ["ELEMENT_ACCEPTANCE", "EXPERIMENTAL_TO_FE", "FACES", "FAMILY_TOLERANCE", "LABEL", "MAPPING_ELEMENT",
+           "MAPPING_NEAREST", "SHIFTS", "TURNS", "Trial", "TrialCancelled", "TrialRun", "TrialUnavailable", "run_trials"]
