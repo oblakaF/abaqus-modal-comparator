@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from modal_core import ModeShape  # noqa: E402
 from services import trial_point_mac as tp  # noqa: E402
 from services import fe_surface_mesh as fsm  # noqa: E402
+from test_fe_surface_mesh import ROTATIONS, solid_package, solid_plate_inp, top_face  # noqa: E402
 
 LX, LY, THICK, MESH = 60.0, 48.0, 1.0, 3.0  # FE plate, millimetres; no measured point falls midway between two nodes
 GRID, PITCH, THETA = 5, 0.008, 30.0  # measured grid: 5 x 5, metres, turned in the scan plane
@@ -421,6 +422,152 @@ class ElementInterpolationTests(unittest.TestCase):
         with self.assertRaises(tp.TrialCancelled):
             tp.run_trials(self.fe, self.experimental, event, progress, shell_model=self.model)
         self.assertEqual(len(seen), 3)
+
+
+SOLID_LAYERS = 2
+
+
+def solid_field(k: int, x, y, z):
+    """A complex affine U3 that differs on the two faces: the four-node faces reproduce it exactly."""
+    rng = np.random.default_rng(31 + k)
+    a, b, c, d = rng.normal(size=4) + 1j * rng.normal(size=4)
+    return a + b * np.asarray(x) / LX + c * np.asarray(y) / LY + d * np.asarray(z) / THICK
+
+
+def solid_fe_modes(coordinates: dict, instance: str = "PART-1-1", count: int = 5):
+    ids, xyz = solid_package(coordinates, instance)
+    modes = []
+    for k in range(count):
+        vectors = np.zeros((len(ids), 3), dtype=complex)
+        vectors[:, 2] = solid_field(k, *xyz.T)
+        modes.append(ModeShape(7 + k, 20.0 * (k + 1), ids, xyz, vectors))
+    return modes
+
+
+def solid_plate(types=("C3D8I",), turn=lambda i, j, k: (i + 5 * j + 11 * k) % 24, **options):
+    return solid_plate_inp(int(LX / MESH), int(LY / MESH), SOLID_LAYERS, MESH, MESH, THICK / SOLID_LAYERS, types, turn,
+                           **options)
+
+
+class SolidPlateTrialTests(unittest.TestCase):
+    """MAC-MAPPING-05: the same 40 hypotheses on the external faces of a single C3D8, C3D8R or C3D8I plate."""
+
+    @classmethod
+    def setUpClass(cls):
+        text, cls.coordinates = solid_plate()
+        cls.model = fsm.parse_inp(text, "c3d8i_plate.inp", solids=True)
+        cls.fe = solid_fe_modes(cls.coordinates)
+        cls.experimental = experimental_modes()
+        cls.solid = tp.run_trials(cls.fe, cls.experimental, shell_model=cls.model)
+
+    def test_every_hypothesis_is_interpolated_on_the_external_faces(self):
+        run = self.solid
+        self.assertEqual((run.mapping, run.label), (tp.MAPPING_ELEMENT, tp.LABEL))
+        self.assertEqual(len(run.usable), 40)
+        self.assertEqual(run.faces, {"T": THICK, "B": 0.0})
+        per_layer = int(LX / MESH) * int(LY / MESH)
+        top = range(1 + per_layer * (SOLID_LAYERS - 1), 1 + per_layer * SOLID_LAYERS)
+        node_ids = {str(v) for v in self.fe[0].node_ids}
+        for trial in run.trials:
+            self.assertEqual((trial.points, trial.valid_points, trial.rejected_because), (25, 25, ""))
+            self.assertEqual((trial.node_ids, trial.unique_nodes), ((), 0))
+            layer = top if trial.face == "T" else range(1, 1 + per_layer)  # never an inner element
+            self.assertTrue(all(int(e.split(":")[1]) in layer for e in trial.element_ids))
+            self.assertEqual(len(trial.element_faces), 25)
+            self.assertTrue(set(trial.element_faces) <= {"S1", "S2", "S3", "S4", "S5", "S6"})
+            self.assertTrue((np.abs(trial.parametric) <= 1 + 1e-9).all())
+            for support in trial.support:
+                self.assertTrue({node for node, _w in support} <= node_ids)
+                self.assertAlmostEqual(sum(w for _n, w in support), 1.0, places=12)
+                plane = THICK if trial.face == "T" else 0.0
+                for node, _w in support:
+                    self.assertEqual(self.coordinates[int(node.split(":")[1])][2], plane)
+
+    def test_the_face_and_element_recorded_for_a_point_are_the_ones_that_hold_it(self):
+        trial = self.solid.trial("T1_C")
+        for element_id, face, (x, y) in zip(trial.element_ids, trial.element_faces, trial.placed):
+            number = int(element_id.split(":")[1]) - 1
+            i, j = number % int(LX / MESH), (number // int(LX / MESH)) % int(LY / MESH)
+            self.assertTrue(MESH * i - 1e-9 <= x <= MESH * (i + 1) + 1e-9 and MESH * j - 1e-9 <= y <= MESH * (j + 1) + 1e-9)
+            self.assertEqual(face, top_face(ROTATIONS[(i + 5 * j + 11 * (SOLID_LAYERS - 1)) % 24]))
+
+    def test_the_affine_complex_field_is_exact_with_the_face_sign_and_the_face_height(self):
+        for name in ("T0_C", "T3_Y+5", "B1_C", "B2_X-5"):
+            trial = self.solid.trial(name)
+            sign, z = (1.0, THICK) if trial.face == "T" else (-1.0, 0.0)
+            x, y = trial.placed.T
+            for k in range(len(self.fe)):
+                np.testing.assert_allclose(trial.fe_at[:, k], sign * solid_field(k, x, y, z), rtol=0, atol=1e-12)
+        trial = self.solid.trial("B1_C")
+        for i, measured in enumerate(self.experimental):
+            e = np.asarray(measured.vectors)[:, 2]
+            for j in range(len(self.fe)):
+                f = trial.fe_at[:, j]
+                direct = abs(np.vdot(f, e)) ** 2 / (np.vdot(f, f).real * np.vdot(e, e).real)
+                self.assertAlmostEqual(trial.mac[i, j], direct, places=12)
+
+    def test_the_record_names_the_solid_faces_and_the_limitations(self):
+        info = self.solid.mapping_info
+        per_layer = int(LX / MESH) * int(LY / MESH)
+        self.assertEqual((info["method"], info["inp"], info["inp_sha256"]),
+                         (tp.MAPPING_ELEMENT, "c3d8i_plate.inp", self.model.sha256))
+        self.assertEqual(info["acceptance"], tp.SOLID_ACCEPTANCE)
+        self.assertEqual(info["solid_types"], {"C3D8I": per_layer * SOLID_LAYERS})
+        self.assertEqual(info["face_elements"], {"T": per_layer, "B": per_layer})
+        self.assertEqual(sum(info["face_ids"]["T"].values()), per_layer)
+        self.assertEqual(set(info["face_ids"]["T"]), {"S1", "S2", "S3", "S4", "S5", "S6"})
+        self.assertIn("does not prove", info["limitation"])
+        self.assertIn("incompatible-mode contribution is not", info["incompatible_modes"])
+        self.assertNotIn("shell_types", info)  # the shell export format does not take a solid run
+
+    def test_c3d8_and_c3d8r_plates_and_mixed_layers(self):
+        for types in (("C3D8",), ("C3D8R",), ("C3D8", "C3D8I")):
+            with self.subTest(types=types):
+                text, coordinates = solid_plate(types, instance_part=True)
+                run = tp.run_trials(solid_fe_modes(coordinates, "PLATE-1", 2), self.experimental,
+                                    shell_model=fsm.parse_inp(text, "p.inp", solids=True))
+                self.assertEqual(len(run.usable), 40)
+                self.assertEqual(set(run.mapping_info["solid_types"]), set(types))
+                self.assertEqual("incompatible_modes" in run.mapping_info, "C3D8I" in types)
+                x, y = run.trial("T2_C").placed.T
+                np.testing.assert_allclose(run.trial("T2_C").fe_at[:, 1], solid_field(1, x, y, THICK), rtol=0, atol=1e-12)
+
+    def test_a_placement_beyond_the_plate_names_the_solid_faces(self):
+        run = tp.run_trials(self.fe, self.experimental, scale=1600.0, shell_model=self.model)
+        rejected = [t for t in run.trials if not t.usable]
+        self.assertTrue(rejected)
+        for trial in rejected:
+            self.assertIsNone(trial.mac)
+            self.assertIn("in no external solid face of the face (nothing is extrapolated)", trial.rejected_because)
+            self.assertIn("", trial.element_faces)
+
+    def test_a_mismatched_package_or_an_invalid_plate_is_refused(self):
+        moved = []
+        for mode in self.fe:
+            xyz = np.array(mode.coordinates, dtype=float)
+            xyz[0, 0] += 0.01
+            moved.append(ModeShape(mode.number, mode.frequency_hz, mode.node_ids, xyz, mode.vectors))
+        with self.assertRaisesRegex(tp.TrialUnavailable, "cannot be used for element interpolation"):
+            tp.run_trials(moved, self.experimental, shell_model=self.model)
+        with self.assertRaisesRegex(tp.TrialUnavailable, "cannot be used for element interpolation"):
+            tp.run_trials(fe_modes(), self.experimental, shell_model=self.model)
+        text, coordinates = solid_plate(turn=lambda i, j, k: 0, matrix=np.diag([1, -1, 1]))
+        with self.assertRaisesRegex(tp.TrialUnavailable, "inverted"):
+            tp.run_trials(solid_fe_modes(coordinates, count=2), self.experimental,
+                          shell_model=fsm.parse_inp(text, solids=True))
+        # a loose node on the top face: the measured surface is not completely covered by supported faces
+        text, coordinates = solid_plate(extra=f"*Node\n9999, {MESH / 2}, {MESH / 2}, {THICK}\n")
+        with self.assertRaisesRegex(tp.TrialUnavailable, "solid surface of face T cannot be used: .*not completely"):
+            tp.run_trials(solid_fe_modes({**coordinates, 9999: (MESH / 2, MESH / 2, THICK)}, count=2),
+                          self.experimental, shell_model=fsm.parse_inp(text, solids=True))
+
+    def test_the_shell_route_records_no_solid_face(self):
+        text, coordinates = shell_inp(4)
+        run = tp.run_trials(shell_fe_modes(coordinates, count=2), self.experimental,
+                            shell_model=fsm.parse_inp(text))
+        self.assertEqual(run.mapping_info["acceptance"], tp.ELEMENT_ACCEPTANCE)
+        self.assertNotIn("face_ids", run.mapping_info)
+        self.assertTrue(all(trial.element_faces == () for trial in run.trials))
 
 
 class NearestNodeUnchangedTests(unittest.TestCase):

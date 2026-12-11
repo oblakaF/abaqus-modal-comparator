@@ -21,10 +21,17 @@ when every point is inside the outline and inside exactly one conforming shell e
 point is dropped; the half-mesh-diagonal and own-node rules belong to the nearest-node mapping alone, which is unchanged
 and stays the default. An interpolated point is recorded with its element, its parametric place and its nodal weights,
 never as an FE node. The 40 hypotheses, the label and the families are the same for both mappings.
+
+MAC-MAPPING-05: ``shell_model`` may also be a single solid plate (``fe_surface_mesh.parse_inp(..., solids=True)``: C3D8,
+C3D8R, C3D8I). Each face of the trial is then the set of external element faces on that plane, found by
+``fe_surface_mesh.external_faces`` from connectivity and geometry, and interpolated by the same four-node functions
+(the restriction of the brick's trilinear functions to a face). A point is recorded with its solid element, the Abaqus
+face identifier and its nodal weights. For C3D8I only the nodal, compatible displacement field is reconstructed.
 """
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Callable, Optional, Sequence
 
@@ -48,6 +55,9 @@ MAPPING_ELEMENT = "element interpolation"
 ELEMENT_ACCEPTANCE = ("every point inside the FE outline and inside exactly one conforming shell element of the assumed "
                       "face; no extrapolation; the half-mesh-diagonal and own-node rules of the nearest-node mapping do "
                       "not apply")
+SOLID_ACCEPTANCE = ("every point inside the FE outline and inside exactly one conforming external face of a C3D8, C3D8R "
+                    "or C3D8I element on the assumed face; no extrapolation; the half-mesh-diagonal and own-node rules "
+                    "of the nearest-node mapping do not apply")
 
 
 class TrialUnavailable(ValueError):
@@ -84,6 +94,7 @@ class Trial:
     element_ids: tuple = ()  # element interpolation: the shell element of each point ("" where none holds it)
     parametric: Optional[np.ndarray] = None  # element interpolation: (xi, eta) of each point in its element; NaN if none
     support: tuple = ()  # element interpolation: per point, ((FE node, weight), ...) of the interpolation
+    element_faces: tuple = ()  # solid faces only: the Abaqus face ("S1" ... "S6") of each point's element ("" if none)
 
     @property
     def base(self) -> str:
@@ -164,6 +175,8 @@ def _element_meshes(shell_model, fe_node_ids, fe_xyz: np.ndarray, face_z: dict, 
         matched = fsm.match_package(shell_model, fe_node_ids, fe_xyz)
     except fsm.InpRefused as error:
         raise TrialUnavailable(f"The INP cannot be used for element interpolation: {error}") from error
+    if shell_model.kind == "solid":
+        return _solid_meshes(matched, fe_xyz, face_z, flat)
     order = []
     for element_id in matched.element_ids:
         instance, _sep, label = element_id.rpartition(":")
@@ -188,10 +201,35 @@ def _element_meshes(shell_model, fe_node_ids, fe_xyz: np.ndarray, face_z: dict, 
                                               [matched.element_ids[k] for k in chosen], [order[k] for k in chosen])
             except ei.MeshRefused as error:
                 raise TrialUnavailable(f"The shell mesh of face {name} cannot be interpolated: {error}") from error
-        meshes[name], counts[name] = built[key], len(chosen)
+        meshes[name], counts[name] = (built[key], None), len(chosen)  # (mesh, solid face ids: none for shells)
     info = dict(matched.info)
     info.update({"method": MAPPING_ELEMENT, "acceptance": ELEMENT_ACCEPTANCE, "face_elements": counts,
                  "parametric_roundoff": ei.PARAMETRIC_ROUNDOFF})
+    return meshes, info
+
+
+def _solid_meshes(matched, fe_xyz: np.ndarray, face_z: dict, flat: float) -> tuple:
+    """The external solid faces of each trial face as an interpolation mesh; ``meshes[name]`` is (mesh, face ids)."""
+    meshes, counts, face_ids = {}, {}, {}
+    for name, sign in FACES:
+        try:
+            faces = fsm.external_faces(matched, fe_xyz, face_z[name], flat, sign)
+        except fsm.InpRefused as error:
+            raise TrialUnavailable(f"The solid surface of face {name} cannot be used: {error}") from error
+        order = []
+        for element_id in faces.element_ids:
+            instance, _sep, label = element_id.rpartition(":")
+            order.append((instance, int(label)))
+        try:
+            mesh = ei.QuadShellMesh(fe_xyz[:, :2], faces.rows, faces.element_ids, order)
+        except ei.MeshRefused as error:
+            raise TrialUnavailable(f"The solid surface of face {name} cannot be interpolated: {error}") from error
+        meshes[name] = (mesh, faces.face_ids)
+        counts[name] = len(faces.rows)
+        face_ids[name] = dict(Counter(faces.face_ids))
+    info = dict(matched.info)
+    info.update({"method": MAPPING_ELEMENT, "acceptance": SOLID_ACCEPTANCE, "surface": "external faces of solid elements",
+                 "face_elements": counts, "face_ids": face_ids, "parametric_roundoff": ei.PARAMETRIC_ROUNDOFF})
     return meshes, info
 
 
@@ -272,8 +310,9 @@ def run_trials(fe_modes: Sequence, experimental_modes: Sequence, cancel_event=No
                 margin = float(min(placed[:, 0].min() - low[0], high[0] - placed[:, 0].max(),
                                    placed[:, 1].min() - low[1], high[1] - placed[:, 1].max()))
                 if mapping == MAPPING_ELEMENT:
+                    mesh, faces = meshes[face]
                     trials.append(_element_trial(name, face, turn, shift_name, (dx, dy), plane, rotation, sign, placed,
-                                                 inside, margin, meshes[face], fe_z, fe_node_ids, experimental_z))
+                                                 inside, margin, mesh, fe_z, fe_node_ids, experimental_z, faces))
                     continue
                 distance, nearest = tree.query(placed)
                 near = distance <= limit
@@ -315,7 +354,7 @@ def _mac(fe_at: np.ndarray, experimental_z: np.ndarray) -> np.ndarray:
 
 
 def _element_trial(name, face, turn, shift_name, shift, plane, rotation, sign, placed, inside, margin, mesh, fe_z,
-                   fe_node_ids, experimental_z) -> Trial:
+                   fe_node_ids, experimental_z, faces=None) -> Trial:
     """One hypothesis under element interpolation: the same placement, another way of taking the FE displacement."""
     count = len(placed)
     locations = mesh.locate(placed)
@@ -326,10 +365,11 @@ def _element_trial(name, face, turn, shift_name, shift, plane, rotation, sign, p
     reasons = []
     if not inside.all():
         reasons.append(f"{int((~inside).sum())} points outside the FE outline")
+    what = "shell element" if faces is None else "external solid face"
     if missing:
-        reasons.append(f"{missing} points in no shell element of the face (nothing is extrapolated)")
+        reasons.append(f"{missing} points in no {what} of the face (nothing is extrapolated)")
     if ambiguous:
-        reasons.append(f"{ambiguous} points in overlapping or non-conforming shell elements")
+        reasons.append(f"{ambiguous} points in overlapping or non-conforming {what}s")
     mac = fe_at = None
     if usable:
         fe_at = sign * mesh.sample(fe_z, locations)
@@ -341,7 +381,9 @@ def _element_trial(name, face, turn, shift_name, shift, plane, rotation, sign, p
     return Trial(name, face, turn, shift_name, shift, tuple(plane[:, 0].round(6).tolist()),
                  tuple(plane[:, 1].round(6).tolist()), float(np.linalg.det(rotation)), count,
                  int((inside & located).sum()), 0, float("nan"), float("nan"), margin, usable, "; ".join(reasons), mac,
-                 (), placed, fe_at, MAPPING_ELEMENT, elements, parametric, support)
+                 (), placed, fe_at, MAPPING_ELEMENT, elements, parametric, support,
+                 () if faces is None else tuple(faces[item.element] if item.status == ei.INSIDE else ""
+                                                for item in locations))
 
 
 def _families(trials) -> tuple:
@@ -360,4 +402,5 @@ def _families(trials) -> tuple:
 
 
 __all__ = ["ELEMENT_ACCEPTANCE", "EXPERIMENTAL_TO_FE", "FACES", "FAMILY_TOLERANCE", "LABEL", "MAPPING_ELEMENT",
-           "MAPPING_NEAREST", "SHIFTS", "TURNS", "Trial", "TrialCancelled", "TrialRun", "TrialUnavailable", "run_trials"]
+           "MAPPING_NEAREST", "SHIFTS", "SOLID_ACCEPTANCE", "TURNS", "Trial", "TrialCancelled", "TrialRun",
+           "TrialUnavailable", "run_trials"]
