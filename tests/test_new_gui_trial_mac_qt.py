@@ -18,6 +18,7 @@ import test_trial_point_mac as plate
 import test_universal_two_file_analysis as base
 import test_working_draft_r2_project as r2
 
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QLabel
 
 from new_gui import analyze_model as am
@@ -592,11 +593,21 @@ class _ElementFlow(_Flow):
         path.write_text(text, encoding="utf-8")
         return path
 
-    def chosen(self, card, path=None, acknowledge=True):
+    def checked(self, card, timeout=120.0):
+        """MAC-MAPPING-06: the INP is read and checked in a worker; wait for its outcome to reach the card."""
+        end = time.monotonic() + timeout
+        while card.checking() and time.monotonic() < end:
+            self.app.processEvents()
+            time.sleep(0.01)
+        self.app.processEvents()
+        self.assertFalse(card.checking())
+
+    def chosen(self, card, path=None, acknowledge=True, method=mp.METHOD_ELEMENT):
         path = path or self.inp()
-        card.method_combo.setCurrentIndex(card.method_combo.findData(mp.METHOD_ELEMENT))
+        card.method_combo.setCurrentIndex(card.method_combo.findData(method))
         card.ask_inp_path = lambda: str(path)
         card.choose_inp()
+        self.checked(card)
         if acknowledge and card.inp_ack.isEnabled():
             card.inp_ack.setChecked(True)
         self.app.processEvents()
@@ -625,7 +636,7 @@ class ElementMethodTests(_ElementFlow):
     def test_two_explicit_methods_with_the_nearest_node_by_default(self):
         _window, _panel, card = self.ready()
         self.assertEqual([card.method_combo.itemText(i) for i in range(card.method_combo.count())],
-                         ["Nearest FE node", "Shell element interpolation"])
+                         ["Nearest FE node", "Shell element interpolation", "Solid plate surface interpolation"])
         self.assertEqual(card.method(), mp.METHOD_NEAREST)
         self.assertTrue(card.inp_box.isHidden())
         self.assertTrue(card.run_button.isEnabled())
@@ -889,6 +900,378 @@ class ElementExportTests(_ElementFlow):
                                   threading.Event())
         self.assertEqual(outcome.error, mp.INP_MISSING_FOR_EXPORT)
         self.assertFalse((self.inputs / "no inp.zip").exists())
+
+
+SOLID_TEXT, SOLID_COORDINATES = plate.solid_plate(instance_part=True)  # C3D8I, local numbering turned per element
+SOLID_TEXT = SOLID_TEXT.replace("*Instance, name=Plate-1,", "*Instance, name=Part-1,")
+
+
+def solid_nodes():
+    return [(label, x, y, z) for label, (x, y, z) in SOLID_COORDINATES.items()]
+
+
+class _SolidFlow(_ElementFlow):
+    """MAC-MAPPING-06: the same flow on a single two-layer C3D8I plate, whose INP is written beside the inputs."""
+
+    nodes = staticmethod(solid_nodes)
+
+    def inp(self, text=SOLID_TEXT, name="plate solids.inp"):
+        return super().inp(text, name)
+
+    def solid_chosen(self, card, path=None, acknowledge=True):
+        return self.chosen(card, path, acknowledge, method=mp.METHOD_SOLID)
+
+    def solid_ran(self):
+        window, panel, card = self.ready()
+        path = self.solid_chosen(card)
+        self.assertTrue(card.run(), card.inp_status.text())
+        self.finish(card)
+        self.assertIsNotNone(card.run_result, card.status.text())
+        return window, panel, card, path
+
+    def held_check(self):
+        """``check_inp`` that waits until released; the cancel events it was given are kept."""
+        release, started, given = threading.Event(), threading.Event(), []
+        real = mp.check_inp
+
+        def held(*args, **kwargs):
+            given.append(args[4] if len(args) > 4 else kwargs.get("cancel_event"))
+            started.set()
+            release.wait(30)
+            return real(*args, **kwargs)
+
+        return held, release, started, given
+
+    def start_check(self, card, method=mp.METHOD_SOLID):
+        path = self.inp()
+        card.method_combo.setCurrentIndex(card.method_combo.findData(method))
+        card.ask_inp_path = lambda: str(path)
+        return card.choose_inp()
+
+
+class SolidMethodTests(_SolidFlow):
+    def test_the_solid_method_is_explicit_states_its_limitations_and_needs_an_inp(self):
+        _window, _panel, card = self.ready()
+        self.assertEqual(card.method(), mp.METHOD_NEAREST)
+        self.assertTrue(card.solid_limitation.isHidden())
+        card.method_combo.setCurrentIndex(card.method_combo.findData(mp.METHOD_SOLID))
+        self.assertFalse(card.inp_box.isHidden())
+        self.assertEqual(card.inp_note.text(), mp.SOLID_NOTE)
+        self.assertFalse(card.solid_limitation.isHidden())
+        self.assertIn("incompatible-mode contribution is not in the nodal output", card.solid_limitation.text())
+        self.assertIn("do not prove", card.inp_limitation.text())
+        self.assertEqual(card.inp_status.text(), mp.INP_NEEDED)
+        self.assertFalse(card.run_button.isEnabled())
+        with mock.patch.object(tp, "run_trials", side_effect=AssertionError("nothing runs without the INP")):
+            self.assertFalse(card.run())  # and no fall-back to another method
+        card.method_combo.setCurrentIndex(card.method_combo.findData(mp.METHOD_ELEMENT))
+        self.assertEqual(card.inp_note.text(), mp.INP_NOTE)
+        self.assertTrue(card.solid_limitation.isHidden())
+
+    def test_a_chosen_solid_inp_is_checked_shown_and_needs_the_statement(self):
+        _window, _panel, card = self.ready()
+        path = self.solid_chosen(card, acknowledge=False)
+        choice = card.inp_choice
+        self.assertTrue(choice.usable, choice.problem)
+        self.assertEqual((choice.kind, choice.sha256), (mp.KIND_SOLID, base.sha(path)))
+        for words in ("plate solids.inp", base.sha(path), "Solid elements: C3D8I 640 in instance PART-1",
+                      "Node labels and coordinates match", "no element is inverted"):
+            self.assertIn(words, card.inp_label.text())
+        self.assertFalse(card.inp_ack.isChecked())
+        self.assertEqual(card.inp_status.text(), mp.INP_NEEDS_ACK)
+        self.assertFalse(card.run_button.isEnabled())
+        card.inp_ack.setChecked(True)
+        self.assertTrue(card.run_button.isEnabled())
+        self.assertEqual(path.read_text(encoding="utf-8"), SOLID_TEXT)  # read, never changed
+
+    def test_unsupported_or_mismatched_models_are_refused_in_words(self):
+        _window, _panel, card = self.ready()
+        sandwich = SOLID_TEXT.replace("*End Assembly", "*Instance, name=Part-2, part=Plate\n0., 0., 1.\n*End Instance\n"
+                                                       "*End Assembly")
+        moved = SOLID_TEXT.replace("\n2, 3.0, 0.0, 0.0\n", "\n2, 3.1, 0.0, 0.0\n")
+        self.assertNotEqual(moved, SOLID_TEXT)
+        mixed, _coordinates = plate.solid_plate(types=("C3D8I", "C3D20R"), instance_part=True)  # a C3D20R layer
+        cases = ((SHELL_TEXT, mp.METHOD_SOLID, "no C3D8, C3D8R or C3D8I element"),
+                 (mixed.replace("name=Plate-1,", "name=Part-1,"), mp.METHOD_SOLID, "other than C3D8, C3D8R and C3D8I (C3D20R"),
+                 (sandwich, mp.METHOD_SOLID, "only a single solid plate"),
+                 (moved, mp.METHOD_SOLID, "does not match the FE package"),
+                 (SOLID_TEXT, mp.METHOD_ELEMENT, "no S4, S4R, S8R or S8R5 element"))
+        for text, method, words in cases:
+            with self.subTest(words=words):
+                self.chosen(card, self.inp(text, "other.inp"), method=method)
+                self.assertIn(words, card.inp_status.text())
+                self.assertFalse(card.inp_ack.isEnabled())
+                self.assertFalse(card.run_button.isEnabled())
+                with mock.patch.object(tp, "run_trials", side_effect=AssertionError("a refused INP is not used")):
+                    self.assertFalse(card.run())
+
+    def test_an_inp_checked_for_one_method_is_not_used_by_another(self):
+        _window, _panel, card = self.ready()
+        self.solid_chosen(card)
+        self.assertTrue(card.run_button.isEnabled())
+        card.method_combo.setCurrentIndex(card.method_combo.findData(mp.METHOD_ELEMENT))
+        self.assertIsNone(card.inp_choice)
+        self.assertEqual(card.inp_status.text(), mp.INP_NEEDED)
+        self.assertFalse(card.run_button.isEnabled())
+        card.method_combo.setCurrentIndex(card.method_combo.findData(mp.METHOD_SOLID))
+        self.assertIsNone(card.inp_choice)  # chosen, checked and acknowledged again
+        self.assertFalse(card.run_button.isEnabled())
+
+
+class InpCheckWorkerTests(_SolidFlow):
+    """MAC-MAPPING-06: reading and checking the INP never holds the window's event loop."""
+
+    def test_the_check_runs_in_a_worker_while_the_window_keeps_working(self):
+        _window, _panel, card = self.ready()
+        held, release, started, _given = self.held_check()
+        with mock.patch.object(mp, "check_inp", side_effect=held):
+            self.assertTrue(self.start_check(card))  # returns at once; the check waits in its worker
+            self.assertTrue(started.wait(30))
+            ticks = []
+            QTimer.singleShot(0, lambda: ticks.append("tick"))
+            self.app.processEvents()
+            self.assertEqual(ticks, ["tick"])  # the event loop runs while the INP is read
+            self.assertTrue(card.checking())
+            self.assertEqual(card.inp_status.text(), mp.INP_CHECKING)
+            for control in (card.run_button, card.method_combo, card.inp_button, card.inp_ack, card.export_button):
+                self.assertFalse(control.isEnabled(), control.objectName())
+            self.assertTrue(card.cancel_button.isEnabled())
+            self.assertFalse(card.choose_inp())  # one check at a time
+            self.assertFalse(card.run())
+            release.set()
+            self.checked(card)
+        self.assertTrue(card.inp_choice.usable)
+        self.assertFalse(card.busy())
+
+    def test_cancel_stops_the_check_and_keeps_nothing_of_it(self):
+        window, _panel, card = self.ready()
+        held, release, started, given = self.held_check()
+        with mock.patch.object(mp, "check_inp", side_effect=held):
+            self.assertTrue(self.start_check(card))
+            self.assertTrue(started.wait(30))
+            card.cancel()
+            self.assertTrue(given[0].is_set())
+            self.assertFalse(card.checking())
+            release.set()
+            self.finish(card)
+        self.assertIsNone(card.inp_choice)
+        self.assertEqual(card.inp_status.text(), mp.INP_CHECK_CANCELLED)
+        self.assertFalse(card.run_button.isEnabled())
+        self.assertFalse(card.cancel_button.isEnabled())
+        self.assertTrue(card.inp_button.isEnabled())
+        self.assertFalse(window.busy())
+
+    def test_a_check_for_data_or_a_method_no_longer_shown_is_never_kept(self):
+        _window, panel, card = self.ready()
+        for change in ("analysis", "method"):
+            with self.subTest(change):
+                held, release, started, given = self.held_check()
+                with mock.patch.object(mp, "check_inp", side_effect=held):
+                    self.assertTrue(self.start_check(card))
+                    self.assertTrue(started.wait(30))
+                    if change == "analysis":
+                        self.run_analysis(panel)
+                    else:
+                        card.method_combo.setEnabled(True)  # the person cannot, but a stale outcome must still be refused
+                        card.method_combo.setCurrentIndex(card.method_combo.findData(mp.METHOD_ELEMENT))
+                    self.assertTrue(given[0].is_set())
+                    release.set()
+                    self.finish(card)
+                self.assertIsNone(card.inp_choice)
+                self.assertEqual(card.inp_status.text(), mp.INP_NEEDED)
+                self.assertFalse(card.run_button.isEnabled())
+                card.method_combo.setCurrentIndex(card.method_combo.findData(mp.METHOD_SOLID))
+
+    def test_closing_the_window_stops_the_check(self):
+        window, _panel, card = self.ready()
+        held, release, started, given = self.held_check()
+        with mock.patch.object(mp, "check_inp", side_effect=held):
+            self.assertTrue(self.start_check(card))
+            self.assertTrue(started.wait(30))
+            card.shutdown()
+            self.assertTrue(given[0].is_set())
+            release.set()
+            self.finish(card)
+        self.assertIsNone(card.inp_choice)
+        self.assertFalse(window.busy())
+
+    def test_a_failing_check_is_a_refusal_in_words(self):
+        _window, _panel, card = self.ready()
+        with mock.patch.object(mp.fsm, "read_inp", side_effect=MemoryError("too large")):
+            self.solid_chosen(card)
+        self.assertIn("could not be checked (MemoryError: too large)", card.inp_status.text())
+        self.assertFalse(card.inp_choice.usable)
+        self.assertFalse(card.run_button.isEnabled())
+
+
+class SolidRunTests(_SolidFlow):
+    def test_the_result_is_the_services_and_names_element_face_xi_eta_and_weights(self):
+        _window, panel, card, path = self.solid_ran()
+        run = card.run_result
+        from services import fe_surface_mesh as fsm
+        expected = tp.run_trials(*mp.trial_modes(panel.inputs, panel.analysis), shell_model=fsm.read_inp(path, solids=True))
+        self.assertEqual((run.mapping, run.label, len(run.trials), len(run.usable)), (tp.MAPPING_ELEMENT, tp.LABEL, 40, 40))
+        self.assertTrue(te.is_solid(run))
+        self.assertEqual([t.name for t in run.trials], [t.name for t in expected.trials])
+        for got, want in zip(run.trials, expected.trials):
+            np.testing.assert_array_equal(got.mac, want.mac)
+            self.assertEqual((got.element_ids, got.element_faces), (want.element_ids, want.element_faces))
+        self.assertEqual(run.families, expected.families)
+        self.assertIn("Mapping method: Solid plate surface interpolation (C3D8I 640); points are not FE nodes",
+                      card.summary.text())
+        info = dict(cells(card.info_table))
+        self.assertEqual(info["Mapping method"], "Solid plate surface interpolation")
+        self.assertEqual(info["Points accepted"], "1000 points in 40 of 40 placements")
+        self.assertEqual(info["Solid element types"], "C3D8I: 640")
+        self.assertEqual(info["Solid instance"], "PART-1")
+        self.assertEqual(info["External faces on each face"], "T: 320, B: 320")
+        faces = run.mapping_info["face_ids"]
+        self.assertEqual(info["Abaqus face identifiers"],
+                         "; ".join(f"{k}: " + ", ".join(f"{f} {n}" for f, n in v.items()) for k, v in faces.items()))
+        self.assertGreater(len(faces["T"]), 1)  # the measured face is not one fixed Abaqus face number
+        self.assertEqual(info["INP SHA-256"], base.sha(path))
+        self.assertEqual(info["Your statement"], mp.INP_ACKNOWLEDGE)
+        self.assertIn("incompatible-mode contribution is not in the nodal output", info["C3D8I limitation"])
+        self.assertIn("does not prove", info["Topology limitation"])
+        for row in cells(card.mapping_table):
+            self.assertEqual(row[6:9], ["N/A", "N/A", "N/A"])
+        for index in (6, 27):  # one placement on each face
+            card.trial_combo.setCurrentIndex(index)
+            self.app.processEvents()
+            trial = run.trials[index]
+            self.assertEqual(card.points_title.text(), mp.TRIAL_SOLID_POINTS_TITLE)
+            self.assertEqual([card.point_table.horizontalHeaderItem(c).text()
+                              for c in range(card.point_table.columnCount())], list(mp.TRIAL_SOLID_POINT_HEADERS))
+            rows = cells(card.point_table)
+            self.assertEqual(len(rows), 25)
+            for order, row in enumerate(rows):
+                self.assertEqual((row[1], row[4], row[5]),
+                                 (run.point_ids[order], trial.element_ids[order], trial.element_faces[order]))
+                self.assertIn(row[5], ("S1", "S2", "S3", "S4", "S5", "S6"))
+                self.assertEqual(row[6:8], [f"{v:.4f}" for v in trial.parametric[order]])
+                self.assertEqual(row[8], "; ".join(f"{n} x {w:.4f}" for n, w in trial.support[order]))
+                self.assertEqual(row[9], mp.TRIAL_SOLID_POINT_IN)
+        badges = [label for label in card.findChildren(QLabel) if label.text() == tp.LABEL]
+        self.assertGreaterEqual(len(badges), 4)
+        shown = " ".join(label.text() for label in card.findChildren(QLabel)).lower()
+        for word in ("best", "preferred", "recommended", "most likely", "correct placement"):
+            self.assertNotIn(word, shown, word)
+
+    def test_rejected_points_are_shown_with_their_reasons(self):
+        _window, _panel, card = self.ready()
+        self.solid_chosen(card)
+        real = tp.run_trials
+        with mock.patch.object(tp, "run_trials", side_effect=lambda *a, **k: real(*a, scale=1600.0, **k)):
+            self.assertTrue(card.run())
+            self.finish(card)
+        run = card.run_result
+        rejected = [i for i, t in enumerate(run.trials) if not t.usable]
+        self.assertTrue(rejected)
+        card.trial_combo.setCurrentIndex(rejected[0])
+        self.app.processEvents()
+        trial = run.trials[rejected[0]]
+        for row in cells(card.point_table):
+            self.assertEqual(row[4:9], ["N/A"] * 5)
+            self.assertIn(f"Placement rejected: {trial.rejected_because}", row[9])
+        self.assertIsNone(card.matrix_table)
+
+    def test_the_nearest_node_still_runs_on_the_same_plate_and_is_unchanged(self):
+        _window, panel, card = self.ready()
+        self.assertTrue(card.run())
+        self.finish(card)
+        run = card.run_result
+        expected = tp.run_trials(*mp.trial_modes(panel.inputs, panel.analysis))
+        self.assertEqual(run.mapping, tp.MAPPING_NEAREST)
+        for got, want in zip(run.trials, expected.trials):
+            self.assertEqual((got.name, got.usable, got.node_ids), (want.name, want.usable, want.node_ids))
+            np.testing.assert_array_equal(got.mac if got.mac is not None else [], want.mac if want.mac is not None else [])
+        self.assertEqual(dict(cells(card.info_table))["Mapping method"], "Nearest FE node")
+        self.assertIsNone(card.point_table)
+        self.solid_chosen(card)
+        self.assertTrue(card.run())
+        self.finish(card)
+        self.assertTrue(te.is_solid(card.run_result))
+
+    def test_a_trial_that_does_not_use_the_solid_faces_is_never_shown(self):
+        _window, _panel, card = self.ready()
+        self.solid_chosen(card)
+        real = tp.run_trials
+        with mock.patch.object(tp, "run_trials", side_effect=lambda fe, exp, cancel, **_k: real(fe, exp, cancel)):
+            self.assertTrue(card.run())
+            self.finish(card)
+        self.assertIsNone(card.run_result)
+        self.assertEqual(card.status.text(), mp.INP_NOT_USED)
+
+    def test_the_solid_controls_do_not_make_the_page_scroll_sideways(self):
+        window, _panel, card, _path = self.solid_ran()
+        card.trial_combo.setCurrentIndex(6)
+        for size in ((900, 680), (1366, 768)):
+            window.resize(*size)
+            self.app.processEvents()
+            self.assertFalse(card.solid_limitation.isHidden())
+            self.assertEqual(window.stack.currentWidget().horizontalScrollBar().maximum(), 0, size)
+
+
+class SolidExportTests(_SolidFlow):
+    def test_the_archive_is_the_solid_format_and_rebuilds_the_interpolated_values(self):
+        _window, panel, card, path = self.solid_ran()
+        run, target = card.run_result, self.inputs / "solid trials.zip"
+        self.assertTrue(self.export(card, target))
+        self.assertEqual(card.export_status.text(), f"Exported to {target}")
+        with zipfile.ZipFile(target) as archive:
+            manifest = json.loads(archive.read("manifest.json"))
+            readme = archive.read("README.txt").decode("utf-8-sig")
+            points = list(csv.reader(io.StringIO(archive.read("point_mapping.csv").decode("utf-8-sig"))))
+            weights = list(csv.reader(io.StringIO(archive.read("interpolation_weights.csv").decode("utf-8-sig"))))
+            self.assertNotIn(path.read_bytes(), [archive.read(n) for n in archive.namelist()])
+        self.assertEqual((manifest["schema"], manifest["label"]), (te.SCHEMA_SOLID, tp.LABEL))
+        mapping = manifest["mapping"]
+        self.assertEqual((mapping["element_kind"], mapping["solid_types"]), (te.ELEMENT_KIND_SOLID, {"C3D8I": 640}))
+        self.assertEqual(mapping["abaqus_face_ids"], run.mapping_info["face_ids"])
+        self.assertIn("incompatible-mode contribution", mapping["incompatible_modes_limitation"])
+        self.assertIn("does not prove", mapping["topology_limitation"])
+        inp = mapping["inp"]
+        self.assertEqual((inp["sha256"], inp["name"], inp["path"], inp["verified_at_export"],
+                          inp["acknowledged_topology_source"], inp["element_kind"]),
+                         (base.sha(path), "plate solids.inp", str(path), True, True, te.ELEMENT_KIND_SOLID))
+        for words in ("SOLID PLATE SURFACE INTERPOLATION", base.sha(path), "incompatible-mode", "does not prove"):
+            self.assertIn(words, readme)
+        self.assertEqual(len(points), 1 + 40 * 25)
+        first = dict(zip(points[0], points[1]))
+        self.assertEqual((first["assumed_fe_element_id"], first["assumed_abaqus_face"]),
+                         (run.trials[0].element_ids[0], run.trials[0].element_faces[0]))
+        fe, _experimental = mp.trial_modes(panel.inputs, panel.analysis)
+        row_of = {str(node): k for k, node in enumerate(fe[0].node_ids)}
+        values = np.column_stack([np.asarray(m.vectors)[:, 2] for m in fe])
+        rebuilt: dict = {}
+        for _status, placement, order, _point, element, face, node, weight in weights[1:]:
+            key = (placement, int(order) - 1)
+            rebuilt[key] = rebuilt.get(key, 0) + float(weight) * values[row_of[node]]
+            trial = run.trial(placement)
+            self.assertEqual((element, face), (trial.element_ids[key[1]], trial.element_faces[key[1]]))
+        for trial in run.trials:
+            sign = 1.0 if trial.face == "T" else -1.0
+            got = np.array([sign * rebuilt[(trial.name, k)] for k in range(trial.points)])
+            np.testing.assert_allclose(got, trial.fe_at, rtol=0, atol=1e-12, err_msg=trial.name)
+
+    def test_an_inp_changed_after_the_run_is_not_exported_and_the_values_go(self):
+        _window, _panel, card, path = self.solid_ran()
+        path.write_text(SOLID_TEXT + "** later\n", encoding="utf-8")
+        with mock.patch.object(te, "write_archive", side_effect=AssertionError("a changed INP is not exported")):
+            self.export(card, self.inputs / "stale.zip")
+        self.assertFalse((self.inputs / "stale.zip").exists())
+        self.assertIsNone(card.run_result)
+        self.assertEqual(card.status.text(), mp.INP_CHANGED)
+        self.assertIsNone(card.inp_choice)
+
+    def test_a_solid_result_with_an_inp_of_another_kind_is_not_exported(self):
+        _window, panel, card, _path = self.solid_ran()
+        from dataclasses import replace
+        shell = replace(card.run_inp, kind=mp.KIND_SHELL)
+        outcome = mp.export_trial(panel.inputs, panel.analysis, card.run_result, self.inputs / "kind.zip", 1,
+                                  threading.Event(), inp=shell)
+        self.assertEqual(outcome.error, mp.INP_MISSING_FOR_EXPORT)
+        self.assertFalse((self.inputs / "kind.zip").exists())
 
 
 class SeparationTests(r2._Project):

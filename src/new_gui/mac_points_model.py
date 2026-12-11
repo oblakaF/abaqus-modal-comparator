@@ -10,6 +10,12 @@ MAC-MAPPING-03: the trial has two mapping methods. The nearest FE node is the de
 interpolation needs an INP the person chooses; ``services.fe_surface_mesh`` reads it and checks it against the FE data read
 here, the person states that it is the topology source of the ODB, and its content is hashed again before the run, after
 it and before an export. A missing, refused or changed INP stops the method: nothing falls back to the nearest node.
+
+MAC-MAPPING-06: a third method, solid plate surface interpolation, on the external faces of a single C3D8, C3D8R or C3D8I
+plate (``fe_surface_mesh.parse_inp(..., solids=True)``, ``trial_point_mac``'s solid mode, unchanged). The INP is read and
+checked for the method chosen (``InpChoice.kind``); ``check_inp`` runs in a worker of the card and can be cancelled. A
+solid result names the element, the Abaqus face, (xi, eta) and the weights of every point, the C3D8I limitation and the
+topology limitation, and is exported as ``trial-mac-export/3``.
 """
 
 from __future__ import annotations
@@ -330,8 +336,12 @@ FACE_TEXT = {"T": "largest Z (scan +Z = FE +Z)", "B": "smallest Z (scan +Z = FE 
 # MAC-MAPPING-03: the two mapping methods and the INP of the second
 METHOD_CAPTION = "Mapping method"
 METHOD_NEAREST, METHOD_ELEMENT = tp.MAPPING_NEAREST, tp.MAPPING_ELEMENT
-METHODS = ((METHOD_NEAREST, "Nearest FE node"), (METHOD_ELEMENT, "Shell element interpolation"))
+METHOD_SOLID = "solid plate surface interpolation"  # MAC-MAPPING-06: the service's element interpolation on solid faces
+METHODS = ((METHOD_NEAREST, "Nearest FE node"), (METHOD_ELEMENT, "Shell element interpolation"),
+           (METHOD_SOLID, "Solid plate surface interpolation"))
 METHOD_TEXT = dict(METHODS)
+KIND_SHELL, KIND_SOLID = "shell", "solid"  # what an INP was read and checked as (fe_surface_mesh.ShellModel.kind)
+METHOD_KIND = {METHOD_ELEMENT: KIND_SHELL, METHOD_SOLID: KIND_SOLID}
 NOT_APPLICABLE = "N/A"
 INP_CHOOSE, INP_FILTER = "Choose INP...", "Abaqus input file (*.inp)"
 INP_NOTE = ("Shell element interpolation takes the FE displacement at each point from the S4, S4R, S8R or S8R5 shell element "
@@ -356,6 +366,23 @@ TRIAL_POINT_HEADERS = ("Order", "EXP point", "Placed FE X", "Placed FE Y", "FE e
 TRIAL_POINT_IN = "In one conforming shell element"
 TRIAL_POINT_OUT = ("In no single conforming shell element of the face (outside the face's elements, or in overlapping or "
                    "non-conforming ones); nothing is extrapolated")
+# MAC-MAPPING-06: solid plate surface interpolation and the INP check in the background
+SOLID_NOTE = ("Solid plate surface interpolation takes the FE displacement at each point from the external face of the "
+              "C3D8, C3D8R or C3D8I element that holds it, using the connectivity of an INP you choose. The faces are "
+              "found from the connectivity and the geometry, never from a fixed Abaqus face number. Only a single planar "
+              "plate of these elements is supported: no sandwich, no C3D20 or C3D20R, no other element type. Points are "
+              "not FE nodes. Nothing is extrapolated, and nothing falls back to another method.")
+C3D8I_NOTE = ("C3D8I limitation: the interpolation reconstructs only the nodal, compatible displacement field; the "
+              "element's internal incompatible-mode contribution is not in the nodal output and is not reconstructed.")
+INP_CHECKING = "Reading and checking the INP..."
+INP_CHECK_CANCELLED = "The INP check was cancelled. Choose the INP again."
+INP_OTHER_METHOD = "The INP was checked for another mapping method. Choose it again for this method."
+TRIAL_SOLID_POINTS_TITLE = "Points of the chosen placement (solid plate surface interpolation)"
+TRIAL_SOLID_POINT_HEADERS = ("Order", "EXP point", "Placed FE X", "Placed FE Y", "FE element", "Abaqus face", "xi", "eta",
+                             "Support nodes and weights", "State")
+TRIAL_SOLID_POINT_IN = "On one conforming external solid face"
+TRIAL_SOLID_POINT_OUT = ("On no single conforming external solid face of the plane (outside the faces, or on overlapping or "
+                         "non-conforming ones); nothing is extrapolated")
 
 
 @dataclass(frozen=True)
@@ -368,37 +395,68 @@ class InpChoice:
     problem: str = ""  # why it cannot be used; '' when it can
     info: dict = field(default_factory=dict)  # the check against the FE data: shell types, differences, limitation
     acknowledged: bool = False  # the person's statement that it is the topology source of this ODB
+    kind: str = KIND_SHELL  # MAC-MAPPING-06: read and checked as shells or as a single solid plate
 
     @property
     def usable(self) -> bool:
         return not self.problem and bool(self.sha256)
 
 
-def check_inp(path, inputs, analysis) -> InpChoice:
-    """Read the chosen INP (it is not changed) and check its shell nodes against the elastic FE modes read here."""
+@dataclass(frozen=True)
+class InpCheck:
+    """MAC-MAPPING-06: the outcome of one background INP check; ``token`` and ``key`` say which request it answers."""
+    token: int
+    key: object
+    choice: Optional[InpChoice] = None
+    cancelled: bool = False
+
+
+def check_inp(path, inputs, analysis, kind: str = KIND_SHELL, cancel_event=None) -> Optional[InpChoice]:
+    """Read the chosen INP (it is not changed) and check its shell nodes, or with ``kind`` 'solid' its single solid plate,
+    against the elastic FE modes read here. None when ``cancel_event`` was set: nothing of the check is kept."""
     path = Path(path)
+    solids = kind == KIND_SOLID
+
+    def cancelled() -> bool:
+        return cancel_event is not None and cancel_event.is_set()
+
     try:
-        model = fsm.read_inp(path)
+        model = fsm.read_inp(path, solids=solids)
         size = path.stat().st_size
     except fsm.InpRefused as error:
-        return InpChoice(str(path), path.name, problem=f"This INP cannot be used: {error}")
+        return None if cancelled() else InpChoice(str(path), path.name, problem=f"This INP cannot be used: {error}",
+                                                  kind=kind)
     except (OSError, UnicodeError, ValueError) as error:
-        return InpChoice(str(path), path.name, problem=f"This INP could not be read ({type(error).__name__}: {error}).")
+        return None if cancelled() else InpChoice(
+            str(path), path.name, problem=f"This INP could not be read ({type(error).__name__}: {error}).", kind=kind)
+    if cancelled():
+        return None
     try:
         fe, _experimental = trial_modes(inputs, analysis)
         if not fe:
             raise fsm.InpRefused("no elastic FE mode was read")
         matched = fsm.match_package(model, fe[0].node_ids, fe[0].coordinates)
     except fsm.InpRefused as error:
-        return InpChoice(str(path), path.name, model.sha256, size,
-                         f"This INP does not match the FE package read here: {error}")
-    return InpChoice(str(path), path.name, model.sha256, size, "", dict(matched.info))
+        return None if cancelled() else InpChoice(str(path), path.name, model.sha256, size,
+                                                  f"This INP does not match the FE package read here: {error}", kind=kind)
+    return None if cancelled() else InpChoice(str(path), path.name, model.sha256, size, "", dict(matched.info), kind=kind)
+
+
+def run_inp_check(path, inputs, analysis, kind: str, token: int, key, cancel_event) -> InpCheck:
+    """``check_inp`` for the card's worker: any failure is a refusal in words, never an exception in the thread."""
+    try:
+        choice = check_inp(path, inputs, analysis, kind, cancel_event)
+    except Exception as error:  # noqa: BLE001
+        choice = None if cancel_event.is_set() else InpChoice(
+            str(path), Path(path).name, problem=f"This INP could not be checked ({type(error).__name__}: {error}).",
+            kind=kind)
+    return InpCheck(token, key, choice, cancelled=choice is None)
 
 
 def confirm_inp(choice: InpChoice):
-    """The chosen INP read again: its content must be the content that was checked. Returns the shells read now."""
+    """The chosen INP read again: its content must be the content that was checked. Returns the model read now."""
     try:
-        model = fsm.read_inp(choice.path)
+        model = fsm.read_inp(choice.path, solids=choice.kind == KIND_SOLID)
     except (OSError, UnicodeError, ValueError) as error:
         raise am.StepFailed(INP_CHANGED) from error
     if model.sha256 != choice.sha256:
@@ -406,11 +464,22 @@ def confirm_inp(choice: InpChoice):
     return model
 
 
+def _counts(values) -> str:
+    return ", ".join(f"{k} {v}" for k, v in dict(values).items())
+
+
 def inp_text(choice: Optional[InpChoice]) -> str:
     if choice is None:
         return ""
     lines = [f"INP: {choice.name}", f"SHA-256: {choice.sha256 or NOT_APPLICABLE}"]
-    if choice.info:
+    if choice.info and choice.kind == KIND_SOLID:
+        info = choice.info
+        lines.append(f"Solid elements: {_counts(info['solid_types'])} in instance "
+                     f"{', '.join(info.get('solid_instances') or ())}")
+        lines.append(f"Node labels and coordinates match the FE package read here (largest difference "
+                     f"{info['largest_coordinate_difference']:.3g}, round-off allowance {info['coordinate_allowance']:.3g}); "
+                     "no element is inverted, distorted or degenerate.")
+    elif choice.info:
         info = choice.info
         lines.append("Shell elements: " + ", ".join(f"{k} {v}" for k, v in info["shell_types"].items())
                      + (f"; left out: {', '.join(f'{k} {v}' for k, v in info['other_types_left_out'].items())}"
@@ -460,8 +529,9 @@ def run_trial(inputs, analysis, token: int, cancel_event, inp: Optional[InpChoic
             run = tp.run_trials(fe, experimental, cancel_event)
         else:
             run = tp.run_trials(fe, experimental, cancel_event, shell_model=confirm_inp(inp))
-            if run.mapping != tp.MAPPING_ELEMENT or run.mapping_info.get("inp_sha256") != inp.sha256:
-                return TrialOutcome(token, error=INP_NOT_USED)  # never a silent fall-back to the nearest node
+            if (run.mapping != tp.MAPPING_ELEMENT or run.mapping_info.get("inp_sha256") != inp.sha256
+                    or te.is_solid(run) != (inp.kind == KIND_SOLID)):
+                return TrialOutcome(token, error=INP_NOT_USED)  # never a silent fall-back to another method
         am.confirm_sources(inputs, cancel_event)
         if inp is not None:
             confirm_inp(inp)
@@ -526,8 +596,11 @@ def trial_export_provenance(inputs, analysis, cancel_event=None) -> dict:
 
 def inp_provenance(inp: InpChoice) -> dict:
     """The INP as checked, chosen and acknowledged; call it after ``confirm_inp``."""
-    return {"name": inp.name, "path": inp.path, "size": inp.size, "sha256": inp.sha256, "verified_at_export": True,
-            "acknowledged_topology_source": bool(inp.acknowledged), "acknowledgement": INP_ACKNOWLEDGE}
+    provenance = {"name": inp.name, "path": inp.path, "size": inp.size, "sha256": inp.sha256, "verified_at_export": True,
+                  "acknowledged_topology_source": bool(inp.acknowledged), "acknowledgement": INP_ACKNOWLEDGE}
+    if inp.kind == KIND_SOLID:  # MAC-MAPPING-06; the shell record stays as it was
+        provenance["element_kind"] = te.ELEMENT_KIND_SOLID
+    return provenance
 
 
 def export_trial(inputs, analysis, run, path, token: int, cancel_event, inp: Optional[InpChoice] = None) -> TrialExport:
@@ -542,7 +615,8 @@ def export_trial(inputs, analysis, run, path, token: int, cancel_event, inp: Opt
             confirm_inp(inp)
 
     try:
-        if element and (inp is None or inp.sha256 != run.mapping_info.get("inp_sha256")):
+        if element and (inp is None or inp.sha256 != run.mapping_info.get("inp_sha256")
+                        or (inp.kind == KIND_SOLID) != te.is_solid(run)):
             return TrialExport(token, error=INP_MISSING_FOR_EXPORT)
         verify()
         provenance = trial_export_provenance(inputs, analysis, cancel_event)
@@ -568,6 +642,9 @@ def trial_summary(run) -> str:
             f"turned {grid['theta_deg']:.2f} deg in the scan plane. {len(run.experimental_numbers)} EXP modes against "
             f"{len(run.fe_numbers)} elastic FE modes. {usable} of {len(run.trials)} placements mapped every point; "
             f"{len(run.trials) - usable} rejected.")
+    if te.is_solid(run):
+        return (f"{text} Mapping method: {METHOD_TEXT[METHOD_SOLID]} ({_counts(run.mapping_info['solid_types'])}); "
+                "points are not FE nodes. Coordinates in FE units.")
     if te.is_element(run):
         types = ", ".join(f"{k} {v}" for k, v in run.mapping_info["shell_types"].items())
         return (f"{text} Mapping method: {METHOD_TEXT[tp.MAPPING_ELEMENT]} ({types}); points are not FE nodes. "
@@ -593,6 +670,24 @@ def trial_mapping_info_rows(run, inp: Optional[InpChoice]) -> tuple:
                          f"({run.half_mesh_diagonal:.4g} FE units), on a node of its own."))
     info = run.mapping_info
     accepted = sum(t.valid_points for t in run.usable)
+    statement = INP_ACKNOWLEDGE if inp is not None and inp.acknowledged else NOT_APPLICABLE
+    check = (f"node labels and coordinates match (largest difference {info['largest_coordinate_difference']:.3g}, "
+             f"allowance {info['coordinate_allowance']:.3g})")
+    if te.is_solid(run):
+        rows = [(METHOD_CAPTION, METHOD_TEXT[METHOD_SOLID]),
+                ("Points accepted", f"{accepted} points in {len(run.usable)} of {len(run.trials)} placements"),
+                ("Solid element types", ", ".join(f"{k}: {v}" for k, v in info["solid_types"].items())),
+                ("Solid instance", ", ".join(info.get("solid_instances") or ())),
+                ("External faces on each face", ", ".join(f"{k}: {v}" for k, v in info["face_elements"].items())),
+                ("Abaqus face identifiers", "; ".join(f"{k}: {_counts(v)}" for k, v in info["face_ids"].items())),
+                ("Surface", str(info.get("surface") or "")),
+                ("INP", info["inp"]), ("INP SHA-256", info["inp_sha256"]), ("Your statement", statement),
+                ("Check against the FE package", check + "; no inverted, distorted or degenerate element"),
+                ("Acceptance", info["acceptance"])]
+        if info.get("incompatible_modes"):
+            rows.append(("C3D8I limitation", info["incompatible_modes"]))
+        rows.append(("Topology limitation", info["limitation"]))
+        return tuple(rows)
     rows = [(METHOD_CAPTION, METHOD_TEXT[tp.MAPPING_ELEMENT]),
             ("Points accepted", f"{accepted} points in {len(run.usable)} of {len(run.trials)} placements"),
             ("Element types used", ", ".join(f"{k}: {v}" for k, v in info["shell_types"].items())),
@@ -607,10 +702,20 @@ def trial_mapping_info_rows(run, inp: Optional[InpChoice]) -> tuple:
     return tuple(rows)
 
 
+def trial_points_title(run) -> str:
+    return TRIAL_SOLID_POINTS_TITLE if te.is_solid(run) else TRIAL_POINTS_TITLE
+
+
+def trial_point_headers(run) -> tuple:
+    return TRIAL_SOLID_POINT_HEADERS if te.is_solid(run) else TRIAL_POINT_HEADERS
+
+
 def trial_point_rows(run, trial) -> tuple:
     """Every point of one element-interpolation placement: its element, (xi, eta) and support, or why it maps nothing."""
     if not te.is_element(run) or trial is None:
         return ()
+    if te.is_solid(run):
+        return _solid_point_rows(run, trial)
     rows = []
     for order, point in enumerate(run.point_ids):
         located = bool(trial.element_ids[order])
@@ -624,6 +729,24 @@ def trial_point_rows(run, trial) -> tuple:
             state = (TRIAL_POINT_IN if located else TRIAL_POINT_OUT) + f". Placement rejected: {trial.rejected_because}"
             rows.append((str(order + 1), str(point), f"{x:.3f}", f"{y:.3f}", NOT_APPLICABLE, NOT_APPLICABLE,
                          NOT_APPLICABLE, NOT_APPLICABLE, state))
+    return tuple(rows)
+
+
+def _solid_point_rows(run, trial) -> tuple:
+    """MAC-MAPPING-06: the rows of a solid-plate placement, with the Abaqus face of each point's element."""
+    rows = []
+    for order, point in enumerate(run.point_ids):
+        located = bool(trial.element_ids[order])
+        x, y = trial.placed[order]
+        if trial.usable:
+            xi, eta = trial.parametric[order]
+            support = "; ".join(f"{node} x {weight:.4f}" for node, weight in trial.support[order])
+            rows.append((str(order + 1), str(point), f"{x:.3f}", f"{y:.3f}", trial.element_ids[order],
+                         trial.element_faces[order], f"{xi:.4f}", f"{eta:.4f}", support, TRIAL_SOLID_POINT_IN))
+        else:
+            state = ((TRIAL_SOLID_POINT_IN if located else TRIAL_SOLID_POINT_OUT)
+                     + f". Placement rejected: {trial.rejected_because}")
+            rows.append((str(order + 1), str(point), f"{x:.3f}", f"{y:.3f}", *([NOT_APPLICABLE] * 5), state))
     return tuple(rows)
 
 
@@ -727,4 +850,5 @@ def trial_shape_plot(run, trial, experimental_index: int, fe_index: int) -> byte
 __all__ = ["MAC_PLAIN", "READINESS_TITLE", "READY_QUESTIONS", "readiness_rows", "evidence_levels", "point_rows", "profile_lines", "profile_plot", "unavailable_reason",
            "TRIAL_LABEL", "TrialExport", "TrialOutcome", "export_trial", "run_trial", "trial_family_plot", "trial_mapping_rows", "trial_matrix_rows",
            "trial_problem", "trial_shape_plot", "InpChoice", "METHODS", "check_inp", "confirm_inp", "inp_text",
-           "trial_mapping_info_rows", "trial_point_rows"]
+           "trial_mapping_info_rows", "trial_point_rows", "InpCheck", "run_inp_check", "trial_point_headers",
+           "trial_points_title"]

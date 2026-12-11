@@ -12,6 +12,11 @@ shell element interpolation is written as ``trial-mac-export/2``: its points car
 coordinates (xi, eta) and the nodal interpolation weights, never a single FE node, and the manifest and README name the
 INP (file, SHA-256), the person's acknowledgement that it is the topology source and the topology limitation. A run whose
 mapping records are incomplete or inconsistent is refused, never written in part.
+
+MAC-MAPPING-06: a third format. A run mapped on the external faces of a single solid plate (C3D8, C3D8R, C3D8I; the run's
+``mapping_info`` names ``solid_types``) is written as ``trial-mac-export/3``: each point also carries the Abaqus face
+identifier (S1 ... S6) of its solid element, and the manifest and README state the C3D8I incompatible-mode limitation
+next to the topology limitation. The formats /1 and /2 are written exactly as before.
 """
 
 from __future__ import annotations
@@ -63,6 +68,18 @@ NOT_IN_ELEMENT = ("in no single conforming shell element of the face (outside th
                   "non-conforming ones); nothing is extrapolated")
 _ROUNDOFF = 1.0e-9  # weights summing to one and natural coordinates within the element: numerical round-off only
 _INFO_KEYS = ("inp", "inp_sha256", "limitation", "acceptance", "shell_types")
+# MAC-MAPPING-06: the solid-plate format
+SCHEMA_SOLID = "trial-mac-export/3"
+SOLID_FACE_IDS = ("S1", "S2", "S3", "S4", "S5", "S6")  # the Abaqus faces of an eight-node brick
+SOLID_PLACEMENT_HEADERS = ELEMENT_PLACEMENT_HEADERS[:13] + ("points_inside_and_on_one_external_solid_face",) \
+    + ELEMENT_PLACEMENT_HEADERS[14:]
+SOLID_POINT_HEADERS = ELEMENT_POINT_HEADERS[:8] + ("assumed_abaqus_face",) + ELEMENT_POINT_HEADERS[8:]
+SOLID_WEIGHT_HEADERS = WEIGHT_HEADERS[:5] + ("assumed_abaqus_face",) + WEIGHT_HEADERS[5:]
+ON_SOLID_FACE = "on one conforming external face of a solid element"
+NOT_ON_SOLID_FACE = ("on no single conforming external solid face of the plane (outside the faces, or on overlapping or "
+                     "non-conforming ones); nothing is extrapolated")
+_SOLID_INFO_KEYS = ("inp", "inp_sha256", "limitation", "acceptance", "solid_types", "face_ids")
+ELEMENT_KIND_SOLID = "single solid plate (C3D8, C3D8R, C3D8I)"  # the INP provenance of a solid-plate run states it
 
 
 class ExportRefused(ValueError):
@@ -130,6 +147,11 @@ def is_element(run) -> bool:
     return getattr(run, "mapping", tp.MAPPING_NEAREST) == tp.MAPPING_ELEMENT
 
 
+def is_solid(run) -> bool:
+    """MAC-MAPPING-06: an element-interpolation run on the external faces of a single solid plate."""
+    return is_element(run) and "solid_types" in dict(getattr(run, "mapping_info", None) or {})
+
+
 def check_records(run, provenance: Optional[Mapping] = None) -> None:
     """ExportRefused unless every record of ``run`` is complete and of the one mapping the run states."""
     mapping = getattr(run, "mapping", tp.MAPPING_NEAREST)
@@ -140,12 +162,17 @@ def check_records(run, provenance: Optional[Mapping] = None) -> None:
         raise ExportRefused("The placements of this trial do not all state the run's mapping method; nothing was exported.")
     if mapping == tp.MAPPING_NEAREST:
         for t in run.trials:
-            if t.element_ids or t.support or t.parametric is not None:
+            if t.element_ids or t.support or t.parametric is not None or getattr(t, "element_faces", ()):
                 raise ExportRefused(f"Placement {t.name} holds element-interpolation records in a nearest-node trial; "
                                     "nothing was exported.")
         return
     info = dict(getattr(run, "mapping_info", None) or {})
-    missing = [key for key in _INFO_KEYS if not info.get(key)]
+    solid = is_solid(run)
+    if solid and info.get("shell_types"):
+        raise ExportRefused("The trial states both shell and solid element types; nothing was exported.")
+    missing = [key for key in (_SOLID_INFO_KEYS if solid else _INFO_KEYS) if not info.get(key)]
+    if solid and "C3D8I" in dict(info.get("solid_types") or {}) and not info.get("incompatible_modes"):
+        missing.append("incompatible_modes")
     sha = str(info.get("inp_sha256") or "")
     if missing or len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha):
         raise ExportRefused("The element-interpolation trial does not record its INP identity completely "
@@ -154,9 +181,20 @@ def check_records(run, provenance: Optional[Mapping] = None) -> None:
     if inp.get("sha256") != sha or inp.get("acknowledged_topology_source") is not True:
         raise ExportRefused("The INP of this element-interpolation trial is not the INP checked and acknowledged for this "
                             "export; nothing was exported.")
+    if (inp.get("element_kind") == ELEMENT_KIND_SOLID) != solid:
+        raise ExportRefused("The INP was checked for another element kind than the one this trial used; nothing was "
+                            "exported.")
     for t in run.trials:
         if t.node_ids:
             raise ExportRefused(f"Placement {t.name} records interpolated points as FE nodes; nothing was exported.")
+        faces = tuple(getattr(t, "element_faces", ()) or ())
+        if not solid and faces:
+            raise ExportRefused(f"Placement {t.name} records solid faces in a shell-element trial; nothing was exported.")
+        if solid and (len(faces) != count or len(t.element_ids) != count
+                      or any(bool(face) != bool(element) or (face and face not in SOLID_FACE_IDS)
+                             for face, element in zip(faces, t.element_ids))):
+            raise ExportRefused(f"Placement {t.name} does not hold one Abaqus face per located point; nothing was "
+                                "exported.")
         parametric = None if t.parametric is None else np.asarray(t.parametric, dtype=float)
         if (len(t.element_ids) != count or len(t.support) != count or parametric is None
                 or parametric.shape != (count, 2) or t.placed is None or len(t.placed) != count):
@@ -205,6 +243,30 @@ def weight_rows(run) -> list:
             for node, weight in t.support[order]]
 
 
+def solid_point_rows(run) -> list:
+    """MAC-MAPPING-06: the rows of ``element_point_rows`` with the Abaqus face of each point's solid element; a rejected
+    placement maps no point and gets neither."""
+    rows = []
+    for t in run.trials:
+        state = "mapped under this assumption" if t.usable else f"rejected: {t.rejected_because}"
+        face_z = _number(run.faces[t.face])
+        for order, point in enumerate(run.point_ids):
+            located = bool(t.element_ids[order])
+            element, face = (t.element_ids[order], t.element_faces[order]) if t.usable else ("", "")
+            xi, eta = (_number(t.parametric[order, 0]), _number(t.parametric[order, 1])) if t.usable else ("", "")
+            support = ";".join(f"{node}={_number(w)}" for node, w in t.support[order]) if t.usable else ""
+            rows.append((UNCONFIRMED, t.name, state, order + 1, point, t.mapping,
+                         ON_SOLID_FACE if located else NOT_ON_SOLID_FACE, element, face, xi, eta, support,
+                         _number(t.placed[order, 0]), _number(t.placed[order, 1]), face_z))
+    return rows
+
+
+def solid_weight_rows(run) -> list:
+    return [(UNCONFIRMED, t.name, order + 1, point, t.element_ids[order], t.element_faces[order], node, _number(weight))
+            for t in run.trials if t.usable for order, point in enumerate(run.point_ids)
+            for node, weight in t.support[order]]
+
+
 def _element_readme(run, provenance: Mapping) -> str:
     """The README of the nearest-node format with the mapping stated as element interpolation and the INP named."""
     info, inp = dict(run.mapping_info), dict(provenance.get("inp") or {})
@@ -233,6 +295,44 @@ def _element_readme(run, provenance: Mapping) -> str:
         raise ExportRefused("The README could not be stated for element interpolation; nothing was exported.")
     text = text.replace(nearest, element).replace(files_nearest, files_element)
     return text.replace("distances (FE units)", "points in one shell element", 1)
+
+
+def _solid_readme(run, provenance: Mapping) -> str:
+    """MAC-MAPPING-06: the README of the nearest-node format with the mapping stated as solid-plate surface
+    interpolation, the INP named and both limitations stated."""
+    info, inp = dict(run.mapping_info), dict(provenance.get("inp") or {})
+    text = _readme(run, provenance)
+    nearest = ("  - Each measured point takes the nearest FE node of the assumed face. A placement is used only when every\n"
+               "    point is inside the FE outline, within half a mesh diagonal of its node and on a node of its own.\n")
+    faces = "; ".join(f"{name}: " + ", ".join(f"{k} {v}" for k, v in dict(ids).items())
+                      for name, ids in dict(info.get("face_ids") or {}).items())
+    solid = (
+        "  - Mapping method: SOLID PLATE SURFACE INTERPOLATION. Each measured point takes the FE displacement\n"
+        "    interpolated on the external face of the C3D8, C3D8R or C3D8I element of the assumed face that holds it\n"
+        "    (the four-node restriction of the brick's trilinear shape functions to that face). The external faces\n"
+        "    were found from the connectivity and the geometry, never from a fixed Abaqus face number. A point is\n"
+        "    NOT an FE node: it is recorded with its solid element, the Abaqus face identifier (S1 ... S6), its\n"
+        "    natural coordinates (xi, eta) on that face and the weights of the face's nodes. A placement is used only\n"
+        "    when every point is inside the FE outline and on exactly one conforming external solid face. Nothing is\n"
+        "    extrapolated.\n"
+        "  - Topology source: the INP named below, chosen by a person, who acknowledged it as the topology source of\n"
+        "    the ODB. " + str(info.get("limitation", "")) + "\n"
+        + (f"  - {info['incompatible_modes']}\n" if info.get("incompatible_modes") else "")
+        + f"  - INP: {inp.get('name') or info.get('inp')}\n"
+        f"    SHA-256: {info.get('inp_sha256')}\n"
+        f"    {'hashed again at export: unchanged' if inp.get('verified_at_export') else NOT_VERIFIED}\n"
+        f"    Solid elements: {', '.join(f'{k} {v}' for k, v in dict(info.get('solid_types') or {}).items())}\n"
+        f"    External faces used (Abaqus face identifiers): {faces}\n")
+    files_nearest = (f"  {POINTS}  for every placement: experimental point, ASSUMED FE node, placed FE coordinates.\n"
+                     "                     Every row is an unconfirmed mapping. A rejected placement has no assumed node.\n")
+    files_solid = (f"  {POINTS}  for every placement: experimental point, ASSUMED solid element, Abaqus face, xi, eta,\n"
+                   "                     support nodes with weights, placed FE coordinates. Every row is an unconfirmed\n"
+                   "                     mapping. A rejected placement has no element, face, natural coordinates or weights.\n"
+                   f"  {WEIGHTS}  one row per support node and weight of every mapped point, with its element and face.\n")
+    if nearest not in text or files_nearest not in text:
+        raise ExportRefused("The README could not be stated for solid-plate interpolation; nothing was exported.")
+    text = text.replace(nearest, solid).replace(files_nearest, files_solid)
+    return text.replace("distances (FE units)", "points on one external solid face", 1)
 
 
 def _readme(run, provenance: Mapping) -> str:
@@ -366,14 +466,49 @@ def _element_manifest(run, provenance: Mapping, members: Mapping, created: str) 
     return manifest
 
 
+def _solid_manifest(run, provenance: Mapping, members: Mapping, created: str) -> dict:
+    manifest = _manifest(run, provenance, members, created)
+    info = dict(run.mapping_info)
+    manifest["schema"] = SCHEMA_SOLID
+    manifest["assumptions"].pop("distance_limit_half_mesh_diagonal")
+    manifest["assumptions"]["node_choice"] = "none: points are not FE nodes"
+    manifest["assumptions"]["point_value"] = ("FE displacement interpolated on the external face of the solid element of "
+                                              "the assumed face that holds the point (four-node restriction of the "
+                                              "brick's trilinear shape functions)")
+    manifest["mapping"] = {
+        "method": tp.MAPPING_ELEMENT,
+        "element_kind": ELEMENT_KIND_SOLID,
+        "surface": info.get("surface"),
+        "acceptance": info["acceptance"],
+        "topology_limitation": info["limitation"],
+        "incompatible_modes_limitation": info.get("incompatible_modes"),
+        "inp": {"file": info["inp"], "sha256": info["inp_sha256"], **dict(provenance.get("inp") or {})},
+        "solid_types": dict(info["solid_types"]),
+        "solid_instances": list(info.get("solid_instances") or ()),
+        "solid_elements": info.get("solid_elements"),
+        "face_elements": dict(info.get("face_elements") or {}),
+        "abaqus_face_ids": {name: dict(ids) for name, ids in dict(info["face_ids"]).items()},
+        "largest_coordinate_difference": info.get("largest_coordinate_difference"),
+        "coordinate_allowance": info.get("coordinate_allowance"),
+        "parametric_roundoff": info.get("parametric_roundoff"),
+        "points_are_fe_nodes": False,
+    }
+    return manifest
+
+
 def build_files(run, provenance: Optional[Mapping] = None, created: Optional[str] = None) -> dict:
     """{archive name: bytes} for ``run``, in the order they are written. ``provenance`` is recorded as given."""
     if run is None or not getattr(run, "trials", None):
         raise ExportRefused("There is no completed trial to export.")
     provenance = provenance or {}
     check_records(run, provenance)
-    element = is_element(run)
-    if element:
+    element, solid = is_element(run), is_solid(run)
+    if solid:
+        members = {PLACEMENTS: _csv(SOLID_PLACEMENT_HEADERS, element_placement_rows(run)),
+                   POINTS: _csv(SOLID_POINT_HEADERS, solid_point_rows(run)),
+                   WEIGHTS: _csv(SOLID_WEIGHT_HEADERS, solid_weight_rows(run)),
+                   FAMILIES: _csv(FAMILY_HEADERS, family_rows(run))}
+    elif element:
         members = {PLACEMENTS: _csv(ELEMENT_PLACEMENT_HEADERS, element_placement_rows(run)),
                    POINTS: _csv(ELEMENT_POINT_HEADERS, element_point_rows(run)),
                    WEIGHTS: _csv(WEIGHT_HEADERS, weight_rows(run)), FAMILIES: _csv(FAMILY_HEADERS, family_rows(run))}
@@ -384,8 +519,11 @@ def build_files(run, provenance: Optional[Mapping] = None, created: Optional[str
         if trial.usable and trial.mac is not None:
             members[matrix_name(trial)] = matrix_csv(run, trial)
     created = created or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    manifest = (_element_manifest if element else _manifest)(run, provenance, members, created)
-    readme = (_element_readme if element else _readme)(run, provenance)
+    if solid:
+        manifest, readme = _solid_manifest(run, provenance, members, created), _solid_readme(run, provenance)
+    else:
+        manifest = (_element_manifest if element else _manifest)(run, provenance, members, created)
+        readme = (_element_readme if element else _readme)(run, provenance)
     return {README: readme.encode("utf-8-sig"), MANIFEST: json.dumps(manifest, indent=1, ensure_ascii=False).encode("utf-8"),
             **members}
 
@@ -447,5 +585,5 @@ def write_archive(path, run, provenance: Optional[Mapping] = None, verify: Optio
     return target
 
 
-__all__ = ["ExportRefused", "SCHEMA", "SCHEMA_ELEMENT", "build_files", "check_records", "is_element", "matrix_name",
-           "write_archive"]
+__all__ = ["ELEMENT_KIND_SOLID", "ExportRefused", "SCHEMA", "SCHEMA_ELEMENT", "SCHEMA_SOLID", "build_files",
+           "check_records", "is_element", "is_solid", "matrix_name", "write_archive"]
