@@ -256,7 +256,7 @@ class TrialMacCard(QFrame):
             return mp.INP_CHECKING
         choice = self.inp_choice
         if choice is None:
-            return self._inp_notice or mp.INP_NEEDED
+            return self._inp_notice or (mp.INP_NEEDED_SOLID if self.inp_kind() == mp.KIND_SOLID else mp.INP_NEEDED)
         if choice.kind != self.inp_kind():
             return mp.INP_OTHER_METHOD
         if choice.problem:

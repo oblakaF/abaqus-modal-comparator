@@ -636,7 +636,7 @@ class ElementMethodTests(_ElementFlow):
     def test_two_explicit_methods_with_the_nearest_node_by_default(self):
         _window, _panel, card = self.ready()
         self.assertEqual([card.method_combo.itemText(i) for i in range(card.method_combo.count())],
-                         ["Nearest FE node", "Shell element interpolation", "Solid plate surface interpolation"])
+                         ["Nearest FE node", "Shell element interpolation", "Solid element surface interpolation"])
         self.assertEqual(card.method(), mp.METHOD_NEAREST)
         self.assertTrue(card.inp_box.isHidden())
         self.assertTrue(card.run_button.isEnabled())
@@ -960,7 +960,7 @@ class SolidMethodTests(_SolidFlow):
         self.assertFalse(card.solid_limitation.isHidden())
         self.assertIn("incompatible-mode contribution is not in the nodal output", card.solid_limitation.text())
         self.assertIn("do not prove", card.inp_limitation.text())
-        self.assertEqual(card.inp_status.text(), mp.INP_NEEDED)
+        self.assertEqual(card.inp_status.text(), mp.INP_NEEDED_SOLID)
         self.assertFalse(card.run_button.isEnabled())
         with mock.patch.object(tp, "run_trials", side_effect=AssertionError("nothing runs without the INP")):
             self.assertFalse(card.run())  # and no fall-back to another method
@@ -1078,7 +1078,7 @@ class InpCheckWorkerTests(_SolidFlow):
                     release.set()
                     self.finish(card)
                 self.assertIsNone(card.inp_choice)
-                self.assertEqual(card.inp_status.text(), mp.INP_NEEDED)
+                self.assertEqual(card.inp_status.text(), mp.INP_NEEDED_SOLID if change == "analysis" else mp.INP_NEEDED)
                 self.assertFalse(card.run_button.isEnabled())
                 card.method_combo.setCurrentIndex(card.method_combo.findData(mp.METHOD_SOLID))
 
@@ -1117,10 +1117,10 @@ class SolidRunTests(_SolidFlow):
             np.testing.assert_array_equal(got.mac, want.mac)
             self.assertEqual((got.element_ids, got.element_faces), (want.element_ids, want.element_faces))
         self.assertEqual(run.families, expected.families)
-        self.assertIn("Mapping method: Solid plate surface interpolation (C3D8I 640); points are not FE nodes",
+        self.assertIn("Mapping method: Solid element surface interpolation (C3D8I 640); points are not FE nodes",
                       card.summary.text())
         info = dict(cells(card.info_table))
-        self.assertEqual(info["Mapping method"], "Solid plate surface interpolation")
+        self.assertEqual(info["Mapping method"], "Solid element surface interpolation")
         self.assertEqual(info["Points accepted"], "1000 points in 40 of 40 placements")
         self.assertEqual(info["Solid element types"], "C3D8I: 640")
         self.assertEqual(info["Solid instance"], "PART-1")

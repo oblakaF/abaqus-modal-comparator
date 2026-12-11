@@ -336,9 +336,9 @@ FACE_TEXT = {"T": "largest Z (scan +Z = FE +Z)", "B": "smallest Z (scan +Z = FE 
 # MAC-MAPPING-03: the two mapping methods and the INP of the second
 METHOD_CAPTION = "Mapping method"
 METHOD_NEAREST, METHOD_ELEMENT = tp.MAPPING_NEAREST, tp.MAPPING_ELEMENT
-METHOD_SOLID = "solid plate surface interpolation"  # MAC-MAPPING-06: the service's element interpolation on solid faces
+METHOD_SOLID = "solid element surface interpolation"  # MAC-MAPPING-06: the service's element interpolation on solid faces
 METHODS = ((METHOD_NEAREST, "Nearest FE node"), (METHOD_ELEMENT, "Shell element interpolation"),
-           (METHOD_SOLID, "Solid plate surface interpolation"))
+           (METHOD_SOLID, "Solid element surface interpolation"))
 METHOD_TEXT = dict(METHODS)
 KIND_SHELL, KIND_SOLID = "shell", "solid"  # what an INP was read and checked as (fe_surface_mesh.ShellModel.kind)
 METHOD_KIND = {METHOD_ELEMENT: KIND_SHELL, METHOD_SOLID: KIND_SOLID}
@@ -353,6 +353,7 @@ INP_LIMITATION = ("Topology limitation: matching node labels and coordinates do 
 INP_ACKNOWLEDGE = "I state that this INP is the topology source of this ODB."
 INP_ACKNOWLEDGE_BOX = "Statement:"
 INP_NEEDED = "Choose the INP of this model to use shell element interpolation."
+INP_NEEDED_SOLID = "Choose the INP of this model to use solid element surface interpolation."  # MAC-MAPPING-06
 INP_NEEDS_ACK = "Tick the statement that this INP is the topology source of this ODB to run."
 INP_OTHER_DATA = "The INP was checked against data that are no longer shown. Choose it again."
 INP_CHANGED = "The INP changed after it was checked, so no value of it is kept or exported. Choose the INP again."
@@ -367,17 +368,17 @@ TRIAL_POINT_IN = "In one conforming shell element"
 TRIAL_POINT_OUT = ("In no single conforming shell element of the face (outside the face's elements, or in overlapping or "
                    "non-conforming ones); nothing is extrapolated")
 # MAC-MAPPING-06: solid plate surface interpolation and the INP check in the background
-SOLID_NOTE = ("Solid plate surface interpolation takes the FE displacement at each point from the external face of the "
+SOLID_NOTE = ("Solid element surface interpolation takes the FE displacement at each point from the external face of the "
               "C3D8, C3D8R or C3D8I element that holds it, using the connectivity of an INP you choose. The faces are "
-              "found from the connectivity and the geometry, never from a fixed Abaqus face number. Only a single planar "
-              "plate of these elements is supported: no sandwich, no C3D20 or C3D20R, no other element type. Points are "
-              "not FE nodes. Nothing is extrapolated, and nothing falls back to another method.")
+              "found from the connectivity and the geometry, never from a fixed Abaqus face number. Only one planar "
+              "body of these elements in one instance is supported: no sandwich, no C3D20 or C3D20R, no other element "
+              "type. Points are not FE nodes. Nothing is extrapolated, and nothing falls back to another method.")
 C3D8I_NOTE = ("C3D8I limitation: the interpolation reconstructs only the nodal, compatible displacement field; the "
               "element's internal incompatible-mode contribution is not in the nodal output and is not reconstructed.")
 INP_CHECKING = "Reading and checking the INP..."
 INP_CHECK_CANCELLED = "The INP check was cancelled. Choose the INP again."
 INP_OTHER_METHOD = "The INP was checked for another mapping method. Choose it again for this method."
-TRIAL_SOLID_POINTS_TITLE = "Points of the chosen placement (solid plate surface interpolation)"
+TRIAL_SOLID_POINTS_TITLE = "Points of the chosen placement (solid element surface interpolation)"
 TRIAL_SOLID_POINT_HEADERS = ("Order", "EXP point", "Placed FE X", "Placed FE Y", "FE element", "Abaqus face", "xi", "eta",
                              "Support nodes and weights", "State")
 TRIAL_SOLID_POINT_IN = "On one conforming external solid face"

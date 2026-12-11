@@ -12,14 +12,14 @@ On the MAC / Points page, open the card **Trial MAC under unconfirmed placements
 |---|---|---|
 | Nearest FE node (default, unchanged) | the U3 of the nearest FE node of the assumed face | every point inside the FE outline, within half a mesh diagonal of its node, and on a node of its own |
 | Shell element interpolation | U3 interpolated by the shape functions of the S4, S4R, S8R or S8R5 element of the assumed face that holds the point | every point inside the FE outline and inside exactly one conforming shell element; nothing is extrapolated |
-| Solid plate surface interpolation | U3 interpolated on the external face of the C3D8, C3D8R or C3D8I element of the assumed face that holds the point (the four-node restriction of the brick's trilinear shape functions) | every point inside the FE outline and on exactly one conforming external solid face; nothing is extrapolated |
+| Solid element surface interpolation | U3 interpolated on the external face of the C3D8, C3D8R or C3D8I element of the assumed face that holds the point (the four-node restriction of the brick's trilinear shape functions) | every point inside the FE outline and on exactly one conforming external solid face; nothing is extrapolated |
 
 All methods place the measured grid in the same 40 fixed ways (2 faces x 4 quarter turns x 5 positions), in the same
 order and with the same family grouping. The two interpolation methods never fall back to another method.
 
 ## Choosing the INP (shell or solid method)
 
-1. Choose **Shell element interpolation** or **Solid plate surface interpolation**. Until the next steps are complete,
+1. Choose **Shell element interpolation** or **Solid element surface interpolation**. Until the next steps are complete,
    **Run trial MAC** stays off and says why.
 2. Click **Choose INP...** and select the INP that the ODB was solved from. The INP is read and checked in the
    background, so the window keeps working. While the check runs, **Cancel** stops it and nothing of it is kept. A
@@ -77,7 +77,7 @@ A new analysis, another file or another modal set removes the values and the INP
 
 **Export all Trial MAC...** writes the result shown, in the format of its method:
 
-| | Nearest FE node | Shell element interpolation | Solid plate surface interpolation |
+| | Nearest FE node | Shell element interpolation | Solid element surface interpolation |
 |---|---|---|---|
 | Schema | `trial-mac-export/1` (unchanged) | `trial-mac-export/2` (unchanged) | `trial-mac-export/3` |
 | `point_mapping.csv` | assumed FE node per point | assumed shell element, xi, eta, support nodes and weights | assumed solid element, Abaqus face, xi, eta, support nodes and weights |
