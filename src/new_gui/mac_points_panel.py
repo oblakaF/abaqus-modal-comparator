@@ -32,6 +32,7 @@ TRIAL_SHOW, TRIAL_HIDE = "Show exploratory Trial MAC", "Hide exploratory Trial M
 TRIAL_TOGGLE_TIP = TRIAL_SEPARATE + " Opening the section starts no calculation."
 _NOT_SEEN = object()
 DETAILS_TITLE = "Evidence levels"
+TRIAL_UNSAVED = "Trial MAC result, {method} (Export on MAC / Points)"  # APP-READINESS-01-F1
 
 
 class _BoundedTable(DiagnosticTable):
@@ -65,6 +66,8 @@ class TrialMacCard(QFrame):
         self.setObjectName("card")
         self.analyze = analyze
         self.run_result = None
+        self.run_method = ""  # APP-READINESS-01-F1: the method of the shown result, as the list named it
+        self._export_run = self._exported_run = None  # the result being exported, and the last one exported
         self.token = 0
         self._key = None  # the inputs, set and rigid-body modes the shown or running trial belongs to
         self._cancel: Optional[threading.Event] = None
@@ -438,6 +441,7 @@ class TrialMacCard(QFrame):
         inp = replace(self.inp_choice, acknowledged=True) if self.element_chosen() else None
         self._clear()
         self._key = self._current_key()
+        self.run_method = self.method_combo.currentText()
         self.token += 1
         token, cancel, bridge = self.token, threading.Event(), self._bridge
         inputs, analysis = self.analyze.inputs, self.analyze.analysis
@@ -510,6 +514,7 @@ class TrialMacCard(QFrame):
         token, cancel, bridge = self.export_token, threading.Event(), self._export_bridge
         inputs, analysis, run, inp = self.analyze.inputs, self.analyze.analysis, self.run_result, self.run_inp
         self._exporting = cancel
+        self._export_run = run
 
         def work() -> None:
             if inp is None:
@@ -543,7 +548,15 @@ class TrialMacCard(QFrame):
         else:
             self.export_status.setText(mp.TRIAL_NOT_EXPORTED.format(outcome.error) if outcome.error
                                        else mp.TRIAL_EXPORTED.format(outcome.path))
+            if not outcome.error:  # APP-READINESS-01-F1: only a written file keeps the result
+                self._exported_run = self._export_run
         self._buttons()
+
+    def unsaved_results(self) -> tuple:
+        """APP-READINESS-01-F1: the shown trial, unless it is the one last exported."""
+        if self.run_result is None or self.run_result is self._exported_run:
+            return ()
+        return (TRIAL_UNSAVED.format(method=self.run_method or "trial"),)
 
     def _show(self, outcome: mp.TrialOutcome) -> None:
         run = self.run_result = outcome.run
@@ -918,6 +931,9 @@ class MacPointsPanel(QWidget):
 
     def busy(self) -> bool:
         return any(thread.is_alive() for thread in self._threads) or self.trial.busy()
+
+    def unsaved_results(self) -> tuple:
+        return self.trial.unsaved_results()
 
     def shutdown(self) -> None:
         self._stop()

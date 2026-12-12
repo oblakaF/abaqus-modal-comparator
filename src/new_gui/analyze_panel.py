@@ -109,6 +109,7 @@ OPEN_PROJECT, SAVE_PROJECT, SAVE_PROJECT_AS = "Open Project...", "Save Project",
 CHECK_SOURCES, CLOSE_PROJECT = "Check source files", "Close Project"
 PROJECT_FILTER = f"Modal Comparator project (*{ap.SUFFIX})"
 SNAPSHOT_BADGE = "SAVED SNAPSHOT"
+UNSAVED_ANALYSIS = "Analysis{files} (File > Save Project)"  # APP-READINESS-01-F1: named when the program is closed
 SNAPSHOT_TEXT = ("Saved results, shown from the project file. Nothing was recalculated, and the status below is the one "
                  "found when the project was saved: it is not checked against the current files.")
 AS_SAVED = "When saved: "
@@ -324,6 +325,9 @@ class AnalyzePanel(QWidget):
         self.plan = None
         self.inputs: Optional[am.Inputs] = None
         self.analysis: Optional[am.Analysis] = None
+        # APP-READINESS-01-F1: the analysis last written to, or opened from, a project file, and the one being written
+        self._saved_analysis: Optional[am.Analysis] = None
+        self._saving_analysis: Optional[am.Analysis] = None
         self.discarded = 0
         self.status_label: Optional[QLabel] = None
         self.registration_label: Optional[QLabel] = None
@@ -1385,6 +1389,7 @@ class AnalyzePanel(QWidget):
     def _start_save(self, target) -> bool:
         analysis, inputs, odb, reference = self.analysis, self.inputs, self.paths[FE], self.registration_ref
         snapshot, check = self.snapshot, self.source_check
+        self._saving_analysis = analysis
 
         def work(cancel, say):
             if snapshot is not None:
@@ -1402,6 +1407,7 @@ class AnalyzePanel(QWidget):
             self._refresh()
             return
         self.project_path = Path(value)
+        self._saved_analysis = self._saving_analysis  # only a written file keeps the result
         if self.snapshot is not None:
             self.snapshot = replace(self.snapshot, path=self.project_path,
                                     document=pj.relocated_document(self.snapshot.document, self.source_check))
@@ -1440,7 +1446,7 @@ class AnalyzePanel(QWidget):
         self.inputs, self.plan, self.confirmation, self.folder = None, None, None, None
         self.registration_ref, self.confirmation_ref, self._compared_with = None, None, None
         self._wanted_set_key, self._fresh_text, self._reopen_text = None, "", ""
-        self.analysis = snapshot.analysis
+        self.analysis = self._saved_analysis = snapshot.analysis
         self.state = DONE
         self.log.clear()
         self._log_run = False
@@ -1565,6 +1571,13 @@ class AnalyzePanel(QWidget):
                    for panels in (self.shape_panels, self.saved_shapes)) + 12  # the views shown: live, or of a saved result
         self.shapes_layout.setDirection(QBoxLayout.Direction.TopToBottom if width < max(SIDE_BY_SIDE_WIDTH, need)
                                         else QBoxLayout.Direction.LeftToRight)
+
+    def unsaved_results(self) -> tuple:
+        """APP-READINESS-01-F1: the shown analysis, unless it is the one last saved to or opened from a project file."""
+        if self.analysis is None or self.analysis is self._saved_analysis:
+            return ()
+        files = " and ".join(path.name for path in (self.paths[FE], self.paths[EXPERIMENTAL]) if path is not None)
+        return (UNSAVED_ANALYSIS.format(files=f" of {files}" if files else ""),)
 
     def busy(self) -> bool:
         return ((self.confirmation_view is not None and self.confirmation_view.busy()) or self.state == RUNNING or any(thread.is_alive() for thread in self._threads)

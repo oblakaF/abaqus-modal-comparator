@@ -45,6 +45,12 @@ TAB_TIPS = {SETUP_TAB: "The modal file, the dimensions, the mass and where each 
             DIAGNOSTICS_TAB: ("The separate statements, the optional shape review (also before a calculation), "
                               "sensitivity, uncertainty and stability.")}
 NO_RESULT_YET = "No result yet. Calculate on the Frequencies tab: the result opens here."
+# APP-READINESS-01-F1: how a result not yet exported is named when the program is closed
+UNSAVED_FIT = "Material Estimation: the estimation result (Export on the Results tab)"
+UNSAVED_NU = "Material Estimation: the estimated-nu12 result (Export on the Results tab)"
+UNSAVED_ISOTROPIC = "Material Estimation: the isotropic plate result (Export on the Results tab)"
+UNSAVED_BEAM = "Material Estimation: the cantilever beam result (Export on the Results tab)"
+UNSAVED_SANDWICH = "Material Estimation: the sandwich face-material trial (Export for Abaqus)"
 DIAGNOSTICS_NOTE = ("What a result rests on: separate statements, reasons and codes, sensitivity, uncertainty and stability. "
                     "The optional shape review of a plate can be done here before a calculation.")
 GO_REVIEW = "Optional: review the shapes first (Diagnostics)"
@@ -353,6 +359,7 @@ class ResearchTuningPanel(QWidget):
         self.stability: Optional[dict] = None  # REAL-FIT.R2: the stability check of the shown result, when it was run
         self.plot_data = b""
         self.saved_path: Optional[str] = None  # set while a saved (exported) result is shown
+        self._kept: dict = {}  # APP-READINESS-01-F1: per kind, the identity of the result last exported
         self._token = 0
         self._active: Optional[str] = None
         self._cancel: Optional[threading.Event] = None
@@ -1088,6 +1095,7 @@ class ResearchTuningPanel(QWidget):
             return False
         self.beam_export_note.setText(f"Exported: {written} and {text.name}")
         self.beam_export_note.setVisible(True)
+        self._keep(UNSAVED_BEAM)
         return True
 
     def open_beam_result(self, path: Optional[str] = None) -> bool:
@@ -2414,6 +2422,7 @@ class ResearchTuningPanel(QWidget):
             self._say(f"Not exported: {type(error).__name__}: {error}")
             return False
         self.iso_export_note.setText(f"Exported: {written} and {text.name}")
+        self._keep(UNSAVED_ISOTROPIC)
         return True
 
     def open_isotropic_result(self, path: Optional[str] = None) -> bool:
@@ -2729,6 +2738,7 @@ class ResearchTuningPanel(QWidget):
             self._say(f"Not exported: {type(error).__name__}: {error}")
             return False
         self.nu_export_note.setText(f"Exported: {written} and {text.name}")
+        self._keep(UNSAVED_NU)
         return True
 
     def open_nu_result(self, path) -> bool:
@@ -4233,6 +4243,33 @@ class ResearchTuningPanel(QWidget):
     def busy(self) -> bool:
         return self._active is not None or (self._thread is not None and self._thread.is_alive())
 
+    # ---------------------------------------------------------------------------------------------- APP-READINESS-01-F1
+
+    def _result_keys(self) -> tuple:
+        """(name, identity) of each kind of result: ``None`` when none is shown, or when the one shown was opened from
+        its own file. The identity is the objects an export writes, so a new calculation, or a stability or uncertainty
+        part added to the shown result, is another result than the one exported."""
+        result = self.result
+        fit = (None if result is None or result.status == rft.CANCELLED or self.saved_path is not None
+               else (result, self.block, self.uncertainty, self.stability))
+        nu = None if self.nu_block is None or self.nu_saved_path is not None else (self.nu_block, self.nu_source)
+        iso = None if self.iso_block is None or self.iso_saved_path is not None else (self.iso_block,)
+        beam = None if self.beam_block is None or self.beam_saved_path is not None else (self.beam_block,)
+        sandwich = None if self.sandwich_result is None else (self.sandwich_result,)
+        return ((UNSAVED_FIT, fit), (UNSAVED_NU, nu), (UNSAVED_ISOTROPIC, iso), (UNSAVED_BEAM, beam),
+                (UNSAVED_SANDWICH, sandwich))
+
+    def _keep(self, name: str) -> None:
+        """After a successful export only: the result now shown of this kind is kept in a file."""
+        self._kept[name] = dict(self._result_keys())[name]
+
+    def unsaved_results(self) -> tuple:
+        """The shown results that neither a successful export nor their own file keeps."""
+        def same(kept, key) -> bool:
+            return kept is not None and len(kept) == len(key) and all(a is b for a, b in zip(kept, key))
+
+        return tuple(name for name, key in self._result_keys() if key is not None and not same(self._kept.get(name), key))
+
     def shutdown(self, timeout: float = 5.0) -> None:
         if self._cancel is not None:
             self._cancel.set()
@@ -4631,6 +4668,7 @@ class ResearchTuningPanel(QWidget):
             return False
         self.sandwich_export_note.setText("Exported for Abaqus (exploratory, not validated, not a material property): "
                                           + ", ".join(path.name for path in written) + f" in {folder}")
+        self._keep(UNSAVED_SANDWICH)
         return True
 
     def _clear_sandwich_result(self) -> None:
@@ -4942,6 +4980,7 @@ class ResearchTuningPanel(QWidget):
                 self._say(f"Not exported: {error}")
                 return False
             self.export_note.setText(f"Exported: {path}")
+            self._keep(UNSAVED_FIT)
             return True
         sources = {"inp": self.sources.inputs.inp_path, "inp_sha256": self.sources.inputs.inp_sha256,
                    "dat": self.sources.dat_path or "", "unv": self.sources.unv_path, "unv_sha256": self.sources.unv_sha256,
@@ -4952,6 +4991,7 @@ class ResearchTuningPanel(QWidget):
             self._say(f"Not exported: {error}")
             return False
         self.export_note.setText(f"Exported: {path}")
+        self._keep(UNSAVED_FIT)
         return True
 
     def export_abaqus(self, folder: Optional[str] = None) -> bool:

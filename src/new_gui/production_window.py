@@ -11,6 +11,11 @@ opens only with an explicit command-line option (``new_gui.__main__``).
 RESEARCH-ACCESS-FIX-01: one explicit route to stored research records, Help > Research Results. It opens a
 separate read-only dialog; its module is imported and its records are read only when the command is chosen. The dialog
 is given nothing of the analysis and returns nothing to it.
+
+APP-READINESS-01-F1: closing the program from the window system (its close button, Alt+F4, the taskbar, an
+accessibility tool) or by File > Exit first asks, in a dialog that does not block the event loop, when a shown result is
+neither saved nor exported. Keep working changes nothing and stops nothing; Close without saving closes as before.
+``QWidget.close()`` called by the program itself (tests, an embedding host) is not asked about.
 """
 
 from __future__ import annotations
@@ -45,6 +50,10 @@ TUNING_SUBTITLE = "Compare modal data and explore structural stiffness."
 MAC_SUBTITLE = "Mode pairs and MAC of the registered comparison. Nothing here is computed from a manual choice."
 MATERIALS_PAGE_SUBTITLE = "Synthetic method test and a read-only view of ODB and UNV/UFF files. No material value is issued."
 RESEARCH_ACTION = "Research Results..."
+CLOSE_TITLE = "Unsaved results"
+CLOSE_TEXT = "Some results are not saved. Closing the program discards them."
+CLOSE_DETAIL = "\n".join(("Not saved or exported:", "{items}", "", "Keep working to save or export them first."))
+KEEP_WORKING, CLOSE_WITHOUT_SAVING = "Keep working", "Close without saving"
 ABOUT = ("Choose an Abaqus .odb and an experimental .unv or .uff, then click Analyze. Mode pairs and MAC appear only "
          "with a verified physical registration; otherwise the result is a frequency comparison. No FE analysis is "
          "solved.")
@@ -58,6 +67,23 @@ class _WheelGuard(QObject):
         if event.type() == QEvent.Type.Wheel and (isinstance(watched, QTabBar) or (
                 isinstance(watched, QComboBox) and not watched.view().isVisible())):
             event.ignore()  # Qt then offers the event to the parent widget
+            return True
+        return False
+
+
+class _CloseGuard(QObject):
+    """APP-READINESS-01-F1: on the window's native window, where every close arrives: of the window system (Qt's own
+    UI Automation close included, which is not a spontaneous event) and of ``ProductionWindow.close()``, which is told
+    apart by its flag."""
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.window = window
+
+    def eventFilter(self, watched, event) -> bool:
+        if event.type() == QEvent.Type.Close and self.window.must_ask_close():
+            event.ignore()
+            self.window.ask_close()
             return True
         return False
 
@@ -100,6 +126,11 @@ class ProductionWindow(QMainWindow):
         self.materials_workspace.tuning_wanted.connect(lambda: self.show_page(TUNING_PAGE))  # MANUAL-USER-UX-01
         self.research_tuning = ResearchTuningPanel(registered_source=self._registered_source)  # ABM-AUD-5
         self.research_dialog = None  # made on the first Help > Research Results; nothing of it is read before
+        self.close_box: Optional[QMessageBox] = None  # APP-READINESS-01-F1: shown while the close is being asked about
+        self._close_allowed = False
+        self._program_close = False  # set during ProductionWindow.close(): the program's own close is never asked about
+        self.close_guard = _CloseGuard(self)
+        self._guarded = None  # the native window the guard is installed on
         self.analyze.route_project = self._route_project
         central = QWidget()
         root = QHBoxLayout(central)
@@ -182,7 +213,7 @@ class ProductionWindow(QMainWindow):
         menu.addSeparator()
         close = QAction("Exit", self)
         close.setShortcut(QKeySequence.StandardKey.Quit)
-        close.triggered.connect(self.close)
+        close.triggered.connect(self.request_close)
         menu.addAction(close)
         tools = self.menuBar().addMenu(TOOLS_MENU)  # WORKSPACE-UX-02: the synthetic method test, out of the main list
         self.method_action = QAction(METHOD_ACTION, self)
@@ -286,7 +317,70 @@ class ProductionWindow(QMainWindow):
         QApplication.processEvents()
         return not self.busy()
 
+    def unsaved_results(self) -> tuple:
+        """APP-READINESS-01-F1: the shown results that no successful save or export keeps, in page order."""
+        return (self.analyze.unsaved_results() + self.mac_points.unsaved_results()
+                + self.research_tuning.unsaved_results())
+
+    def must_ask_close(self) -> bool:
+        return not self._close_allowed and not self._program_close and bool(self.unsaved_results())
+
+    def close(self) -> bool:
+        """The program's own close (tests, an embedding host, Close without saving): closes without a question. The
+        window system and Qt's UI Automation close the native window directly and do not come here."""
+        self._program_close = True
+        try:
+            return super().close()
+        finally:
+            self._program_close = False
+
+    def request_close(self) -> bool:
+        """File > Exit: asks first when a result is not saved. Returns whether the window closed now."""
+        if self.must_ask_close():
+            self.ask_close()
+            return False
+        return self.close()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        handle = self.windowHandle()
+        if handle is not None and handle is not self._guarded:
+            handle.installEventFilter(self.close_guard)
+            self._guarded = handle
+
+    def ask_close(self) -> QMessageBox:
+        """The question, shown without blocking: running steps go on while it is open, and nothing changes until it is
+        answered. Keep working is the default and the Esc answer."""
+        if self.close_box is not None:
+            self.close_box.raise_()
+            self.close_box.activateWindow()
+            return self.close_box
+        box = QMessageBox(QMessageBox.Icon.Warning, CLOSE_TITLE, CLOSE_TEXT, QMessageBox.StandardButton.NoButton, self)
+        box.setObjectName("unsavedResultsBox")
+        box.setInformativeText(CLOSE_DETAIL.format(items="\n".join(f"- {item}" for item in self.unsaved_results())))
+        keep = box.addButton(KEEP_WORKING, QMessageBox.ButtonRole.RejectRole)
+        discard = box.addButton(CLOSE_WITHOUT_SAVING, QMessageBox.ButtonRole.DestructiveRole)
+        keep.setObjectName("keepWorking")
+        discard.setObjectName("closeWithoutSaving")
+        box.setDefaultButton(keep)
+        box.setEscapeButton(keep)
+        box.setWindowModality(Qt.WindowModality.WindowModal)
+        box.finished.connect(lambda _result: self._close_answered(box.clickedButton() is discard))
+        self.close_box = box
+        box.open()
+        return box
+
+    def _close_answered(self, discard: bool) -> None:
+        box, self.close_box = self.close_box, None
+        if box is not None:
+            box.deleteLater()
+        if discard:
+            self._close_allowed = True
+            self.close()
+
     def closeEvent(self, event) -> None:
+        if self.close_box is not None:  # closed by the program while the question was open
+            self.close_box.done(0)
         self.analyze.shutdown()  # the running step, its owned Abaqus process and its drawings
         self.mac_points.shutdown()
         self.materials_workspace.shutdown()
