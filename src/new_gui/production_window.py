@@ -16,6 +16,10 @@ APP-READINESS-01-F1: closing the program from the window system (its close butto
 accessibility tool) or by File > Exit first asks, in a dialog that does not block the event loop, when a shown result is
 neither saved nor exported. Keep working changes nothing and stops nothing; Close without saving closes as before.
 ``QWidget.close()`` called by the program itself (tests, an embedding host) is not asked about.
+
+APP-READINESS-01-F2: File > Close Project and the Close Project button ask the same way, naming only the unsaved results
+the closed project takes with it: the analysis, its Trial MAC result and an estimate of the registered set taken from it.
+Keep working leaves everything shown; without such a result the project closes at once, as before.
 """
 
 from __future__ import annotations
@@ -35,7 +39,7 @@ from new_gui.analyze_panel import (AnalyzePanel, CLOSE_PROJECT, OPEN_PROJECT, RU
 from new_gui.mac_points_panel import MacPointsPanel
 from new_gui.materials_status_panel import MaterialsStatusPanel, SUBTITLE as MATERIALS_SUBTITLE
 from new_gui.materials_workspace import MaterialsWorkspace
-from new_gui.research_tuning_panel import ResearchTuningPanel
+from new_gui.research_tuning_panel import ResearchTuningPanel, UNSAVED_FIT, UNSAVED_NU
 from new_gui.review_panel import ReviewPanel
 from services import analysis_project as ap
 from new_gui.workspace_state import EXPERIMENTAL, FE
@@ -54,6 +58,10 @@ CLOSE_TITLE = "Unsaved results"
 CLOSE_TEXT = "Some results are not saved. Closing the program discards them."
 CLOSE_DETAIL = "\n".join(("Not saved or exported:", "{items}", "", "Keep working to save or export them first."))
 KEEP_WORKING, CLOSE_WITHOUT_SAVING = "Keep working", "Close without saving"
+# APP-READINESS-01-F2: Close Project asks the same way about the results it discards
+PROJECT_CLOSE_TEXT = "Some results are not saved. Closing the project discards them."
+CLOSE_PROJECT_WITHOUT_SAVING = "Close project without saving"
+TIED_TO_COMPARISON = (UNSAVED_FIT, UNSAVED_NU)  # released with the registered set taken from the comparison
 ABOUT = ("Choose an Abaqus .odb and an experimental .unv or .uff, then click Analyze. Mode pairs and MAC appear only "
          "with a verified physical registration; otherwise the result is a frequency comparison. No FE analysis is "
          "solved.")
@@ -127,11 +135,13 @@ class ProductionWindow(QMainWindow):
         self.research_tuning = ResearchTuningPanel(registered_source=self._registered_source)  # ABM-AUD-5
         self.research_dialog = None  # made on the first Help > Research Results; nothing of it is read before
         self.close_box: Optional[QMessageBox] = None  # APP-READINESS-01-F1: shown while the close is being asked about
+        self.project_box: Optional[QMessageBox] = None  # APP-READINESS-01-F2: the question of Close Project
         self._close_allowed = False
         self._program_close = False  # set during ProductionWindow.close(): the program's own close is never asked about
         self.close_guard = _CloseGuard(self)
         self._guarded = None  # the native window the guard is installed on
         self.analyze.route_project = self._route_project
+        self.analyze.close_project_guard = self.request_close_project
         central = QWidget()
         root = QHBoxLayout(central)
         root.setContentsMargins(0, 0, 0, 0)
@@ -196,7 +206,7 @@ class ProductionWindow(QMainWindow):
                 ("save", SAVE_PROJECT, "Ctrl+S", lambda: self.analyze.save_project()),  # the status bar shows the outcome
                 ("save_as", SAVE_PROJECT_AS, "Ctrl+Shift+S",  # Windows has no standard key for Save As
                  lambda: self.analyze.save_project_as()),
-                ("close", CLOSE_PROJECT, None, lambda: self._project(self.analyze.close_project))):
+                ("close", CLOSE_PROJECT, None, lambda: self.request_close_project())):
             action = QAction(text, self)
             if shortcut is not None:
                 action.setShortcut(QKeySequence(shortcut))
@@ -370,6 +380,57 @@ class ProductionWindow(QMainWindow):
         box.open()
         return box
 
+    def project_close_losses(self) -> tuple:
+        """APP-READINESS-01-F2: the unsaved results that Close Project discards. It empties Analyze, so the analysis,
+        the Trial MAC result of it and an estimate of the registered set taken from it go; an estimate of other files
+        stays and is not named."""
+        if self.analyze.state == RUNNING:
+            return ()  # Close Project does nothing while a step runs
+        lost = self.analyze.unsaved_results() + self.mac_points.unsaved_results()
+        tuning = self.research_tuning
+        if tuning.registered is not None and not tuning.standalone:
+            lost += tuple(item for item in tuning.unsaved_results() if item in TIED_TO_COMPARISON)
+        return lost
+
+    def request_close_project(self) -> bool:
+        """File > Close Project and the snapshot card's button: asks first when an unsaved result would be lost.
+        Returns whether the project closed now."""
+        self.show_page(ANALYZE_PAGE)
+        lost = self.project_close_losses()
+        if not lost:
+            return self.analyze.close_project()
+        self.ask_close_project(lost)
+        return False
+
+    def ask_close_project(self, lost: tuple) -> QMessageBox:
+        """The same question as for closing the program, without blocking; Keep working leaves everything as it is."""
+        if self.project_box is not None:
+            self.project_box.raise_()
+            self.project_box.activateWindow()
+            return self.project_box
+        box = QMessageBox(QMessageBox.Icon.Warning, CLOSE_TITLE, PROJECT_CLOSE_TEXT, QMessageBox.StandardButton.NoButton,
+                          self)
+        box.setObjectName("unsavedProjectBox")
+        box.setInformativeText(CLOSE_DETAIL.format(items="\n".join(f"- {item}" for item in lost)))
+        keep = box.addButton(KEEP_WORKING, QMessageBox.ButtonRole.RejectRole)
+        discard = box.addButton(CLOSE_PROJECT_WITHOUT_SAVING, QMessageBox.ButtonRole.DestructiveRole)
+        keep.setObjectName("keepWorking")
+        discard.setObjectName("closeProjectWithoutSaving")
+        box.setDefaultButton(keep)
+        box.setEscapeButton(keep)
+        box.setWindowModality(Qt.WindowModality.WindowModal)
+        box.finished.connect(lambda _result: self._project_close_answered(box.clickedButton() is discard))
+        self.project_box = box
+        box.open()
+        return box
+
+    def _project_close_answered(self, discard: bool) -> None:
+        box, self.project_box = self.project_box, None
+        if box is not None:
+            box.deleteLater()
+        if discard:
+            self.analyze.close_project()
+
     def _close_answered(self, discard: bool) -> None:
         box, self.close_box = self.close_box, None
         if box is not None:
@@ -381,6 +442,8 @@ class ProductionWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         if self.close_box is not None:  # closed by the program while the question was open
             self.close_box.done(0)
+        if self.project_box is not None:
+            self.project_box.done(0)  # answered as Keep working: the project is not closed on the way out
         self.analyze.shutdown()  # the running step, its owned Abaqus process and its drawings
         self.mac_points.shutdown()
         self.materials_workspace.shutdown()

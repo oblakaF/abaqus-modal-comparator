@@ -3,6 +3,9 @@
 The question is a non-blocking dialog (``ProductionWindow.close_box``); every test answers it by its buttons, so no test
 waits on a modal loop. A close of the window system is a close of the native window (``windowHandle().close()``, the
 route of the close button and of UI Automation); ``QWidget.close()`` called by the program itself is not asked about.
+
+APP-READINESS-01-F2: Close Project asks the same way (``ProductionWindow.project_box``), naming only the unsaved results
+it discards: the analysis, its Trial MAC result and an estimate of the registered set taken from the comparison.
 """
 
 from __future__ import annotations
@@ -13,6 +16,7 @@ from unittest import mock
 
 from PySide6.QtWidgets import QApplication
 
+import test_abm_aud5_ritz_estimation as ritz
 import test_new_gui_trial_mac_qt as trial
 import test_orthotropic_nu_gui as nug
 import test_working_draft_r2_project as r2
@@ -43,7 +47,33 @@ def answer(test, window, text: str) -> None:
     test.app.processEvents()
 
 
+def answer_project(test, window, text: str) -> None:
+    box = window.project_box
+    test.assertIsNotNone(box)
+    button = next(b for b in box.buttons() if b.text() == text)
+    button.click()
+    test.app.processEvents()
+
+
+def close_project_action(window):
+    return next(a for a in window.menuBar().actions()[0].menu().actions() if a.text() == ap_panel.CLOSE_PROJECT)
+
+
 class _Asked:
+    def assert_project_asked(self, window, lost):
+        """The Close Project question names exactly ``lost``, and nothing else that is unsaved."""
+        box = window.project_box
+        self.assertIsNotNone(box, "no question was asked")
+        self.assertTrue(box.isVisible())
+        self.assertEqual(box.text(), pw.PROJECT_CLOSE_TEXT)
+        self.assertEqual(box.defaultButton().text(), pw.KEEP_WORKING)
+        self.assertEqual(box.escapeButton().text(), pw.KEEP_WORKING)
+        self.assertEqual(sorted(b.text() for b in box.buttons()),
+                         sorted((pw.KEEP_WORKING, pw.CLOSE_PROJECT_WITHOUT_SAVING)))
+        listed = tuple(line[2:] for line in box.informativeText().splitlines() if line.startswith("- "))
+        self.assertEqual(listed, tuple(lost))
+        return box
+
     def assert_asked(self, window, *parts):
         box = window.close_box
         self.assertIsNotNone(box, "no question was asked")
@@ -159,6 +189,95 @@ class AnalysisTests(_Asked, r2._Project):
         self.assertIsNone(window.close_box)
 
 
+class ProjectCloseTests(_Asked, r2._Project):
+    """APP-READINESS-01-F2: Close Project of an analysis, saved or not."""
+
+    def test_a_saved_analysis_closes_without_a_question(self):
+        window, panel = self.analysed()
+        self.saved(panel)
+        self.assertEqual(window.project_close_losses(), ())
+        close_project_action(window).trigger()
+        self.app.processEvents()
+        self.assertIsNone(window.project_box)
+        self.assertIsNone(panel.analysis)
+        self.assertEqual(panel.state, IDLE)
+        self.assertTrue(self.project.is_file())  # the saved file is untouched
+
+    def test_an_empty_page_closes_without_a_question(self):
+        window = self.window()
+        self.assertTrue(window.request_close_project())
+        self.assertIsNone(window.project_box)
+
+    def test_an_unsaved_analysis_asks_keep_working_keeps_it_and_close_discards_it(self):
+        window, panel = self.analysed()
+        analysis, inputs = panel.analysis, panel.inputs
+        lost = window.project_close_losses()
+        self.assertEqual(len(lost), 1)
+        self.assertTrue(lost[0].startswith("Analysis of "))
+        close_project_action(window).trigger()
+        self.app.processEvents()
+        box = self.assert_project_asked(window, lost)
+        self.assertFalse(window.request_close_project())  # asked again: the same question, raised
+        self.assertIs(window.project_box, box)
+        answer_project(self, window, pw.KEEP_WORKING)
+        self.assertIsNone(window.project_box)
+        self.assertIs(panel.analysis, analysis)
+        self.assertIs(panel.inputs, inputs)
+        self.assertEqual(panel.state, DONE)
+        self.assertEqual(window.unsaved_results(), lost)
+        self.assertFalse(window.request_close_project())
+        answer_project(self, window, pw.CLOSE_PROJECT_WITHOUT_SAVING)
+        self.assertIsNone(window.project_box)
+        self.assertIsNone(panel.analysis)
+        self.assertEqual(panel.state, IDLE)
+        self.assertTrue(window.isVisible())  # only the project closed
+        self.assertEqual(window.unsaved_results(), ())
+
+    def test_a_failed_save_still_asks(self):
+        window, panel = self.analysed()
+        with mock.patch.object(pj, "save_analysis", side_effect=OSError("disk full")):
+            self.assertTrue(panel.save_project_as(str(self.project)))
+            self.wait(panel)
+        self.assertFalse(window.request_close_project())
+        self.assertIsNotNone(window.project_box)
+        answer_project(self, window, pw.KEEP_WORKING)
+        self.assertIsNotNone(panel.analysis)
+
+    def test_the_snapshot_card_button_of_a_reopened_project_closes_without_a_question(self):
+        _window, panel = self.analysed()
+        self.saved(panel)
+        window, panel = self.reopened()
+        self.assertIsNotNone(panel.snapshot)
+        button = panel.findChild(ap_panel.QPushButton, "projectClose")
+        self.assertIsNotNone(button)
+        button.click()
+        self.app.processEvents()
+        self.assertIsNone(window.project_box)
+        self.assertIsNone(panel.snapshot)
+        self.assertIsNone(panel.analysis)
+
+    def test_the_snapshot_card_button_asks_through_the_window(self):
+        window, panel = self.analysed()
+        self.saved(panel)
+        self.assertTrue(panel.analyze())  # another result than the saved one, on the same project page
+        self.wait(panel)
+        self.assertEqual(panel.state, DONE, panel.message.text())
+        self.assertFalse(panel.request_close_project())
+        self.assertIsNotNone(window.project_box)
+        answer_project(self, window, pw.KEEP_WORKING)
+        self.assertIsNotNone(panel.analysis)
+
+    def test_closing_the_program_while_asked_ends_the_question_and_keeps_the_project(self):
+        window, panel = self.analysed()
+        self.assertFalse(window.request_close_project())
+        box = window.project_box
+        self.assertIsNotNone(box)
+        self.assertTrue(window.close())
+        self.app.processEvents()
+        self.assertIsNone(window.project_box)
+        self.assertEqual(panel.state, IDLE)  # the shutdown of every page ran as before
+
+
 class TrialMacTests(_Asked, trial._Flow):
     export = trial.ExportTests.export
 
@@ -187,6 +306,32 @@ class TrialMacTests(_Asked, trial._Flow):
         self.assertIsNotNone(card.run_result)
         self.assertEqual(len(card.unsaved_results()), 1)
 
+    def test_close_project_names_only_the_unsaved_trial_of_a_saved_analysis(self):
+        window, panel, card = self.ran()
+        self.saved(panel)
+        run = card.run_result
+        lost = window.project_close_losses()
+        self.assertEqual(lost, (mpp.TRIAL_UNSAVED.format(method=card.method_combo.currentText()),))
+        self.assertFalse(window.request_close_project())
+        self.assert_project_asked(window, lost)
+        answer_project(self, window, pw.KEEP_WORKING)
+        self.assertIs(card.run_result, run)
+        self.assertIsNotNone(panel.analysis)
+        self.assertFalse(window.request_close_project())
+        answer_project(self, window, pw.CLOSE_PROJECT_WITHOUT_SAVING)
+        self.assertIsNone(panel.analysis)
+        self.assertIsNone(card.run_result)
+        self.assertEqual(window.unsaved_results(), ())
+
+    def test_close_project_after_the_trial_and_the_analysis_are_kept_asks_nothing(self):
+        window, panel, card = self.ran()
+        self.saved(panel)
+        self.export(card, self.inputs / "trial.zip")
+        self.assertEqual(card.unsaved_results(), ())
+        self.assertTrue(window.request_close_project())
+        self.assertIsNone(window.project_box)
+        self.assertIsNone(panel.analysis)
+
     def test_keep_working_lets_a_running_trial_finish(self):
         window, _panel, card = self.ran()
         self.assertTrue(card.run())
@@ -196,6 +341,37 @@ class TrialMacTests(_Asked, trial._Flow):
         self.finish(card)
         self.assertIsNotNone(card.run_result, card.status.text())
         self.assertTrue(window.isVisible())
+
+
+class RegisteredEstimateTests(_Asked, ritz._Page):
+    """An estimate of the registered set taken from the comparison on Analyze goes with that comparison."""
+
+    def test_an_estimate_of_the_registered_set_is_named_and_kept_by_keep_working(self):
+        window, analyze, tuning = self.tuning()
+        self.assertTrue(tuning.use_registered(), tuning.registered_state.text())
+        self.assertIsNotNone(tuning.registered)
+        self.assertFalse(tuning.standalone)
+        analysis_lost = analyze.unsaved_results()
+        self.assertEqual(window.project_close_losses(), analysis_lost)  # no estimate yet
+        result = mock.Mock(status="done")  # a stand-in: no material is estimated here
+        tuning.result = result
+        lost = analysis_lost + (rtp.UNSAVED_FIT,)
+        self.assertEqual(window.project_close_losses(), lost)
+        self.assertFalse(window.request_close_project())
+        self.assert_project_asked(window, lost)
+        answer_project(self, window, pw.KEEP_WORKING)
+        self.assertIs(tuning.result, result)
+        self.assertIsNotNone(tuning.registered)
+        self.assertIsNotNone(analyze.analysis)
+        tuning._kept[rtp.UNSAVED_FIT] = dict(tuning._result_keys())[rtp.UNSAVED_FIT]  # as after its export
+        self.assertEqual(window.project_close_losses(), analysis_lost)
+        tuning._kept.clear()
+        self.assertFalse(window.request_close_project())
+        answer_project(self, window, pw.CLOSE_PROJECT_WITHOUT_SAVING)
+        self.assertIsNone(analyze.analysis)
+        self.assertIsNone(tuning.registered)  # released with the comparison, as before
+        self.assertIsNone(tuning.result)
+        self.assertEqual(window.unsaved_results(), ())
 
 
 class EstimationTests(_Asked, AbaqusForbiddenMixin, unittest.TestCase):
@@ -249,6 +425,18 @@ class EstimationTests(_Asked, AbaqusForbiddenMixin, unittest.TestCase):
         panel.stability = None
         self.assertTrue(panel.open_result(str(target)), panel.message.text())
         self.assertEqual(panel.unsaved_results(), ())
+
+    def test_close_project_keeps_an_estimate_of_other_files_and_asks_nothing(self):
+        panel = self.estimated(self.entered(self.panel()))
+        window = self.window
+        block = panel.nu_block
+        self.assertEqual(window.unsaved_results(), (rtp.UNSAVED_NU,))
+        self.assertTrue(panel.standalone)
+        self.assertEqual(window.project_close_losses(), ())  # the standalone plate's file is not the project's
+        self.assertTrue(window.request_close_project())
+        self.assertIsNone(window.project_box)
+        self.assertIs(panel.nu_block, block)
+        self.assertEqual(window.unsaved_results(), (rtp.UNSAVED_NU,))  # still asked about when the program closes
 
     def test_nothing_is_asked_while_an_estimate_only_runs(self):
         panel = self.entered(self.panel())

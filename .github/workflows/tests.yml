@@ -175,6 +175,9 @@ jobs:
             modules: >-
               test_fe_surface_mesh test_element_interpolation test_trial_point_mac test_trial_point_mac_export
               test_new_gui_trial_mac_qt
+          # APP-READINESS-01-F2: the question before closing the program or the project with unsaved results
+          - name: unsaved results
+            modules: "test_new_gui_unsaved_results_qt test_working_draft_r2_project"
     env:
       QT_QPA_PLATFORM: offscreen
       NEW_GUI_REQUIRE_QT: "1"

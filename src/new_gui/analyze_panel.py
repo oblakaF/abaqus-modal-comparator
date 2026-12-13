@@ -349,6 +349,7 @@ class AnalyzePanel(QWidget):
         self.source_check: Optional[pj.SourceCheck] = None
         self.project_path: Optional[Path] = None
         self.route_project = None  # set by the window: gives a project of another page's format to that page
+        self.close_project_guard = None  # APP-READINESS-01-F2: set by the window; asks first when results would be lost
         self.registration_ref: Optional[pj.RegistrationReference] = None  # of the comparison shown
         self.confirmation_ref: Optional[pj.RegistrationReference] = None  # of the confirmation ready to use
         self._compared_with: Optional[pj.RegistrationReference] = None
@@ -1502,6 +1503,12 @@ class AnalyzePanel(QWidget):
         self._reset()
         return True
 
+    def request_close_project(self) -> bool:
+        """The Close Project button: through the window's question when one is set. Returns whether it closed now."""
+        if self.close_project_guard is not None:
+            return self.close_project_guard()
+        return self.close_project()
+
     def _sources_confirmed(self) -> bool:
         check = self.source_check
         if check is None or not check.hashed or not check.can_analyze:
@@ -1538,7 +1545,7 @@ class AnalyzePanel(QWidget):
         row.addWidget(self.check_button)
         close = QPushButton(CLOSE_PROJECT)
         close.setObjectName("projectClose")
-        close.clicked.connect(lambda: self.close_project())
+        close.clicked.connect(lambda: self.request_close_project())
         row.addWidget(close)
         row.addStretch(1)
         inner.addLayout(row)
