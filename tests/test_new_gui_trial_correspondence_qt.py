@@ -12,8 +12,6 @@ import time
 import unittest
 from unittest import mock
 
-import numpy as np
-
 import test_new_gui_trial_mac_qt as trial
 
 from new_gui import review_model as rv
@@ -146,35 +144,78 @@ class ApplyTests(_Review):
         self.assertEqual(state.manual, {})  # another source: the manual choices of the earlier one are dropped
 
 
-class SwappedTests(_Review):
-    """A correspondence against the frequency order, from the trial's own matrix with two shapes exchanged."""
+class _SwappedFlow(_Review):
+    """MODAL-AUTO-MATCH-01-F1: FE 9 lies at 46 Hz and EXP 2 and EXP 3 are measured at 45 and 41 Hz, so by frequency EXP 2
+    is nearest to FE 9 and EXP 3 to FE 8, while their shapes (built on placement T1) are those of FE 8 and FE 9. Under
+    T1_C the two FE assignments are exchanged against the frequency order, each within the frequency gate."""
 
-    def test_rows_and_shapes_follow_a_swapped_correspondence_and_an_unmatched_row_shows_no_fe_mode(self):
+    SWAPPED_FREQUENCIES = (21.0, 45.0, 41.0, 84.0)
+
+    def modes(self):
+        return [(number, 46.0 if number == 9 else hz, shape) for number, hz, shape in super().modes()]
+
+    def measured(self, name="plate scan.unv"):
+        return trial.base.write_unv(self.inputs / name, trial.plate.experimental_nodes(), self.SWAPPED_FREQUENCIES,
+                                    shapes=trial.plate.experimental_shapes(len(self.SWAPPED_FREQUENCIES)))
+
+    def row_of(self, state, exp_mode) -> int:
+        return next(row.row for row in state.rows() if int(row.exp_mode) == exp_mode)
+
+    def fe_shown(self, review, panel, exp_mode) -> str:
+        review.select_row(self.row_of(review.state, exp_mode))
+        self.app.processEvents()
+        fe_panel = panel.shape_panels[FE]
+        self.wait_shapes(fe_panel)
+        self.assertIsNotNone(fe_panel.slot.outcome)
+        return str(panel.inputs.fe.modes[fe_panel.item_combo.currentData()].number)
+
+
+class SwappedTests(_SwappedFlow):
+    def test_two_fe_assignments_are_exchanged_and_the_shapes_follow_them(self):
         window, panel, card, review = self.trial_ready()
-        run = card.run_result
-        first = run.usable[0]
         state = review.state
-        numbers = run.experimental_numbers
-        swapped = np.full((len(numbers), len(run.fe_numbers)), 0.02)
-        # EXP 1 and EXP 2 take each other's nearest FE modes when within the gate; the last record resembles nothing
-        nearest = {int(r[1]): r[3] for r in state.nearest}
-        fe_index = {str(n): j for j, n in enumerate(run.fe_numbers)}
-        for i, number in enumerate(numbers[:-1]):
-            swapped[i, fe_index[nearest[int(number)]]] = 0.95
-        stub = mock.Mock(wraps=first)
-        stub.name, stub.usable, stub.mac = first.name, True, swapped
-        fake = mock.Mock(wraps=run)
-        fake.usable, fake.trials = (stub,), (stub,)
-        for name in ("experimental_numbers", "experimental_frequencies", "fe_numbers", "fe_frequencies"):
-            setattr(fake, name, getattr(run, name))
-        state.offer_trial(tma.assign_trial(fake), "Nearest FE node")
-        review._fill_trial_source()
-        self.assertTrue(self.choose(review, first.name))
-        last = len(state) - 1
-        self.assertEqual(state.selected(last), "")
-        self.assertEqual(state.row(last).selected_text, "—")
-        self.assertEqual(table_cells(review.trial_table)[last][rv.TRIAL_HEADERS.index("Status")], rv.TRIAL_STATUS_TEXT[tma.UNMATCHED])
-        review.select_row(last)
+        self.assertEqual(state.selected(self.row_of(state, 2)), "9")  # Frequency only: the nearest FE mode
+        self.assertEqual(state.selected(self.row_of(state, 3)), "8")
+        self.assertEqual(self.fe_shown(review, panel, 2), "9")
+        self.assertEqual(self.fe_shown(review, panel, 3), "8")
+        found = state.assignments.placement("T1_C")
+        self.assertEqual(found.fe_of()[2], 8)  # the exchange comes from the trial's own MAC, not from a mock
+        self.assertEqual(found.fe_of()[3], 9)
+        self.assertTrue(self.choose(review, "T1_C"))
+        self.assertEqual(state.selected(self.row_of(state, 2)), "8")
+        self.assertEqual(state.selected(self.row_of(state, 3)), "9")
+        self.assertTrue(state.row(self.row_of(state, 2)).trial)
+        self.assertEqual(state.row(self.row_of(state, 2)).nearest_mode, "9")  # the frequency candidate stays beside it
+        self.assertEqual(state.row(self.row_of(state, 3)).nearest_mode, "8")
+        cells = table_cells(review.trial_table)
+        column = {title: k for k, title in enumerate(rv.TRIAL_HEADERS)}
+        self.assertEqual(cells[self.row_of(state, 2)][column["FE mode"]], "8")
+        self.assertEqual(cells[self.row_of(state, 2)][column["Nearest FE"]], "9")
+        self.assertEqual(cells[self.row_of(state, 3)][column["FE mode"]], "9")
+        self.assertEqual(cells[self.row_of(state, 3)][column["Nearest FE"]], "8")
+        self.assertEqual(self.fe_shown(review, panel, 2), "8")  # the displayed shapes follow the exchange
+        self.assertEqual(self.fe_shown(review, panel, 3), "9")
+        self.assertIn("exploratory Trial MAC correspondence", review.selection_label.text())
+        self.assertTrue(self.choose(review, None))  # Frequency only again: the shapes go back with it
+        self.assertEqual(self.fe_shown(review, panel, 2), "9")
+        self.assertEqual(self.fe_shown(review, panel, 3), "8")
+
+
+class UnmatchedTests(_Review):
+    def test_an_unmatched_row_shows_no_fe_mode(self):
+        """T0_C of the default synthetic scan matches only EXP 3; the other rows are unmatched (from the real trial)."""
+        window, panel, card, review = self.trial_ready()
+        state = review.state
+        found = state.assignments.placement("T0_C")
+        unmatched = [number for number, fe in found.fe_of().items() if fe is None]
+        self.assertTrue(unmatched)
+        self.assertTrue(self.choose(review, "T0_C"))
+        row = next(r.row for r in state.rows() if int(r.exp_mode) == unmatched[0])
+        self.assertEqual(state.selected(row), "")
+        self.assertEqual(state.row(row).selected_text, "—")
+        self.assertEqual(table_cells(review.trial_table)[row][rv.TRIAL_HEADERS.index("Status")],
+                         rv.TRIAL_STATUS_TEXT[tma.UNMATCHED])
+        review.select_row(row)
         self.app.processEvents()
         self.assertIsNone(panel.shape_panels[FE].slot.outcome)  # no FE mode is drawn for an unmatched row
         self.assertIn("unmatched", review.selection_label.text())
@@ -222,6 +263,88 @@ class InvalidationTests(_Review):
             review.trial_changed()
         self.assertIsNone(review.state.assignments)
         self.assertEqual(review.trial_source.count(), 1)
+
+
+class _Mapping:
+    """MODAL-AUTO-MATCH-01-F1: a result computed with another mapping method or INP is kept, but is not current."""
+
+    def applied(self, card, review):
+        self.assertIsNotNone(review.state.assignments, review.trial_summary.text())
+        name = card.run_result.usable[0].name
+        self.assertTrue(self.choose(review, name))
+        self.assertIsNotNone(review.state.trial)
+        return name
+
+    def assert_frequency_only(self, card, review, run):
+        state = review.state
+        self.assertIsNone(state.trial)
+        self.assertIsNone(state.assignments)
+        self.assertEqual(review.trial_source.currentIndex(), 0)
+        self.assertEqual(review.trial_source.count(), 1)
+        self.assertTrue(all(not row.trial and row.selected_mode == row.nearest_mode for row in state.rows()))
+        self.assertIsNone(card.current_result())
+        self.assertIs(card.run_result, run)  # kept: shown, exportable and still unsaved, but not offered as current
+        self.assertEqual(len(card.unsaved_results()), 1)
+        self.assertTrue(card.export_button.isEnabled())
+        self.assertTrue(card.mapping_changed)
+        self.assertIn("not current", card.status.text())
+
+    def assert_offered_again(self, card, review):
+        self.finish(card)
+        self.assertIsNotNone(review.state.assignments)  # a new result is offered, not applied
+        self.assertIsNone(review.state.trial)
+        self.assertEqual(review.trial_source.currentIndex(), 0)
+        self.assertFalse(card.mapping_changed)
+        self.assertIs(card.current_result(), card.run_result)
+
+
+class MethodInvalidationTests(_Mapping, _Review):
+    def test_another_mapping_method_returns_review_to_frequency_only(self):
+        window, panel, card, review = self.trial_ready()
+        self.applied(card, review)
+        run = card.run_result
+        card.method_combo.setCurrentIndex(card.method_combo.findData(trial.mp.METHOD_ELEMENT))
+        self.app.processEvents()
+        self.assert_frequency_only(card, review, run)
+        card.method_combo.setCurrentIndex(card.method_combo.findData(trial.mp.METHOD_NEAREST))
+        self.app.processEvents()
+        self.assertIsNone(review.state.assignments)  # going back does not make the earlier result current again
+        self.assertIsNone(card.current_result())
+        self.assertTrue(card.run())
+        self.assert_offered_again(card, review)
+
+
+class InpInvalidationTests(_Mapping, trial._ElementFlow, _Review):
+    def test_another_inp_returns_review_to_frequency_only(self):
+        window, panel, card, path = self.element_ran()
+        review = window.review
+        self.applied(card, review)
+        run = card.run_result
+        other = self.inp(path.read_text(encoding="utf-8") + "** another INP\n", name="plate shells other.inp")
+        self.chosen(card, other)
+        self.assertEqual(card.inp_choice.name, other.name)
+        self.assert_frequency_only(card, review, run)
+        self.assertTrue(card.run(), card.inp_status.text())
+        self.assert_offered_again(card, review)
+
+    def test_choosing_an_inp_again_returns_review_to_frequency_only(self):
+        """A new choice drops the earlier one at once (MAC-MAPPING-06), even before the same file is checked again."""
+        window, panel, card, path = self.element_ran()
+        review = window.review
+        self.applied(card, review)
+        run = card.run_result
+        self.chosen(card, path)
+        self.assert_frequency_only(card, review, run)
+
+    def test_another_method_drops_the_inp_and_returns_review_to_frequency_only(self):
+        window, panel, card, path = self.element_ran()
+        review = window.review
+        self.applied(card, review)
+        run = card.run_result
+        card.method_combo.setCurrentIndex(card.method_combo.findData(trial.mp.METHOD_SOLID))  # the shell INP is dropped
+        self.app.processEvents()
+        self.assertIsNone(card.inp_choice)
+        self.assert_frequency_only(card, review, run)
 
 
 if __name__ == "__main__":

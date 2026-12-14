@@ -33,6 +33,10 @@ TRIAL_TOGGLE_TIP = TRIAL_SEPARATE + " Opening the section starts no calculation.
 _NOT_SEEN = object()
 DETAILS_TITLE = "Evidence levels"
 TRIAL_UNSAVED = "Trial MAC result, {method} (Export on MAC / Points)"  # APP-READINESS-01-F1
+# MODAL-AUTO-MATCH-01-F1: a result kept after its mapping method or INP was changed is no longer the current one
+TRIAL_MAPPING_CHANGED = ("The result shown was computed with {method}; the mapping method or INP has been changed since. "
+                         "It is kept for export, but it is not current: Review is back to Frequency only until "
+                         "Trial MAC is run again.")
 
 
 class _BoundedTable(DiagnosticTable):
@@ -86,6 +90,8 @@ class TrialMacCard(QFrame):
         self.inp_choice: Optional[mp.InpChoice] = None  # MAC-MAPPING-03: the INP chosen for element interpolation
         self._inp_key = None  # the data it was checked against
         self.run_inp: Optional[mp.InpChoice] = None  # the INP of the element-interpolation result shown
+        self._run_mapping = None  # MODAL-AUTO-MATCH-01-F1: the method and INP the shown or running trial was started with
+        self.mapping_changed = False  # the method or INP was changed after that: the shown result is not current
         self.inp_token = 0  # MAC-MAPPING-06: the INP is read and checked in a worker; only the latest request counts
         self._checking: Optional[threading.Event] = None
         self._inp_bridge = _Bridge(self)
@@ -324,6 +330,7 @@ class TrialMacCard(QFrame):
             self.inp_choice, self._inp_key = choice, outcome.key
             self.inp_ack.setChecked(False)
             self.inp_label.setText(mp.inp_text(choice))
+            self._mapping_touched()
         self._buttons()
 
     def _stop_check(self) -> None:
@@ -338,6 +345,24 @@ class TrialMacCard(QFrame):
         self.inp_ack.setChecked(False)
         self.inp_ack.blockSignals(False)
         self.inp_label.setText("")
+        self._mapping_touched()
+
+    def _mapping(self) -> tuple:
+        """The mapping method chosen now and, for an INP-based method, the identity of the INP chosen now."""
+        choice = self.inp_choice if self.element_chosen() else None
+        inp = None if choice is None else (choice.path, choice.sha256, choice.kind)
+        return self.method(), inp
+
+    def _mapping_touched(self) -> None:
+        """MODAL-AUTO-MATCH-01-F1: once the method or INP differs from the one the shown result was computed with, the
+        result stays shown and exportable but is no longer offered as current; only a new run makes one current again."""
+        if self.run_result is None or self.mapping_changed or self._run_mapping is None:
+            return
+        if self._mapping() == self._run_mapping:
+            return
+        self.mapping_changed = True
+        self.status.setText(TRIAL_MAPPING_CHANGED.format(method=self.run_method or "another method"))
+        self.result_changed.emit()
 
     def _method_changed(self) -> None:
         """An INP is read and checked for one method: another method needs its own choice. Nothing falls back."""
@@ -345,6 +370,7 @@ class TrialMacCard(QFrame):
         self._inp_notice = ""
         if self.inp_choice is not None and self.inp_choice.kind != self.inp_kind():
             self._drop_inp()
+        self._mapping_touched()
         self._buttons()
 
     def _current_key(self):
@@ -424,6 +450,7 @@ class TrialMacCard(QFrame):
         self._stop_export()
         self.export_status.setText("")
         self.run_result, self._key, self.run_inp = None, None, None
+        self._run_mapping, self.mapping_changed = None, False
         for combo in (self.trial_combo, self.exp_combo, self.fe_combo):
             combo.blockSignals(True)
             combo.clear()
@@ -446,6 +473,7 @@ class TrialMacCard(QFrame):
         self._clear()
         self._key = self._current_key()
         self.run_method = self.method_combo.currentText()
+        self._run_mapping = self._mapping()
         self.token += 1
         token, cancel, bridge = self.token, threading.Event(), self._bridge
         inputs, analysis = self.analyze.inputs, self.analyze.analysis
@@ -590,8 +618,9 @@ class TrialMacCard(QFrame):
 
     def current_result(self):
         """MODAL-AUTO-MATCH-01: the shown result while it still belongs to the data shown on Analyze, else None."""
-        if self.run_result is None or self._cancel is not None or not self._same(self._current_key()):
-            return None
+        if (self.run_result is None or self._cancel is not None or self.mapping_changed
+                or not self._same(self._current_key())):
+            return None  # MODAL-AUTO-MATCH-01-F1: nor after its mapping method or INP was changed
         return self.run_result
 
     def chosen_trial(self):
