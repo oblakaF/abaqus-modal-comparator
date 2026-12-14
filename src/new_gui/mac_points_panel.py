@@ -59,7 +59,10 @@ class _Bridge(QObject):
 class TrialMacCard(QFrame):
     """ABM-PLATE-POINT-MAC-GUI-1: the exploratory trial of ``services.trial_point_mac`` on the data read in this session.
 
-    It reads ``analyze.inputs`` and ``analyze.analysis`` and writes to neither; what it shows lives only in this card."""
+    It reads ``analyze.inputs`` and ``analyze.analysis`` and writes to neither; what it shows lives only in this card.
+    MODAL-AUTO-MATCH-01: ``result_changed`` tells the Review page that the shown result was replaced or removed."""
+
+    result_changed = Signal()
 
     def __init__(self, analyze):
         super().__init__()
@@ -433,6 +436,7 @@ class TrialMacCard(QFrame):
             setattr(self, name, None)
         self.family_image.clear_image()
         self.shape_image.clear_image()
+        self.result_changed.emit()  # MODAL-AUTO-MATCH-01: a correspondence formed from the removed result goes with it
 
     def run(self) -> bool:
         if (self._cancel is not None or self._exporting is not None or self.checking() or self.problem()
@@ -582,6 +586,13 @@ class TrialMacCard(QFrame):
             combo.blockSignals(False)
         self._buttons()
         self._trial_changed()
+        self.result_changed.emit()
+
+    def current_result(self):
+        """MODAL-AUTO-MATCH-01: the shown result while it still belongs to the data shown on Analyze, else None."""
+        if self.run_result is None or self._cancel is not None or not self._same(self._current_key()):
+            return None
+        return self.run_result
 
     def chosen_trial(self):
         index = self.trial_combo.currentData()

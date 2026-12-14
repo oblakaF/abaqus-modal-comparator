@@ -130,6 +130,7 @@ class ProductionWindow(QMainWindow):
         self.materials = MaterialsStatusPanel()
         self.review = ReviewPanel(self.analyze)
         self.mac_points = MacPointsPanel(self.analyze)
+        self.review.attach_trial(self.mac_points.trial)  # MODAL-AUTO-MATCH-01: the Trial MAC correspondence on Review
         self.materials_workspace = MaterialsWorkspace(self.analyze, self.materials)
         self.materials_workspace.tuning_wanted.connect(lambda: self.show_page(TUNING_PAGE))  # MANUAL-USER-UX-01
         self.research_tuning = ResearchTuningPanel(registered_source=self._registered_source)  # ABM-AUD-5

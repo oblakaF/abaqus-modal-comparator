@@ -385,7 +385,8 @@ class SeparationTests(unittest.TestCase):
                          "materials_study_panel.py": {"analysis_project", "materials_project"},
                          "materials_workspace_model.py": {"odb_import_service"},
                          "analyze_summary.py": set(), "mac_points_panel.py": set(), "materials_workspace.py": set(),
-                         "review_model.py": set(), "review_panel.py": set(),
+                         # MODAL-AUTO-MATCH-01: the exploratory Trial MAC correspondence, read-only, on the Review page
+                         "review_model.py": {"trial_modal_assignment"}, "review_panel.py": {"trial_modal_assignment"},
                          "research_tuning_model.py": {"modal_data_viewer", "registered_ritz_estimation", "registered_ritz_uncertainty",
                                                       "research_frequency_tuning", "sandwich_trial_candidates",
                                                       "solid_c3d8i_forward", "solid_c3d8i_model", "solid_forward_runner",

@@ -2,6 +2,11 @@
 
 The page shows ``AnalyzePanel``'s result; the summary, the shape views and the other tables are the panel's own widgets,
 placed here. The table's columns are fixed. A row's click shows that row's shapes. Each pane scrolls by itself.
+
+MODAL-AUTO-MATCH-01: with a Trial MAC result of the shown data (``attach_trial``), FE choice from offers Frequency only
+(the default, as before) and each usable placement. Choosing a placement shows its exploratory correspondence in the
+table at once, with its own table of MAC, status and the frequency-only candidate, and the shapes of the selected row
+follow it. A new, cancelled or stale Trial MAC result, or another analysis, goes back to Frequency only.
 """
 
 from __future__ import annotations
@@ -21,6 +26,7 @@ from new_gui import analyze_model as am
 from new_gui import review_model as rv
 from new_gui.shape_panel import ImageActions, ImageView, ScrollSafeCombo, _label
 from new_gui.workspace_state import EXPERIMENTAL, FE
+from services import trial_modal_assignment as tma
 
 TITLE = "Review"
 EMPTY_TEXT = "No result yet. Choose the two files on the Analyze page and click Analyze, or open a saved result."
@@ -31,6 +37,9 @@ TAB_COMPARISON, TAB_PLOTS, TAB_FRF, TAB_TABLES = "Comparison", "Frequency plots"
 TAB_SHAPES = TAB_COMPARISON  # WORKSPACE-UX-02: the shapes are on Comparison, beside the table
 _MANUAL_TINT = QColor("#fff4d6")
 _CONFLICT_TINT = QColor("#fde8e8")
+_TRIAL_TINT = QColor("#e0f2f1")  # MODAL-AUTO-MATCH-01
+TRIAL_UNMATCHED_SHOWN = ("Shown: EXP {exp} ({exp_hz} Hz) and no FE mode: the exploratory Trial MAC correspondence of "
+                         "placement {placement} leaves this record unmatched.")
 _FE_COLUMN = 3
 COMPACT_COLUMNS = (1, 2, 3, 4, 5)  # ABM-UX3: EXP mode and frequency, selected FE mode and frequency, Δf
 SHOW_COLUMNS, FEWER_COLUMNS = "Show all columns", "Show fewer columns"
@@ -282,6 +291,9 @@ class ReviewPanel(QWidget):
         self.combos: list = []
         self.swap_buttons: list = []
         self._building = False
+        self.trial_card = None  # MODAL-AUTO-MATCH-01: the Trial MAC card whose result is offered here
+        self._offered = (None, None)  # (review state, Trial MAC result) of the offer shown
+        self._trial_problem = ""
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 12, 16, 12)
         layout.setSpacing(8)
@@ -382,6 +394,32 @@ class ReviewPanel(QWidget):
         self.table_title = _label(rv.UNVERIFIED_TITLE, "sectionTitle")
         inner.addWidget(self.table_title)
         inner.addWidget(_label(rv.LIMIT_TEXT, "hint"))
+        # MODAL-AUTO-MATCH-01: what the FE choice of every row comes from; only shown when a Trial MAC result is offered,
+        # so the page without one keeps its height
+        self.trial_box = QWidget()
+        self.trial_box.setObjectName("reviewTrialBox")
+        box = QVBoxLayout(self.trial_box)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(4)
+        source = QHBoxLayout()
+        source.setSpacing(8)
+        source.addWidget(QLabel(rv.TRIAL_SOURCE_CAPTION))
+        self.trial_source = ScrollSafeCombo()
+        self.trial_source.setObjectName("reviewTrialSource")
+        self.trial_source.setToolTip(rv.TRIAL_SOURCE_TIP)
+        self.trial_source.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.trial_source.activated.connect(lambda _index: self.use_placement(self.trial_source.currentData() or None))
+        source.addWidget(self.trial_source, 1)
+        box.addLayout(source)
+        self.trial_summary = _label("", "hint")
+        self.trial_summary.setObjectName("reviewTrialSummary")
+        box.addWidget(self.trial_summary)
+        self.trial_applied = _label("", "warnings")
+        self.trial_applied.setObjectName("reviewTrialApplied")
+        self.trial_applied.setVisible(False)
+        box.addWidget(self.trial_applied)
+        self.trial_box.setVisible(False)
+        inner.addWidget(self.trial_box)
         self.table = _RowsTable(0, len(rv.HEADERS) + 1)
         self.table.setObjectName("reviewFrequencyTable")
         self.table.setMinimumWidth(240)  # its columns stretch to any width; its rows must not widen the page
@@ -441,6 +479,24 @@ class ReviewPanel(QWidget):
         inner.addWidget(self.hypothesis_label)
         self.session_label = _label(rv.SESSION_ONLY_TEXT, "hint")
         inner.addWidget(self.session_label)
+        self.trial_title = _label(rv.TRIAL_TITLE, "sectionTitle")
+        inner.addWidget(self.trial_title)
+        self.trial_table = _RowsTable(0, len(rv.TRIAL_HEADERS))
+        self.trial_table.setObjectName("reviewTrialTable")
+        self.trial_table.setHorizontalHeaderLabels(list(rv.TRIAL_HEADERS))
+        self.trial_table.verticalHeader().setVisible(False)
+        self.trial_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.trial_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.trial_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.trial_table.horizontalHeader().setStretchLastSection(True)
+        for column, title in enumerate(rv.TRIAL_HEADERS):
+            self.trial_table.horizontalHeaderItem(column).setToolTip(rv.TRIAL_HEADER_TIPS.get(title, title))
+        self.trial_table.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap)
+        self.trial_table.horizontalHeader().setMinimumHeight(44)
+        self.trial_table.setMinimumWidth(240)
+        inner.addWidget(self.trial_table)
+        for widget in (self.trial_title, self.trial_table):
+            widget.setVisible(False)
         inner.addStretch(0)  # beside the shapes, the room under the notes stays empty instead of under the last row
         pane.table = self.table
         return pane
@@ -747,6 +803,7 @@ class ReviewPanel(QWidget):
         self.state = self.analyze.review_state
         has_result = self.state is not None
         self.current = None
+        self._offer_trial()
         self.empty.setVisible(not has_result)
         self.empty_title.setVisible(not has_result)
         self.views.setVisible(has_result)
@@ -833,7 +890,7 @@ class ReviewPanel(QWidget):
                 item = self.table.item(row.row, column)
                 item.setText(text)
                 item.setToolTip(f"{row.record}: {row.origin}")
-                item.setBackground(_MANUAL_TINT if row.manual else QColor("#ffffff"))
+                item.setBackground(_MANUAL_TINT if row.manual else _TRIAL_TINT if row.trial else QColor("#ffffff"))
             if row.row + 1 in conflict_rows:
                 conflict = self.table.item(row.row, _FE_COLUMN + 1)
                 conflict.setBackground(_CONFLICT_TINT)
@@ -851,6 +908,7 @@ class ReviewPanel(QWidget):
         self.duplicate_label.setText(warning)
         self.duplicate_label.setVisible(bool(warning))
         legend = ([rv.CONFLICT_TEXT] if conflict_rows else []) + ([rv.MANUAL_TINT_TEXT] if state is not None and state.manual else [])
+        legend += [rv.TRIAL_TINT_TEXT] if state is not None and state.trial is not None else []
         self.colour_legend.setText(" ".join(legend))
         self.colour_legend.setVisible(bool(legend))
         self.session_label.setVisible(bool(text))
@@ -1019,8 +1077,121 @@ class ReviewPanel(QWidget):
         self._into_view_pending = False  # a programmatic redraw keeps the place
         self._buttons()
         self._keep_scroll()
-        self.analyze.show_candidate(row)
+        self._show_candidate(row)
         self._draw_plots()
+        return True
+
+    def _show_candidate(self, row: int) -> None:
+        """The row's EXP record and its selected FE mode. A row the chosen placement leaves unmatched shows no FE mode:
+        the FE view is emptied rather than left on another row's mode."""
+        self.analyze.show_candidate(row)
+        state = self.state
+        if state is None or state.trial is None or row in state.manual:
+            return
+        shown = state.row(row)
+        if shown.selected_mode:  # the caption names the correspondence, not a frequency candidate
+            self._shapes_shown(rv.TRIAL_SHOWN.format(exp=shown.exp_mode, exp_hz=shown.exp_text, fe=shown.selected_mode,
+                                                     fe_hz=shown.selected_text, placement=state.trial.placement))
+            return
+        if self.analyze.snapshot is None:
+            self.analyze.shape_panels[FE].cancel()
+        self._shapes_shown(TRIAL_UNMATCHED_SHOWN.format(exp=shown.exp_mode, exp_hz=shown.exp_text,
+                                                        placement=state.trial.placement))
+
+    # ---------------------------------------------------------------------------------------------- MODAL-AUTO-MATCH-01
+
+    def attach_trial(self, card) -> None:
+        """The Trial MAC card of the same window: its result, while it belongs to the data shown, is offered here."""
+        self.trial_card = card
+        card.result_changed.connect(self.trial_changed)
+        self.trial_changed()
+
+    def _trial_result(self):
+        card = self.trial_card
+        if card is None or self.state is None or self.analyze.snapshot is not None:
+            return None
+        run = card.current_result()
+        if run is None or getattr(self.analyze.analysis, "set_index", None) != card._key[1]:
+            return None
+        return run
+
+    def _offer_trial(self) -> None:
+        """Offer the correspondences of the current Trial MAC result, once per result and review state; a new offer starts
+        from Frequency only."""
+        state, run = self.state, self._trial_result()
+        if state is None:
+            self._offered = (None, None)
+            self._fill_trial_source()
+            return
+        if self._offered == (state, run):
+            return
+        self._offered = (state, run)
+        assignments, self._trial_problem = None, ""
+        if run is not None:
+            try:
+                assignments = tma.assign_trial(run)
+            except tma.AssignmentUnavailable:
+                self._trial_problem = rv.TRIAL_NO_USABLE
+        state.offer_trial(assignments, self.trial_card.run_method if self.trial_card is not None else "")
+        self._fill_trial_source()
+
+    def _fill_trial_source(self) -> None:
+        state = self.state
+        offered = state.assignments if state is not None else None
+        self.trial_source.blockSignals(True)
+        self.trial_source.clear()
+        self.trial_source.addItem(rv.FREQUENCY_ONLY, "")
+        for name in offered.names if offered is not None else ():  # the trial's predefined order: nothing is ranked
+            self.trial_source.addItem(f"Trial MAC placement {name}", name)
+        found = self.trial_source.findData(state.trial.placement if state is not None and state.trial is not None else "")
+        self.trial_source.setCurrentIndex(max(found, 0))
+        self.trial_source.blockSignals(False)
+        self.trial_source.setEnabled(offered is not None)
+        self.trial_summary.setText(self._trial_problem or rv.trial_summary(state))
+        self.trial_box.setVisible(offered is not None or bool(self._trial_problem))
+        self._show_trial()
+
+    def _show_trial(self) -> None:
+        state = self.state
+        chosen = state is not None and state.trial is not None
+        self.trial_applied.setText(rv.TRIAL_APPLIED.format(name=state.trial.placement, method=state.trial_method or "Trial MAC")
+                                   if chosen else "")
+        self.trial_applied.setVisible(chosen)
+        rows = rv.trial_rows(state)
+        self.trial_table.clearContents()
+        self.trial_table.setRowCount(len(rows))
+        for index, cells in enumerate(rows):
+            tip = rv.trial_row_tip(state, index)
+            for column, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                item.setToolTip(tip)
+                self.trial_table.setItem(index, column, item)
+        self.trial_table.updateGeometry()
+        for widget in (self.trial_title, self.trial_table):
+            widget.setVisible(chosen)
+        self.table_pane.cap()
+
+    def trial_changed(self) -> None:
+        """The Trial MAC result was replaced, removed or became stale: offered again, from Frequency only."""
+        if self.state is None:
+            return
+        before = self.state.trial
+        self._offer_trial()
+        if before is not None and self.state.trial is None:
+            self._changed(self.current)
+
+    def use_placement(self, name: Optional[str]) -> bool:
+        """Show the exploratory correspondence of one usable placement, or Frequency only (None). Returns whether the
+        table changed. The selected row stays selected and its shapes follow the new choice."""
+        if self.state is None or self._building:
+            return False
+        if not self.state.use_trial(name):
+            self._fill_trial_source()
+            return False
+        self._fill_trial_source()
+        row = self.current if self.current is not None else (0 if len(self.state) else None)
+        self._changed(row)
         return True
 
     def select_row(self, row: int) -> None:
@@ -1076,7 +1247,7 @@ class ReviewPanel(QWidget):
             self.table.selectRow(row)
             self._building = False
             self._keep_scroll()
-            self.analyze.show_candidate(row)
+            self._show_candidate(row)
         self._buttons()
         self._draw_plots()
 

@@ -4,6 +4,12 @@ The automatic columns are the frequency diagnostic's own, as shown or saved. A p
 a row to inspect it; the choice lives only here, is marked USER_REVIEW_HYPOTHESIS and reaches nothing else: the analysis,
 its pairs, its MAC and a saved project do not change, and no registration or scientific gate reads it. Every plot draws
 values that exist; an FRF curve is drawn only from FRF data the importer read.
+
+MODAL-AUTO-MATCH-01: the person may show, instead of the nearest frequency, the exploratory correspondence of ONE usable
+placement of the Trial MAC result (``services.trial_modal_assignment``): every row then takes that placement's FE mode, or
+none. The placement is the person's choice; it is never chosen by MAC or frequency agreement. The correspondence is
+marked TRIAL_MAC_CORRESPONDENCE, lives only here like a manual choice, and reaches no comparison, pair, export or saved
+project. The frequency-only candidates stay in their own column and come back with Frequency only.
 """
 
 from __future__ import annotations
@@ -19,8 +25,36 @@ from matplotlib.patches import Rectangle
 
 from new_gui import comparison_model as cm
 from new_gui import shape_model as sm
+from services import trial_modal_assignment as tma
 
 USER_HYPOTHESIS = "USER_REVIEW_HYPOTHESIS"
+TRIAL_ORIGIN = "TRIAL_MAC_CORRESPONDENCE"  # MODAL-AUTO-MATCH-01: exploratory, of one placement the person chose
+FREQUENCY_ONLY = "Frequency only (original)"
+TRIAL_SOURCE_CAPTION = "FE choice from"
+TRIAL_SOURCE_TIP = ("Frequency only: the nearest-frequency candidates, as computed. A placement: the exploratory one-to-one "
+                    "correspondence of that unconfirmed Trial MAC placement, by the comparator's own frequency and MAC "
+                    "limits. No placement is chosen for you, and none is a registration.")
+TRIAL_NONE = "Trial MAC correspondence: run Trial MAC on the MAC / Points page to offer it here."
+TRIAL_NO_USABLE = "Trial MAC correspondence: the Trial MAC result has no usable placement."
+TRIAL_SUMMARY = ("Trial MAC correspondence ({label}): {usable} usable placement{s} give {distinct} different "
+                 "correspondence{t}. Choose a placement yourself: none is chosen by MAC or frequency agreement.")
+TRIAL_APPLIED = ("Shown: the exploratory correspondence of placement {name} ({method}). EXPLORATORY: not a registration and "
+                 "not a verified mode pair; it changes no comparison, export or saved result. Manual choices were reset.")
+TRIAL_TITLE = "Trial MAC correspondence of the chosen placement (exploratory)"
+TRIAL_HEADERS = ("EXP mode", "FE mode", "MAC", "Status", "Placements", "Δf (%)", "Nearest FE", "EXP (Hz)",
+                 "FE (Hz)")  # the correspondence and its status first: a narrow pane scrolls to the frequencies
+TRIAL_STATUS_TEXT = {tma.CANDIDATE: "Unique", tma.AMBIGUOUS: "Ambiguous", tma.GROUP: "Close group",
+                     tma.UNMATCHED: "Unmatched"}  # the full verdict and its reason are the row's tooltip
+TRIAL_AGREEMENT_TEXT = {tma.SAME_EVERYWHERE: "Same", tma.PLACEMENT_DEPENDENT: "Differs"}
+TRIAL_HEADER_TIPS = {"Nearest FE": "The frequency-only candidate of this row (the original automatic choice).",
+                     "Status": "Unique: one admissible FE mode, sound status. Ambiguous: another admissible candidate, a "
+                               "weaker status or no MAC. Close group: inside a group of close modes. Unmatched: no FE mode.",
+                     "Placements": "Same: every usable placement gives this row the same FE mode (or none). Differs: the "
+                                   "FE mode depends on the placement, which MAC and frequency agreement cannot settle."}
+TRIAL_SHOWN = ("Shown: EXP {exp} ({exp_hz} Hz) and FE {fe} ({fe_hz} Hz), the exploratory Trial MAC correspondence of "
+               "placement {placement}. Not a verified mode pair.")
+TRIAL_TINT_TEXT = "Pale blue row: the exploratory Trial MAC correspondence of the chosen placement."
+LABEL_TRIAL = f"Trial MAC candidate ({TRIAL_ORIGIN})"
 HEADERS = ("Row", "EXP mode", "EXP frequency (Hz)", "Selected FE mode", "Selected FE frequency (Hz)", "Δf (%)",
            "Nearest FE mode (automatic)")
 TITLE = "Frequency-based candidate comparison"
@@ -65,6 +99,7 @@ STATUS_VERIFIED = ("Mode pairs and MAC use a verified physical registration (see
 _DASH = "—"
 _INK, _MUTED, _GRID = "#1f2933", "#52606d", "#e4e7eb"
 _AUTOMATIC, _MANUAL = "#2563eb", "#b45309"
+_TRIAL = "#0f766e"  # MODAL-AUTO-MATCH-01: the exploratory Trial MAC correspondence
 LABEL_SPACING_POINTS = 11.0  # the width of one vertical FRF label, its bold form included
 
 
@@ -87,6 +122,7 @@ class ReviewRow:
     difference_text: str
     nearest_mode: str
     manual: bool
+    trial: bool = False  # MODAL-AUTO-MATCH-01: the selection is the chosen placement's correspondence
 
     def cells(self) -> tuple:
         return (str(self.row + 1), self.exp_mode, self.exp_text, self.selected_mode, self.selected_text,
@@ -94,7 +130,13 @@ class ReviewRow:
 
     @property
     def origin(self) -> str:
-        return USER_HYPOTHESIS if self.manual else "automatic nearest frequency"
+        if self.manual:
+            return USER_HYPOTHESIS
+        return f"{TRIAL_ORIGIN} (exploratory)" if self.trial else "automatic nearest frequency"
+
+    @property
+    def kind(self) -> str:
+        return "manual" if self.manual else ("trial" if self.trial else "automatic")
 
 
 def _number(text) -> Optional[float]:
@@ -114,6 +156,52 @@ class ReviewState:
         self.exp_hz = {row[0]: (exp_hz or {}).get(row[0], _number(row[2])) for row in self.nearest}
         self.manual: dict = {}
         self.provisional = any(sm.PROVISIONAL_TEXT in str(row[-1]) for row in analysis.experimental_rows)
+        self.assignments: Optional[tma.TrialAssignments] = None  # MODAL-AUTO-MATCH-01: offered, of the shown trial
+        self.trial: Optional[tma.PlacementAssignment] = None  # the placement the person chose, or None
+        self.trial_method = ""
+
+    # ------------------------------------------------------------------------------ MODAL-AUTO-MATCH-01: Trial MAC
+
+    def offer_trial(self, assignments: Optional[tma.TrialAssignments], method: str = "") -> None:
+        """The correspondences of a Trial MAC result of this analysis, or None. Nothing is shown until a placement is
+        chosen; a new offer (or none) goes back to the frequency-only candidates and drops the manual choices."""
+        self.assignments, self.trial_method, self.trial = assignments, method, None
+        self.manual.clear()
+
+    def use_trial(self, name: Optional[str]) -> bool:
+        """Show the correspondence of the named usable placement, or the frequency-only candidates (None). The manual
+        choices belong to what was shown before and are dropped."""
+        if name is None:
+            changed = self.trial is not None
+            self.trial = None
+        else:
+            if self.assignments is None or name not in self.assignments.names:
+                return False
+            changed = self.trial is None or self.trial.placement != name
+            self.trial = self.assignments.placement(name)
+        if changed:
+            self.manual.clear()
+        return changed
+
+    def trial_row(self, index: int) -> Optional[tma.RowAssignment]:
+        if self.trial is None:
+            return None
+        number = _integer(self.nearest[index][1])
+        return None if number is None else self.trial.row(number)
+
+    def _base(self, index: int) -> str:
+        """The selection of a row without a manual choice: the chosen placement's FE mode ('' when unmatched or not in
+        the trial), else the nearest-frequency candidate."""
+        if self.trial is None:
+            return self.nearest[index][3]
+        found = self.trial_row(index)
+        return "" if found is None or found.fe_mode is None else str(found.fe_mode)
+
+    def _fe_text(self, mode: str) -> str:
+        options = dict(self.options)
+        if mode in options:
+            return options[mode]
+        return f"{self.fe_hz[mode]:.2f}" if mode in self.fe_hz else _DASH
 
     def __len__(self) -> int:
         return len(self.nearest)
@@ -121,6 +209,12 @@ class ReviewState:
     def row(self, index: int) -> ReviewRow:
         source = self.nearest[index]
         selected = self.manual.get(index)
+        if selected is None and self.trial is not None:  # the chosen placement's correspondence, or none
+            mode = self._base(index)
+            if not mode:
+                return ReviewRow(index, source[0], source[1], source[2], "", _DASH, _DASH, source[3], False, True)
+            return ReviewRow(index, source[0], source[1], source[2], mode, self._fe_text(mode),
+                             self._difference(mode, self.exp_hz[source[0]]), source[3], False, True)
         if selected is None:  # the service's own cells, untouched
             return ReviewRow(index, source[0], source[1], source[2], source[3], source[4], source[5], source[3], False)
         return ReviewRow(index, source[0], source[1], source[2], selected, dict(self.options)[selected],
@@ -130,12 +224,12 @@ class ReviewState:
         return tuple(self.row(index) for index in range(len(self)))
 
     def _difference(self, mode: str, experimental: Optional[float]) -> str:
-        if not experimental:
+        if not experimental or mode not in self.fe_hz:
             return _DASH
         return f"{100.0 * (self.fe_hz[mode] - experimental) / experimental:+.2f}"
 
     def selected(self, index: int) -> str:
-        return self.manual.get(index, self.nearest[index][3])
+        return self.manual.get(index, self._base(index))
 
     def holders(self, mode: str, excluding: int = -1) -> tuple:
         return tuple(i for i in range(len(self)) if i != excluding and self.selected(i) == mode)
@@ -150,7 +244,7 @@ class ReviewState:
         self._set(index, mode)
 
     def _set(self, index: int, mode: str) -> None:
-        if mode == self.nearest[index][3]:
+        if mode == self._base(index):
             self.manual.pop(index, None)
         else:
             self.manual[index] = mode
@@ -191,6 +285,55 @@ class ReviewState:
         items = "; ".join(f"row {row.row + 1}: EXP {row.exp_mode} with FE {row.selected_mode}"
                           for row in self.rows() if row.manual)
         return f"{USER_HYPOTHESIS} (not a validated identity): {items}."
+
+
+def _integer(text) -> Optional[int]:
+    try:
+        return int(str(text).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def trial_summary(state: Optional[ReviewState]) -> str:
+    """What the Trial MAC result offers, in one sentence; nothing is chosen."""
+    if state is None or state.assignments is None:
+        return TRIAL_NONE
+    found = state.assignments
+    usable, distinct = len(found.placements), found.distinct
+    return TRIAL_SUMMARY.format(label=found.label, usable=usable, s="" if usable == 1 else "s", distinct=distinct,
+                                t="" if distinct == 1 else "s")
+
+
+def trial_rows(state: Optional[ReviewState]) -> tuple:
+    """The chosen placement's correspondence beside the frequency-only candidate, row by row of the Review table."""
+    if state is None or state.trial is None:
+        return ()
+    rows = []
+    for index in range(len(state)):
+        source = state.nearest[index]
+        found = state.trial_row(index)
+        number = _integer(source[1])
+        agreement = state.assignments.agreement.get(number, "") if number is not None else ""
+        experimental = state.exp_hz.get(source[0])
+        exp_text = f"{experimental:.2f}" if experimental else source[2]
+        if found is None:
+            rows.append((source[1], _DASH, _DASH, "Not in trial", _DASH, _DASH, source[3], exp_text, _DASH))
+            continue
+        fe = _DASH if found.fe_mode is None else str(found.fe_mode)
+        rows.append((source[1], fe, tma.mac_text(found.mac), TRIAL_STATUS_TEXT[found.verdict],
+                     TRIAL_AGREEMENT_TEXT.get(agreement, _DASH),
+                     _DASH if found.error_percent is None else f"{found.error_percent:+.2f}", source[3], exp_text,
+                     _DASH if found.fe_hz is None else f"{found.fe_hz:.2f}"))
+    return tuple(rows)
+
+
+def trial_row_tip(state: Optional[ReviewState], index: int) -> str:
+    found = state.trial_row(index) if state is not None else None
+    if found is None:
+        return ""
+    status = f"; comparator status {found.status}" if found.status else ""
+    group = f"; close-mode group {found.group}" if found.group else ""
+    return f"{found.verdict}: {found.reason}{status}{group}."
 
 
 def status_sentence(analysis, confirmed: bool) -> str:
@@ -243,6 +386,7 @@ VERDICT_GLOSS = {
 NO_VERDICT = "Verdict: not stored with this result."
 # PREVIEW-01-REVIEW-PAIR-CLARITY-01-F1: the same two statements on one line of the page; their full wording is one hover away
 CANDIDATE_SHORT_LEAD, PAIR_SHORT_LEAD = "Frequency candidate:", "Comparator pair:"
+TRIAL_LEAD, TRIAL_SHORT_LEAD = "Trial MAC FE candidate", "Trial MAC candidate:"  # MODAL-AUTO-MATCH-01
 FRESH_SHORT, STORED_SHORT = "fresh result", "saved snapshot"
 VERDICT_PREFIX = "CORRESPONDENCE_"  # left out of the one line only; the full word is in the tooltip and the accessible text
 
@@ -290,14 +434,26 @@ def row_statements(analysis, state: Optional[ReviewState], index: Optional[int],
         if row.manual:
             candidate = (f"{chosen}, your manual choice ({USER_HYPOTHESIS}); automatic nearest: FE {row.nearest_mode}. "
                          f"{MANUAL_LIMIT}")
+        elif row.trial:
+            found = state.trial_row(index)
+            candidate = (f"{chosen}, exploratory Trial MAC correspondence of placement {state.trial.placement} "
+                         f"(MAC {tma.mac_text(found.mac)}, {found.verdict}); frequency-only: FE {row.nearest_mode}. "
+                         f"{CANDIDATE_LIMIT}")
         else:
             candidate = f"{chosen}, automatic nearest frequency. {CANDIDATE_LIMIT}"
-        short = f"FE {row.selected_mode} ({f'manual choice; nearest FE {row.nearest_mode}' if row.manual else 'nearest'})"
+        short = f"FE {row.selected_mode} ({f'manual choice; nearest FE {row.nearest_mode}' if row.manual else f'exploratory; nearest FE {row.nearest_mode}' if row.trial else 'nearest'})"
+    elif row.trial:
+        found = state.trial_row(index)
+        why = found.reason if found is not None else "this record is not in the Trial MAC result"
+        candidate = (f"none: no FE mode in the exploratory Trial MAC correspondence of placement {state.trial.placement} "
+                     f"({why}); frequency-only: FE {row.nearest_mode}.")
+        short = f"none (unmatched; nearest FE {row.nearest_mode})"
     else:
         candidate = "none: no elastic FE mode is selected for this record."
         short = "none selected"
-    short = f"{CANDIDATE_SHORT_LEAD} {short}"
-    candidate = f"{CANDIDATE_LEAD} for EXP {row.exp_mode}: {candidate}"
+    trial = row.trial and not row.manual  # MODAL-AUTO-MATCH-01: not a frequency candidate, said so in the lead
+    short = f"{TRIAL_SHORT_LEAD if trial else CANDIDATE_SHORT_LEAD} {short}"
+    candidate = f"{TRIAL_LEAD if trial else CANDIDATE_LEAD} for EXP {row.exp_mode}: {candidate}"
     lead = f"{PAIR_LEAD} for EXP {row.exp_mode}: "
     view = analysis.comparison
     if view is None:
@@ -409,8 +565,9 @@ def frequency_chart(state: ReviewState, current: Optional[int] = None, width: Op
     figure = _canvas(width, height, ratio)
     axis = figure.add_subplot(111)
     points = _plotted(state)
-    for manual, colour, marker, label in ((False, _AUTOMATIC, "o", LABEL_AUTOMATIC), (True, _MANUAL, "D", LABEL_MANUAL)):
-        chosen = [p for p in points if p[0].manual == manual]
+    for kind, colour, marker, label in (("automatic", _AUTOMATIC, "o", LABEL_AUTOMATIC), ("trial", _TRIAL, "s", LABEL_TRIAL),
+                                        ("manual", _MANUAL, "D", LABEL_MANUAL)):
+        chosen = [p for p in points if p[0].kind == kind]
         if chosen:
             axis.scatter([p[1] for p in chosen], [p[2] for p in chosen], s=46, c=colour, marker=marker, label=label, zorder=3,
                          edgecolors="white", linewidths=1.0)
@@ -444,8 +601,9 @@ def frequency_plot(state: ReviewState, current: Optional[int] = None) -> bytes:
 
 
 def _bars(axis, points, current, limit: Optional[float] = None) -> None:
-    for manual, colour, label in ((False, _AUTOMATIC, LABEL_AUTOMATIC), (True, _MANUAL, LABEL_MANUAL)):
-        chosen = [p for p in points if p[0].manual == manual]
+    for kind, colour, label in (("automatic", _AUTOMATIC, LABEL_AUTOMATIC), ("trial", _TRIAL, LABEL_TRIAL),
+                                ("manual", _MANUAL, LABEL_MANUAL)):
+        chosen = [p for p in points if p[0].kind == kind]
         if chosen:
             axis.bar([p[0].row + 1 for p in chosen], [p[3] for p in chosen], width=0.62, color=colour, label=label, zorder=3)
     axis.axhline(0.0, color=_MUTED, linewidth=1.0, zorder=2)
@@ -688,4 +846,5 @@ def mac_plot(view) -> bytes:
 __all__ = ["DuplicateSelection", "FRF_NEEDS_SOURCE", "FRF_NOT_IN_FILE", "HEADERS", "LIMIT_TEXT", "PROVISIONAL_EXPLANATION",
            "ReviewRow", "ReviewState", "SAVED_PLOTS_TEXT", "SESSION_ONLY_TEXT", "TITLE", "USER_HYPOTHESIS", "difference_plot",
            "frequency_plot", "frf_plot", "frf_series", "mac_plot", "mac_figure", "fit_title", "MAC_TITLE", "Chart", "frequency_chart", "difference_chart",
-           "frf_chart", "rows_at", "CONFLICT_TEXT", "MANUAL_TINT_TEXT", "DETAIL_LIMIT", "RowStatements", "row_statements"]
+           "frf_chart", "rows_at", "CONFLICT_TEXT", "MANUAL_TINT_TEXT", "DETAIL_LIMIT", "RowStatements", "row_statements",
+           "FREQUENCY_ONLY", "TRIAL_HEADERS", "TRIAL_ORIGIN", "trial_rows", "trial_row_tip", "trial_summary"]
