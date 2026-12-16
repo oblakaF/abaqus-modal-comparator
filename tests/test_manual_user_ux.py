@@ -31,6 +31,7 @@ sys.path.insert(0, str(REPO / "src"))
 sys.path.insert(0, str(REPO / "tests"))
 
 from PySide6.QtCore import QPoint, Qt  # noqa: E402
+from PySide6.QtGui import QFont, QFontMetrics  # noqa: E402
 from PySide6.QtWidgets import QApplication, QDialog, QLabel, QLineEdit, QPlainTextEdit  # noqa: E402
 
 import frf_unv_support as frf  # noqa: E402
@@ -371,6 +372,37 @@ class ReviewAndMaterialsTests(r2._Project):
         self.assertEqual(panel.analysis.status, am.REGISTRATION_REQUIRED)
         self.assertEqual(review.registration_hint.text().count(". "), 0)  # one sentence
         self.assertIn("MAC / Points", review.registration_hint.text())
+
+    def test_every_column_title_fits_whole_beside_the_shapes(self):
+        """APP-FINAL-POLISH-01: the titles of a selected row's columns are bold; none is cut at any window size."""
+        window, _panel = self.analysed()
+        window.show_page(pw.REVIEW_PAGE)
+        review = window.review
+        header = review.table.horizontalHeader()
+        bold = QFont(header.font())
+        bold.setBold(True)
+        metrics = QFontMetrics(bold)
+        for size in ((900, 680), (1100, 700), (1366, 768), (1920, 1080)):
+            window.resize(*size)
+            for _ in range(8):
+                self.app.processEvents()
+            review.select_row(1)
+            self.app.processEvents()
+            for column, title in enumerate(rp.rv.HEADERS):
+                if review.table.isColumnHidden(column):
+                    continue
+                room = header.sectionSize(column) - 14  # inside the section's padding (6 px each side) and border
+                widest = max(metrics.horizontalAdvance(word) for word in title.split())
+                self.assertGreaterEqual(room, widest, (size, title))  # no word is cut
+                lines, line = 1, ""
+                for word in title.split():
+                    if metrics.horizontalAdvance(f"{line} {word}".strip()) <= room:
+                        line = f"{line} {word}".strip()
+                    else:
+                        lines, line = lines + 1, word
+                self.assertLessEqual(lines, 4, (size, title))
+                self.assertGreaterEqual(header.height(), lines * metrics.lineSpacing() + 8, (size, title))  # no line hidden
+            self.assertEqual(window.stack.currentWidget().horizontalScrollBar().maximum(), 0, size)
 
     def test_the_materials_page_says_where_a_measured_file_is_estimated(self):
         window = self.window()

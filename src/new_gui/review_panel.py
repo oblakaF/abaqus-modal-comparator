@@ -62,6 +62,9 @@ PICTURE_IN_VIEW = 120  # pixels of a shape picture that count as "on screen" aft
 VISUAL_ORDER = (0, 1, 2, 4, 5, 3, 6, 7)  # ABM-UX5: EXP mode, EXP Hz, FE Hz, Δf, then the FE mode choice; logical columns stay
 SIDE_BY_SIDE_WIDTH = 760  # the two frequency plots stand side by side from this pane width, else one above the other
 CELL_PADDING = 22
+TITLE_LINES = (3, 4)  # APP-FINAL-POLISH-01: the lines a column title may take: a fixed column, a shared column
+TITLE_ROOM = 14  # a title section's padding (6 px each side) and its border
+TITLE_HEIGHT = 58  # the title row of three lines; a fourth line adds one line spacing
 ROWS_IN_VIEW = 3  # frequency rows the table shows whole at any window size (the page scrolls rather than hide them)
 # REVIEW-UX-1
 FRAMES_NOTE = ("The EXPERIMENT and ABAQUS FE views are drawn in independent coordinate frames and are not aligned to each "
@@ -91,21 +94,24 @@ VIEW_SETTINGS_TIP = "Show the view, rotation and mirror choices of both shape pi
 WIDE_COMPARISON = 860  # from this width the table stands beside the shapes, else above them
 
 
+def _title_lines(title: str, metrics, width: int) -> int:
+    """The lines a column title wraps into at ``width``."""
+    count, line = 1, ""
+    for word in title.split():
+        trial = f"{line} {word}".strip()
+        if metrics.horizontalAdvance(trial) <= width:
+            line = trial
+        else:
+            count, line = count + 1, word
+    return count
+
+
 def _title_width(title: str, metrics, lines: int = 3) -> int:
     """The least width at which a column title wraps into at most ``lines`` lines (the header is three lines high)."""
-    words = title.split()
-    width = max(metrics.horizontalAdvance(word) for word in words)
-    while True:
-        count, line = 1, ""
-        for word in words:
-            trial = f"{line} {word}".strip()
-            if metrics.horizontalAdvance(trial) <= width:
-                line = trial
-            else:
-                count, line = count + 1, word
-        if count <= lines:
-            return width
+    width = max(metrics.horizontalAdvance(word) for word in title.split())
+    while _title_lines(title, metrics, width) > lines:
         width += 4
+    return width
 
 
 class _RowsTable(QTableWidget):
@@ -423,6 +429,7 @@ class ReviewPanel(QWidget):
         self.table = _RowsTable(0, len(rv.HEADERS) + 1)
         self.table.setObjectName("reviewFrequencyTable")
         self.table.setMinimumWidth(240)  # its columns stretch to any width; its rows must not widen the page
+        self._shared_width = 0  # APP-FINAL-POLISH-01: the width each shared column needs (_size_columns)
         self.table.horizontalHeader().setMinimumSectionSize(64)
         self.table.setHorizontalHeaderLabels(list(rv.HEADERS) + [ACTIONS])
         self.table.verticalHeader().setVisible(False)
@@ -439,7 +446,8 @@ class ReviewPanel(QWidget):
         for visual, logical in enumerate(VISUAL_ORDER):
             header.moveSection(header.visualIndex(logical), visual)
         header.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap)
-        header.setMinimumHeight(58)
+        header.setMinimumHeight(TITLE_HEIGHT)
+        header.sectionResized.connect(self._title_height)
         self.table.itemSelectionChanged.connect(self._row_selected)
         inner.addWidget(self.table, 1)
         # PREVIEW-01-REVIEW-PAIR-CLARITY-01: of the selected record, the frequency candidate and the comparator's pair apart
@@ -705,6 +713,7 @@ class ReviewPanel(QWidget):
         self._oriented = True
         self.splitter.setOrientation(orientation)
         self.table_pane.capped = not wide
+        self._fit_titles()
         self.table_pane.cap()
         if wide:
             total = max(self.comparison.width(), 900)
@@ -873,13 +882,53 @@ class ReviewPanel(QWidget):
         """Each fixed column as wide as its widest cell or the longest word of its title: the short EXP mode column stays
         narrow, and the FE mode choice takes the remaining width."""
         metrics = self.table.fontMetrics()
-        header_metrics = self.table.horizontalHeader().fontMetrics()
+        # APP-FINAL-POLISH-01: a title is drawn bold while its column holds the selected row, so it is measured bold
+        bold = QFont(self.table.horizontalHeader().font())
+        bold.setBold(True)
+        header_metrics = QFontMetrics(bold)
+        self._shared_width = max([combo.minimumWidth() + 8 for combo in self.combos] + [FE_CHOICE_WIDTH[0]])
         for column in range(len(rv.HEADERS)):
             if column == _FE_COLUMN:
                 continue
             texts = [row.cells()[column] for row in rows]
-            width = max([metrics.horizontalAdvance(text) for text in texts] + [_title_width(rv.HEADERS[column], header_metrics)])
+            # a shared column needs its longest title word only: its title may take a fourth line (_title_height)
+            lines = TITLE_LINES[1] if column in SHARED_COLUMNS else TITLE_LINES[0]
+            width = max([metrics.horizontalAdvance(text) for text in texts]
+                        + [_title_width(rv.HEADERS[column], header_metrics, lines)])
             self.table.setColumnWidth(column, width + CELL_PADDING)
+            if column in SHARED_COLUMNS:
+                self._shared_width = max(self._shared_width, width + CELL_PADDING)
+        self._title_metrics = header_metrics
+        self._fit_titles()
+        self._title_height()
+
+    def _title_height(self, *_args) -> None:
+        """APP-FINAL-POLISH-01: the title row is as high as its longest wrapped title at the widths it has now."""
+        metrics = getattr(self, "_title_metrics", None)
+        if metrics is None:
+            return
+        header = self.table.horizontalHeader()
+        lines = max([_title_lines(title, metrics, header.sectionSize(column) - TITLE_ROOM)
+                     for column, title in enumerate(rv.HEADERS) if not self.table.isColumnHidden(column)] + [3])
+        height = TITLE_HEIGHT + max(0, min(lines, TITLE_LINES[1]) - TITLE_LINES[0]) * metrics.lineSpacing()
+        if header.minimumHeight() != height:
+            header.setMinimumHeight(height)
+            self.table.updateGeometry()
+            # once the title row has its new height, the pane is as high as it and every row: no strip below
+            QTimer.singleShot(0, self.table_pane.cap)
+
+    def _fit_titles(self) -> None:
+        """APP-FINAL-POLISH-01: beside the shapes the table is never narrower than its column titles need (every title
+        word whole). The shared columns are equally wide, so each gets the width of the widest of them; above the
+        shapes the table has the whole width of the pane and keeps its small least width."""
+        if self.splitter.orientation() != Qt.Orientation.Horizontal or not self._shared_width:
+            self.table.setMinimumWidth(240)
+            return
+        header = self.table.horizontalHeader()
+        shown = [column for column in range(self.table.columnCount()) if not self.table.isColumnHidden(column)]
+        need = sum(self._shared_width if column in SHARED_COLUMNS else header.sectionSize(column) for column in shown)
+        self.table.setMinimumWidth(max(240, need + 2 * self.table.frameWidth()
+                                       + self.table.verticalScrollBar().sizeHint().width()))
 
     def _show_rows(self) -> None:
         """The cells of the current selection; a manual row is tinted and its origin is in the tooltip and the line below."""
@@ -1055,6 +1104,7 @@ class ReviewPanel(QWidget):
         self.columns_toggle.setText(FEWER_COLUMNS if shown else SHOW_COLUMNS)
         for column in range(self.table.columnCount()):
             self.table.setColumnHidden(column, not shown and column not in COMPACT_COLUMNS)
+        self._fit_titles()
 
     def _row_selected(self) -> None:
         if self._building:
