@@ -50,7 +50,7 @@ D:\git\abaqus-modal-comparator-work\build\portable_rc1\venv\Scripts\python.exe p
 | Build commit | `a110867a8260e23a9cd1def7b593e6e2b03de72f` (`release/windows-portable-rc5-single-plate`, clean tree) |
 | Built | 2026-11-01T18:33:32Z, Windows-10-10.0.19045-SP0 |
 | Build folder | `D:\git\abaqus-modal-comparator-work\build\portable_rc5\dist\AbaqusModalComparator_RC5\` |
-| Desktop copy | `C:\Users\VadimKrysko\Desktop\AbaqusModalComparator_RC5\` and `AbaqusModalComparator_RC5.zip` (+ `.zip.sha256`) |
+| Desktop copy | `%USERPROFILE%\Desktop\AbaqusModalComparator_RC5\` and `AbaqusModalComparator_RC5.zip` (+ `.zip.sha256`) |
 | Folder | 749 files (748 listed in `PACKAGE_SHA256.txt` + the list) |
 | EXE | `AbaqusModalComparator.exe`, 17 679 674 bytes, SHA-256 `1db791e7a3bc0c42d7e9667986eb5dcc19981a88b514ad0e79e41375d415b62d` |
 | ZIP | 105 928 208 bytes, SHA-256 `5fb2fe28ccfc3ecefa6e877b95cdc4a0c395502024853d02a292adb70881de21`; 749 entries, CRC OK |

@@ -30,13 +30,19 @@ if not exist ".venv\Scripts\python.exe" (
 ".venv\Scripts\python.exe" src\ensure_dependencies.py
 if errorlevel 1 goto :error
 
-".venv\Scripts\python.exe" -c "import PySide6.QtWidgets" >nul 2>nul
-if errorlevel 1 (
-    echo Installing the new interface dependency PySide6 from requirements-new-gui.txt...
-    ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -r requirements-new-gui.txt
-    if errorlevel 1 goto :error
-)
+rem The Windows Qt pair pinned in requirements-new-gui.txt (WINDOWS-QT-RUNTIME-COMPATIBILITY-01); keep the two equal.
+set "QT_PINS=PySide6-Essentials==6.11.2 shiboken6==6.11.2"
 
+call :check_qt 2>nul
+if not errorlevel 1 goto :start
+echo The new interface needs %QT_PINS%.
+echo Installing them from requirements-new-gui.txt...
+".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -r requirements-new-gui.txt
+if errorlevel 1 goto :qt_error
+call :check_qt
+if errorlevel 1 goto :qt_error
+
+:start
 echo Starting the program...
 set "PYTHONPATH=%~dp0src"
 ".venv\Scripts\python.exe" -m new_gui
@@ -44,6 +50,21 @@ if errorlevel 1 goto :error
 
 endlocal
 exit /b 0
+
+:check_qt
+rem Exit 0 only when every pinned package is installed at its pinned version and PySide6.QtWidgets imports.
+".venv\Scripts\python.exe" -c "import os, sys, importlib.metadata as md; have = {(d.metadata['Name'] or '').lower().replace('_', '-'): d.version for d in md.distributions()}; pins = [p.split('==') for p in os.environ['QT_PINS'].split()]; wrong = [n + ' ' + have.get(n.lower(), 'is missing') + ', needs ' + v for n, v in pins if have.get(n.lower()) != v]; [print('  ' + w) for w in wrong]; wrong and sys.exit(3); import PySide6.QtWidgets"
+exit /b %errorlevel%
+
+:qt_error
+echo.
+echo The new interface dependencies could not be installed or verified.
+echo It needs %QT_PINS%; the program was not started.
+echo Install them with: .venv\Scripts\python.exe -m pip install -r requirements-new-gui.txt
+echo Then start RUN_NEW_GUI.cmd again. Press any key to close.
+pause >nul
+endlocal
+exit /b 1
 
 :error
 echo.
