@@ -55,6 +55,9 @@ from scipy.optimize import least_squares
 
 from domain.plate_material_problem import PlateBendingParameters, PlateGeometry
 from services.plate_ritz_forward import RitzNumericalConfig, solve_ritz
+# AUDIT-FIX-01: the safe writing of every research export, offered to the pages beside write_export
+from services.research_export_safety import (JSON_SUFFIX, TEXT_SUFFIX, ExportRefused, existing_files, named_sources, pair_of,
+                                             write_json, write_pair, write_text)
 
 RESULT_LABEL = "EXPLORATORY_FE_INPUT_CANDIDATE — NOT_A_MATERIAL_PROPERTY — NOT_VALIDATED_IN_ABAQUS"
 SCHEMA = "research-frequency-tuning/1"
@@ -1123,10 +1126,9 @@ def export_document(result: TuningResult, inputs: AbaqusPlateInputs, sources: Ma
     return document
 
 
-def write_export(document: dict, path) -> Path:
-    path = Path(path)
-    path.write_text(json.dumps(document, indent=1, default=str, ensure_ascii=False), encoding="utf-8")
-    return path
+def write_export(document: dict, path, protected=(), overwrite=()) -> Path:
+    """AUDIT-FIX-01: all or nothing; an existing file is replaced only when it is named in ``overwrite``."""
+    return write_json(document, path, protected, overwrite)
 
 
 EXPORT_MAX_BYTES = 20 * 2 ** 20  # an export is a few hundred kB; anything far larger is not one
@@ -1222,4 +1224,5 @@ __all__ = ["FIT_WITHIN", "HIGH_MISFIT", "FIT_NOT_ASSESSED", "HOLDOUT_WITHIN", "H
            "read_export", "read_inp", "restore_record_keys", "result_from_export", "run_tuning", "surrogate_discrepancy", "write_export",
            "COMPATIBLE", "SOLID_MODEL", "MIXED_ELEMENTS", "NO_SHELL_ELEMENTS", "IN_INCLUDE", "MISSING_DEFINITION",
            "UNSUPPORTED_MATERIAL", "COMPOSITE_LAYUP", "MORE_THAN_ONE", "SOLID_BACKEND_NOTE", "InpCompatibility",
-           "InpNotSupported", "element_family", "inspect_inp"]
+           "InpNotSupported", "element_family", "inspect_inp", "ExportRefused", "JSON_SUFFIX", "TEXT_SUFFIX",
+           "existing_files", "named_sources", "pair_of", "write_pair", "write_text"]

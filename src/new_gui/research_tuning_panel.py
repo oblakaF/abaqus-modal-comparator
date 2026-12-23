@@ -32,6 +32,8 @@ from services import solid_forward_runner as sfr
 from services import standalone_isotropic_plate as sip
 from services import standalone_plate_estimation as spe
 
+# AUDIT-FIX-01: the program itself asks about every existing file of an export (_write_safely), also the .txt beside it
+ASKED_LATER = QFileDialog.Option.DontConfirmOverwrite
 QUIET_JOBS = (None, "check", "solid_check")  # jobs that never hold the file choice
 # MANUAL-USER-UX-01: the expandable part of a result that holds what its verdict rests on
 VERDICT_FOLD = "Why this verdict: separate statements, reasons and status codes"
@@ -1088,11 +1090,11 @@ class ResearchTuningPanel(QWidget):
         path = path if path is not None else self._ask_save_beam("cantilever_beam_estimate.json")
         if not path:
             return False
-        try:
-            written, text = rm.write_beam(self.beam_block, path)
-        except Exception as error:  # noqa: BLE001  (a message, never a silent failure of an export)
-            self._beam_say(f"Not exported: {type(error).__name__}: {error}")
+        files = self._write_safely(path, rft.JSON_SUFFIX, True, self._beam_say,
+                                   lambda *target: rm.write_beam(self.beam_block, *target))
+        if files is None:
             return False
+        written, text = files
         self.beam_export_note.setText(f"Exported: {written} and {text.name}")
         self.beam_export_note.setVisible(True)
         self._keep(UNSAVED_BEAM)
@@ -1122,7 +1124,7 @@ class ResearchTuningPanel(QWidget):
         return True
 
     def _dialog_save_beam(self, start: str) -> str:
-        path, _f = QFileDialog.getSaveFileName(self, "Export beam result", start, rm.BEAM_FILTER)
+        path, _f = QFileDialog.getSaveFileName(self, "Export beam result", start, rm.BEAM_FILTER, options=ASKED_LATER)
         return path
 
     def _dialog_open_beam(self, start: str) -> str:
@@ -2416,11 +2418,11 @@ class ResearchTuningPanel(QWidget):
         path = path if path is not None else self._ask_save_isotropic("isotropic_plate_estimate.json")
         if not path:
             return False
-        try:
-            written, text = rm.write_isotropic(self.iso_block, path)
-        except Exception as error:  # noqa: BLE001  (a message, never a silent failure of an export)
-            self._say(f"Not exported: {type(error).__name__}: {error}")
+        files = self._write_safely(path, rft.JSON_SUFFIX, True, self._say,
+                                   lambda *target: rm.write_isotropic(self.iso_block, *target))
+        if files is None:
             return False
+        written, text = files
         self.iso_export_note.setText(f"Exported: {written} and {text.name}")
         self._keep(UNSAVED_ISOTROPIC)
         return True
@@ -2449,7 +2451,7 @@ class ResearchTuningPanel(QWidget):
         return True
 
     def _dialog_save_isotropic(self, start: str) -> str:
-        path, _f = QFileDialog.getSaveFileName(self, "Export isotropic result", start, rm.ISO_FILTER)
+        path, _f = QFileDialog.getSaveFileName(self, "Export isotropic result", start, rm.ISO_FILTER, options=ASKED_LATER)
         return path
 
     def _dialog_open_isotropic(self, start: str) -> str:
@@ -2732,11 +2734,11 @@ class ResearchTuningPanel(QWidget):
         path = path if path is not None else self._ask_save_nu("orthotropic_nu12_estimate.json")
         if not path:
             return False
-        try:
-            written, text = rm.write_nu(self.nu_block, self.nu_source, path)
-        except Exception as error:  # noqa: BLE001  (a message, never a silent failure of an export)
-            self._say(f"Not exported: {type(error).__name__}: {error}")
+        files = self._write_safely(path, rft.JSON_SUFFIX, True, self._say,
+                                   lambda *target: rm.write_nu(self.nu_block, self.nu_source, *target))
+        if files is None:
             return False
+        written, text = files
         self.nu_export_note.setText(f"Exported: {written} and {text.name}")
         self._keep(UNSAVED_NU)
         return True
@@ -2775,7 +2777,7 @@ class ResearchTuningPanel(QWidget):
         return True
 
     def _dialog_save_nu(self, start: str) -> str:
-        path, _f = QFileDialog.getSaveFileName(self, "Export estimated-nu12 result", start, rm.NU_FILTER)
+        path, _f = QFileDialog.getSaveFileName(self, "Export estimated-nu12 result", start, rm.NU_FILTER, options=ASKED_LATER)
         return path
 
     def _build_mapping(self, form) -> None:
@@ -3403,7 +3405,7 @@ class ResearchTuningPanel(QWidget):
         return path
 
     def _dialog_save_review(self, start: str) -> str:
-        path, _f = QFileDialog.getSaveFileName(self, "Export shape review", start, rm.SHAPE_REVIEW_FILTER)
+        path, _f = QFileDialog.getSaveFileName(self, "Export shape review", start, rm.SHAPE_REVIEW_FILTER, options=ASKED_LATER)
         return path
 
     def _forget_points(self) -> None:
@@ -3597,11 +3599,11 @@ class ResearchTuningPanel(QWidget):
         path = path if path is not None else self._ask_save_review("standalone_plate_shape_review.json")
         if not path:
             return False
-        try:
-            written, text = rm.write_shape_review(self.review, path)
-        except Exception as error:  # noqa: BLE001  (a message, never a silent failure of an export)
-            self._say(f"Not exported: {type(error).__name__}: {error}")
+        files = self._write_safely(path, rft.JSON_SUFFIX, True, self._say,
+                                   lambda *target: rm.write_shape_review(self.review, *target))
+        if files is None:
             return False
+        written, text = files
         self.shape_export_note.setText(f"Shape review exported: {written} and {text.name}")
         self.shape_export_note.setVisible(True)
         return True
@@ -3883,16 +3885,15 @@ class ResearchTuningPanel(QWidget):
             "standalone_plate_summary.txt" if rm.is_standalone(self.block) else "registered_ritz_summary.txt")
         if not path:
             return False
-        try:
-            Path(path).write_text(self.summary_document(), encoding="utf-8")
-        except Exception as error:  # noqa: BLE001  (a message, never a silent failure of an export)
-            self._say(f"Not exported: {type(error).__name__}: {error}")
+        written = self._write_safely(path, rft.TEXT_SUFFIX, False, self._say,
+                                     lambda *target: rft.write_text(self.summary_document(), *target))
+        if written is None:
             return False
-        self.export_note.setText(f"Summary exported: {path}")
+        self.export_note.setText(f"Summary exported: {written}")
         return True
 
     def _dialog_save_summary(self, start: str) -> str:
-        path, _f = QFileDialog.getSaveFileName(self, "Export readable summary", start, rm.SUMMARY_FILTER)
+        path, _f = QFileDialog.getSaveFileName(self, "Export readable summary", start, rm.SUMMARY_FILTER, options=ASKED_LATER)
         return path
 
     # ---------------------------------------------------------------------------------------------- tables
@@ -4012,7 +4013,7 @@ class ResearchTuningPanel(QWidget):
         return path
 
     def _dialog_save(self, start: str) -> str:
-        path, _f = QFileDialog.getSaveFileName(self, "Export proposal", start, rm.EXPORT_FILTER)
+        path, _f = QFileDialog.getSaveFileName(self, "Export proposal", start, rm.EXPORT_FILTER, options=ASKED_LATER)
         return path
 
     def _dialog_folder(self, start: str) -> str:
@@ -4951,6 +4952,48 @@ class ResearchTuningPanel(QWidget):
         for widget in (self.statements_title, self.presentation_detail):
             widget.setVisible(registered)
 
+    def _protected_files(self) -> tuple:
+        """AUDIT-FIX-01: the files an export never replaces: every source of this page, the saved results open on it and,
+        in the program window, the project on Analyze with its sources and registration documents."""
+        files = [*self.paths.values(), self.plate_path, self.beam_path, self.saved_path, self.beam_saved_path,
+                 self.iso_saved_path, self.nu_saved_path]
+        for part in (self.mapping, self.registered):
+            files += rft.named_sources(getattr(part, "source", None))
+        if self.sources is not None:
+            files += [self.sources.unv_path, self.sources.dat_path, getattr(self.sources.inputs, "inp_path", None)]
+        files += [getattr(self.solid, "inp_path", None), getattr(self.sandwich, "unv_path", None)]
+        files += rft.named_sources((self.registered_data or {}).get("registration"))
+        analyze = getattr(self.window(), "analyze", None)  # the panel alone, as in tests, has none
+        inputs = (self.registered_data or {}).get("inputs") or getattr(analyze, "inputs", None)
+        if isinstance(inputs, am.Inputs):
+            files += am._source_files(inputs)
+        files.append(getattr(analyze, "project_path", None))
+        files += rft.named_sources(getattr(getattr(analyze, "snapshot", None), "document", None))
+        for name in ("registration_ref", "confirmation_ref"):
+            reference = getattr(analyze, name, None)
+            files += [getattr(reference, "confirmation_path", None), getattr(reference, "draft_path", None)]
+            files += rft.named_sources(getattr(reference, "document", None))
+        return tuple(str(item) for item in files if item)
+
+    def _write_safely(self, path, suffix: str, pair: bool, say: Callable[[str], None], write: Callable):
+        """AUDIT-FIX-01: ``write(path, protected, overwrite)`` once every destination is checked and the replacement of
+        each file that exists, the .txt beside a JSON record included, is agreed to. None when nothing was written."""
+        try:
+            path = Path(path)
+            if not path.suffix:  # a name typed without its ending
+                path = path.with_name(path.name + suffix)
+            protected = self._protected_files()
+            existing = rft.existing_files(rft.pair_of(path) if pair else (path,), protected)
+            if existing and not self._ask_confirm("Replace existing files", "Replace " + " and ".join(
+                    item.name for item in existing) + "?\n\nThe earlier content is lost. Folder: " + str(existing[0].parent)):
+                say("Not exported: the existing files were kept (" + ", ".join(item.name for item in existing) + ").")
+                return None
+            return write(path, protected, existing)
+        except Exception as error:  # noqa: BLE001  (a message, never a silent failure of an export)
+            say(f"Not exported: {error}" if isinstance(error, (OSError, rft.ExportRefused)) else
+                f"Not exported: {type(error).__name__}: {error}")
+            return None
+
     def export(self, path: Optional[str] = None) -> bool:
         if self.result is None or self.sources is None or self.saved_path is not None or self.result.status == rft.CANCELLED:
             return False
@@ -4974,23 +5017,21 @@ class ResearchTuningPanel(QWidget):
             return False
         if self.block is not None:
             block = self.block if self.uncertainty is None else dict(self.block, uncertainty=self.uncertainty)
-            try:
-                rft.write_export((spe if standalone else rre).export_document(self.result, block, self.stability), path)
-            except OSError as error:
-                self._say(f"Not exported: {error}")
+            written = self._write_safely(path, rft.JSON_SUFFIX, False, self._say, lambda *target: rft.write_export(
+                (spe if standalone else rre).export_document(self.result, block, self.stability), *target))
+            if written is None:
                 return False
-            self.export_note.setText(f"Exported: {path}")
+            self.export_note.setText(f"Exported: {written}")
             self._keep(UNSAVED_FIT)
             return True
         sources = {"inp": self.sources.inputs.inp_path, "inp_sha256": self.sources.inputs.inp_sha256,
                    "dat": self.sources.dat_path or "", "unv": self.sources.unv_path, "unv_sha256": self.sources.unv_sha256,
                    "modal_set": self.sources.set_title}
-        try:
-            rft.write_export(rft.export_document(self.result, self.sources.inputs, sources, self.stability), path)
-        except OSError as error:
-            self._say(f"Not exported: {error}")
+        written = self._write_safely(path, rft.JSON_SUFFIX, False, self._say, lambda *target: rft.write_export(
+            rft.export_document(self.result, self.sources.inputs, sources, self.stability), *target))
+        if written is None:
             return False
-        self.export_note.setText(f"Exported: {path}")
+        self.export_note.setText(f"Exported: {written}")
         self._keep(UNSAVED_FIT)
         return True
 

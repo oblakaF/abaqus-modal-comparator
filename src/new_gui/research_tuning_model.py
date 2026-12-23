@@ -1879,14 +1879,10 @@ def shape_review_text(review: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def write_shape_review(review: dict, path) -> tuple:
+def write_shape_review(review: dict, path, protected=(), overwrite=()) -> tuple:
     """(the JSON file, the text file beside it) of a shape review: the tables and statements, without the drawn shapes."""
-    path = Path(path)
     document = {"schema": spe.SHAPE_SCHEMA, "label": spe.SHAPE_LABEL, "shape_review": spe.review_document(review)}
-    rft.write_export(document, path)
-    text = path.with_suffix(".txt")
-    text.write_text(shape_review_text(review), encoding="utf-8")
-    return path, text
+    return rft.write_pair(document, shape_review_text(review), path, protected, overwrite)
 
 
 def shape_plot(review: dict, record: int, rank: int, width: int = 900, height: int = 400, scale: float = 1.0) -> Optional[bytes]:
@@ -2281,13 +2277,9 @@ def beam_summary_text(block: dict, saved_from: str = "") -> str:
     return "\n".join(lines) + "\n"
 
 
-def write_beam(block: dict, path) -> tuple:
+def write_beam(block: dict, path, protected=(), overwrite=()) -> tuple:
     """(the JSON file, the readable text beside it)."""
-    path = Path(path)
-    rft.write_export(bae.export_document(block), path)
-    text = path.with_suffix(".txt")
-    text.write_text(beam_summary_text(block), encoding="utf-8")
-    return path, text
+    return rft.write_pair(bae.export_document(block), beam_summary_text(block), path, protected, overwrite)
 
 
 def open_beam(path) -> dict:
@@ -2543,12 +2535,8 @@ def isotropic_summary_text(block: dict, saved_from: str = "") -> str:
     return "\n".join(lines) + "\n"
 
 
-def write_isotropic(block: dict, path) -> tuple:
-    path = Path(path)
-    rft.write_export(sip.export_document(block), path)
-    text = path.with_suffix(".txt")
-    text.write_text(isotropic_summary_text(block), encoding="utf-8")
-    return path, text
+def write_isotropic(block: dict, path, protected=(), overwrite=()) -> tuple:
+    return rft.write_pair(sip.export_document(block), isotropic_summary_text(block), path, protected, overwrite)
 
 
 def open_isotropic(path) -> dict:
@@ -4270,12 +4258,8 @@ def _source_problems(source, block: dict) -> list:
     return problems
 
 
-def write_nu(block: dict, source: dict, path) -> tuple:
-    path = Path(path)
-    rft.write_export(nu_export_document(block, source), path)
-    text = path.with_suffix(".txt")
-    text.write_text(nu_summary_text(block, source), encoding="utf-8")
-    return path, text
+def write_nu(block: dict, source: dict, path, protected=(), overwrite=()) -> tuple:
+    return rft.write_pair(nu_export_document(block, source), nu_summary_text(block, source), path, protected, overwrite)
 
 
 def open_nu(path) -> tuple:
