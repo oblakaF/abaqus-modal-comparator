@@ -57,7 +57,7 @@ from domain.plate_material_problem import PlateBendingParameters, PlateGeometry
 from services.plate_ritz_forward import RitzNumericalConfig, solve_ritz
 # AUDIT-FIX-01: the safe writing of every research export, offered to the pages beside write_export
 from services.research_export_safety import (JSON_SUFFIX, TEXT_SUFFIX, ExportRefused, existing_files, named_sources, pair_of,
-                                             write_json, write_pair, write_text)
+                                             write_files, write_json, write_pair, write_text)
 
 RESULT_LABEL = "EXPLORATORY_FE_INPUT_CANDIDATE — NOT_A_MATERIAL_PROPERTY — NOT_VALIDATED_IN_ABAQUS"
 SCHEMA = "research-frequency-tuning/1"
@@ -1225,4 +1225,4 @@ __all__ = ["FIT_WITHIN", "HIGH_MISFIT", "FIT_NOT_ASSESSED", "HOLDOUT_WITHIN", "H
            "COMPATIBLE", "SOLID_MODEL", "MIXED_ELEMENTS", "NO_SHELL_ELEMENTS", "IN_INCLUDE", "MISSING_DEFINITION",
            "UNSUPPORTED_MATERIAL", "COMPOSITE_LAYUP", "MORE_THAN_ONE", "SOLID_BACKEND_NOTE", "InpCompatibility",
            "InpNotSupported", "element_family", "inspect_inp", "ExportRefused", "JSON_SUFFIX", "TEXT_SUFFIX",
-           "existing_files", "named_sources", "pair_of", "write_pair", "write_text"]
+           "existing_files", "named_sources", "pair_of", "write_files", "write_pair", "write_text"]

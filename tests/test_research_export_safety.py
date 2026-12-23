@@ -242,6 +242,30 @@ class ServiceTests(_Case):
         self.assertEqual(self.content(), {"r.json": b"EARLIER"})
 
 
+class AbaqusFilesTests(_Case):
+    def test_the_candidate_files_are_written_all_or_none(self):
+        documents = ({"stem": "a", "txt": "T\n", "csv": "C\r\n"}, {"stem": "b", "txt": "T\n", "csv": "C\r\n"})
+        real = safety._move_new
+
+        def failing(temporary, target):
+            if target.name == "b_s.csv":
+                raise OSError("disk full")
+            real(temporary, target)
+
+        with mock.patch.object(rm, "tuning_sources_changed", return_value=""), \
+                mock.patch.object(rm, "abaqus_documents", return_value=documents):
+            with mock.patch.object(safety, "_move_new", failing), self.assertRaisesRegex(OSError, "disk full"):
+                rm.export_abaqus(None, None, self.folder, "s")
+            self.assertEqual(self.content(), {})
+            written = rm.export_abaqus(None, None, self.folder, "s")
+            self.assertEqual([path.name for path in written], ["a_s.txt", "a_s.csv", "b_s.txt", "b_s.csv"])
+            self.assertEqual((written[0].read_bytes(), written[1].read_bytes()), (b"T\n", b"C\r\n"))  # the bytes as before
+            before = self.content()
+            with self.assertRaises(rft.TuningRefused):
+                rm.export_abaqus(None, None, self.folder, "s")
+            self.assertEqual(self.content(), before)
+
+
 try:
     from PySide6.QtWidgets import QApplication, QWidget
     from new_gui import research_tuning_panel as rtp

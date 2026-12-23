@@ -1,6 +1,6 @@
 """AUDIT-FIX-01: how a research result is written to disk without losing a file that is already there. No Qt.
 
-An export is one file, or a JSON record with a readable .txt beside it. Before anything is written, every destination is
+An export is one file, a JSON record with a readable .txt beside it, or the .txt and .csv files for a manual Abaqus run. Before anything is written, every destination is
 resolved and checked: it has the ending of its kind, it is not a source or project file under any name (path spelling,
 symbolic link or hard link), and a file that exists there is replaced only when the caller names it in ``overwrite``.
 
@@ -22,7 +22,7 @@ import shutil
 from typing import Any, Iterable, Mapping, Sequence
 import uuid
 
-JSON_SUFFIX, TEXT_SUFFIX = ".json", ".txt"
+JSON_SUFFIX, TEXT_SUFFIX, TABLE_SUFFIX = ".json", ".txt", ".csv"
 
 # refusal codes
 WRONG_NAME = "EXPORT_WRONG_NAME"
@@ -80,8 +80,9 @@ def _check(paths: Sequence, protected: Iterable) -> list:
     for path in (Path(item) for item in paths):
         target = _resolved(path)
         suffix = path.suffix.lower()
-        if suffix not in (JSON_SUFFIX, TEXT_SUFFIX) or target.suffix.lower() != suffix or ":" in target.name:
-            raise ExportRefused(WRONG_NAME, f"{path.name} is not a {JSON_SUFFIX} or {TEXT_SUFFIX} file; it is not written.")
+        if suffix not in (JSON_SUFFIX, TEXT_SUFFIX, TABLE_SUFFIX) or target.suffix.lower() != suffix or ":" in target.name:
+            raise ExportRefused(WRONG_NAME, f"{path.name} is not a {JSON_SUFFIX}, {TEXT_SUFFIX} or {TABLE_SUFFIX} file; it is "
+                                            "not written.")
         if any(_same_file(target, item) for item in protected):
             raise ExportRefused(PROTECTED, f"{path.name} is a source or project file in use; it is not overwritten. "
                                            "Choose another name.")
@@ -222,5 +223,5 @@ def write_pair(document: Mapping, text: str, path, protected: Iterable = (), ove
     return record, readable
 
 
-__all__ = ["COLLISION", "EXISTS", "ExportRefused", "JSON_SUFFIX", "PROTECTED", "TEXT_SUFFIX", "WRONG_NAME",
+__all__ = ["COLLISION", "EXISTS", "ExportRefused", "JSON_SUFFIX", "PROTECTED", "TABLE_SUFFIX", "TEXT_SUFFIX", "WRONG_NAME",
            "existing_files", "named_sources", "pair_of", "write_files", "write_json", "write_pair", "write_text"]

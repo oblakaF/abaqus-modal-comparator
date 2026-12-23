@@ -3195,7 +3195,7 @@ def abaqus_documents(result: rft.TuningResult, sources: Sources) -> tuple:
 
 def export_abaqus(result: rft.TuningResult, sources: Sources, folder, stamp: str) -> tuple:
     """Write the .txt and .csv of every candidate into ``folder``; the paths written. The source files are hashed again
-    first, and a file that already exists is never replaced."""
+    first, a file that already exists is never replaced, and either every file is written or none (AUDIT-FIX-01)."""
     changed = tuning_sources_changed(sources)
     if changed:
         raise rft.TuningRefused(f"A source file is no longer the one the result was calculated from: {changed}.")
@@ -3205,9 +3205,10 @@ def export_abaqus(result: rft.TuningResult, sources: Sources, folder, stamp: str
     existing = [path.name for path, _text in targets if path.exists()]
     if existing:
         raise rft.TuningRefused("Not written, the file already exists: " + ", ".join(existing))
-    for path, text in targets:
-        with open(path, "x", encoding="utf-8", newline="\n") as stream:
-            stream.write(text)
+    try:
+        rft.write_files([(path, text.encode("utf-8")) for path, text in targets])
+    except rft.ExportRefused as error:
+        raise rft.TuningRefused(str(error)) from error
     return tuple(path for path, _text in targets)
 
 
