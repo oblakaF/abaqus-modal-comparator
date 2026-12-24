@@ -69,16 +69,6 @@ def _relabel(names, full: Mapping[str, float]) -> dict:
     return {stiff: "E_stiff", soft: "E_soft", "G12": "G12"}
 
 
-def _is_mirror(names, minima) -> bool:
-    return (len(minima) >= 2 and "E1" in names and all(
-        abs(minima[0]["values"][a] / minima[1]["values"][b] - 1.0) <= rft.MIRROR_TOLERANCE
-        for a, b in (("E1", "E2"), ("E2", "E1"), ("G12", "G12"))))
-
-
-def _same(a, b) -> bool:
-    return float(np.max(np.abs(np.exp(a["x"] - b["x"]) - 1.0))) <= rft.START_AGREEMENT
-
-
 # ---------------------------------------------------------------------------------------------- local influence
 
 
@@ -149,14 +139,9 @@ def _refit(inputs, request, names, x_full, bounds, left_out, counter, cancel) ->
                 "reason": f"{len(fit_rows)} FIT records remain for {len(names)} parameters"}
     problem = rft._Problem(inputs, names, fit_rows, request.degree, cancel, counter)
     problem.tracked = request.tracked_spectrum  # ABM-AUD-5: a refit follows the same fixed branches as the fit
-    fit = rft._solve(problem, x_full, request.search_factor, bounds=bounds)
-    if "E1" in names and len(fit["minima"]) == 1:  # the exchanged minimum is looked for, never assumed absent
-        mirror = rft._solve(problem, rft._swap(names, fit["minima"][0]["x"]), request.search_factor, bounds=bounds)
-        for item in mirror["minima"]:
-            if not any(_same(item, m) for m in fit["minima"]):
-                fit["minima"].append(item)
-        fit["starts"] += mirror["starts"]
-    minima = sorted(fit["minima"], key=lambda m: m["cost"])
+    fit = rft._with_exchanged_search(problem, rft._solve(problem, x_full, request.search_factor, bounds=bounds),
+                                     request.search_factor)  # one selection rule for the baseline and every refit
+    minima = fit["minima"]
     best = minima[0]
     # the refit's minimum with the full fit's axis assignment: the change it shows is the record's own influence; the
     # lowest-cost minimum may lie in the exchanged assignment, whose small asymmetry is reported separately
@@ -166,9 +151,8 @@ def _refit(inputs, request, names, x_full, bounds, left_out, counter, cancel) ->
     singular = np.linalg.svd(J, compute_uv=False)
     rank = int(np.sum(singular > rft.PRACTICAL_RANK_RATIO * singular[0])) if singular.size else 0
     condition = float(singular[0] / singular[-1]) if singular.size and singular[-1] > 0 else math.inf
-    lower, upper = bounds
-    active = [n for n, v, lo, hi in zip(names, x, lower, upper) if v - lo < 1e-6 or hi - v < 1e-6]
-    mirror = _is_mirror(names, minima)
+    active = rft._at_bound(names, x, *bounds)
+    mirror = rft._is_mirror(names, minima)
     competing = [m for m in minima[1:] if not (mirror and m is minima[1])]
     switched = same is not best
     kept = tuple(o for o in observations if o.role != rft.EXCLUDED) + (left_out,)

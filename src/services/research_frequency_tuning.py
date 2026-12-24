@@ -67,7 +67,7 @@ RANK_ORDER, DECLARED = "RANK_ORDER_SPECTRUM", "DECLARED_CORRESPONDENCE"
 SUPPORTED, NOT_IDENTIFIABLE, AT_BOUND, NOT_CONVERGED, STARTS_DISAGREE, CANCELLED = (
     "NUMERICALLY_SUPPORTED", "NOT_IDENTIFIABLE", "PARAMETER_AT_BOUND", "NOT_CONVERGED", "STARTS_DISAGREE", "CANCELLED")
 MIRROR = "E1_E2_AXIS_ASSIGNMENT_NOT_IDENTIFIABLE"  # two minima with E1 and E2 exchanged: which plate axis is stiff is open
-MIRROR_TOLERANCE = 0.05  # relative difference for "exchanged" (numerical policy)
+MIRROR_TOLERANCE = 0.05  # relative difference for "exchanged" (numerical policy): similar PARAMETERS, never an equal fit
 MISFIT_RMS = 0.02  # FIT residual RMS (ln f) above which the parameterization does not reproduce the spectrum (diagnostic)
 HOLDOUT_WARNING = 0.05  # a HOLDOUT frequency predicted further off than this (ln f) is warned about (diagnostic)
 FIT, HOLDOUT, EXCLUDED = "FIT", "HOLDOUT", "EXCLUDED"
@@ -725,8 +725,46 @@ def _swap(names, x: np.ndarray) -> np.ndarray:
     return swapped
 
 
+def _same_point(a: np.ndarray, b: np.ndarray) -> bool:
+    return float(np.max(np.abs(np.exp(a - b) - 1.0))) <= START_AGREEMENT
+
+
+def _collect(starts: Sequence[dict], lower: np.ndarray, upper: np.ndarray) -> dict:
+    """The one selection rule of every search (PMI-01A): the distinct end points of the CONVERGED starts in ascending cost,
+    so the lowest-cost one of a group of equal points represents it, and the first of them is the selected solution. A
+    start that did not converge stays in ``starts`` with its message; its end point is no minimum. Only when no start
+    converged are the unconverged end points listed, for diagnosis (the status is then NOT_CONVERGED)."""
+    minima = []
+    for item in sorted([s for s in starts if s["success"]] or starts, key=lambda s: s["cost"]):
+        if not any(_same_point(item["x"], m["x"]) for m in minima):
+            minima.append(item)
+    return {"x": minima[0]["x"], "starts": list(starts), "minima": minima, "lower": lower, "upper": upper}
+
+
+def _at_bound(names, x: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> list:
+    return [n for n, v, lo, hi in zip(names, x, lower, upper) if v - lo < 1e-6 or hi - v < 1e-6]
+
+
+def _with_exchanged_search(problem: "_Problem", fit: dict, factor: float) -> dict:
+    """A single minimum of the E1, E2, G12 form: the exchanged one is looked for explicitly, never assumed absent. The
+    search keeps the bounds of ``fit``, and the solution is selected again over the starts of both searches."""
+    if "E1" not in problem.names or len(fit["minima"]) != 1:
+        return fit
+    lower, upper = fit["lower"], fit["upper"]
+    exchanged = _solve(problem, _swap(problem.names, fit["x"]), factor, bounds=(lower, upper))
+    return _collect(fit["starts"] + exchanged["starts"], lower, upper)
+
+
+def _is_mirror(names, minima: Sequence[Mapping]) -> bool:
+    """The two lowest minima have E1 and E2 exchanged within MIRROR_TOLERANCE. It compares parameters, not costs."""
+    return (len(minima) >= 2 and "E1" in names and all(
+        abs(minima[0]["values"][a] / minima[1]["values"][b] - 1.0) <= MIRROR_TOLERANCE
+        for a, b in (("E1", "E2"), ("E2", "E1"), ("G12", "G12"))))
+
+
 def _solve(problem: _Problem, x0: np.ndarray, factor: float, bounds: Optional[tuple] = None) -> dict:
-    """``bounds`` (lower, upper) in ln p replaces the range x0 ÷/× factor (REAL-FIT.R2: a refit keeps the full fit's range)."""
+    """``bounds`` (lower, upper) in ln p replaces the range x0 ÷/× factor. Only the first search of a tuning sets its range
+    from x0; every later search of it (exchanged axes, a record left out, REAL-FIT.R2) is given that same range."""
     lower, upper = (x0 - math.log(factor), x0 + math.log(factor)) if bounds is None else (np.asarray(bounds[0]),
                                                                                           np.asarray(bounds[1]))
     starts_x = [x0, x0 + np.array([math.log(0.6) if n != "G12" else math.log(1.6) for n in problem.names]),
@@ -743,12 +781,7 @@ def _solve(problem: _Problem, x0: np.ndarray, factor: float, bounds: Optional[tu
                        "values": dict(zip(problem.names, np.exp(solution.x).tolist())), "cost": float(solution.cost),
                        "status": int(solution.status), "message": solution.message, "success": bool(solution.success),
                        "x": solution.x})
-    best = min(starts, key=lambda s: s["cost"])
-    minima = []
-    for item in sorted(starts, key=lambda s: s["cost"]):
-        if not any(float(np.max(np.abs(np.exp(item["x"] - m["x"]) - 1.0))) <= START_AGREEMENT for m in minima):
-            minima.append(item)
-    return {"x": best["x"], "starts": starts, "minima": minima, "lower": lower, "upper": upper}
+    return _collect(starts, lower, upper)
 
 
 def _percent(sd_log: float) -> float:
@@ -908,18 +941,12 @@ def run_tuning(inputs: AbaqusPlateInputs, request: TuningRequest, fe_elastic=(),
     base = np.array([math.log(base_values[n]) for n in names])
     try:
         x0, common, note = problem.data_scaled_start()
-        fit = _solve(problem, x0, request.search_factor)
-        x = fit["x"]
+        fit = _with_exchanged_search(problem, _solve(problem, x0, request.search_factor), request.search_factor)
+        x = fit["x"]  # selected over all searches; everything below is evaluated at this one point
         baseline_spectrum = all_rows.spectrum(base)
         fitted_spectrum = all_rows.spectrum(x)
         J = problem.jacobian(x)
-        if "E1" in names and len(fit["minima"]) == 1:  # look for the exchanged minimum explicitly; never assume it absent
-            mirror = _solve(problem, _swap(names, x), request.search_factor)
-            for item in mirror["minima"]:
-                if not any(float(np.max(np.abs(np.exp(item["x"] - m["x"]) - 1.0))) <= START_AGREEMENT for m in fit["minima"]):
-                    fit["minima"].append(item)
-            fit["starts"] += mirror["starts"]
-        first_mode = _first_mode_check(inputs, request, names, x, cancel)
+        first_mode = _first_mode_check(inputs, request, names, x, (fit["lower"], fit["upper"]), cancel)
     except _Cancelled:
         return _cancelled(inputs, request, names)
     singular = np.linalg.svd(J, compute_uv=False)
@@ -933,11 +960,17 @@ def run_tuning(inputs: AbaqusPlateInputs, request: TuningRequest, fe_elastic=(),
         sd = np.sqrt(np.diag(covariance))
         correlation = (covariance / np.outer(sd, sd)).round(6).tolist()
         log_sd = dict(zip(names, sd.tolist()))
-    active = [n for n, v, lo, hi in zip(names, x, fit["lower"], fit["upper"]) if v - lo < 1e-6 or hi - v < 1e-6]
-    minima = sorted(fit["minima"], key=lambda m: m["cost"])
-    mirror = (len(minima) >= 2 and "E1" in names and all(
-        abs(minima[0]["values"][a] / minima[1]["values"][b] - 1.0) <= MIRROR_TOLERANCE
-        for a, b in (("E1", "E2"), ("E2", "E1"), ("G12", "G12"))))
+    active = _at_bound(names, x, fit["lower"], fit["upper"])
+    minima = fit["minima"]
+    mirror = _is_mirror(names, minima)
+    # the range cuts the exchanged assignment off: it was not (fully) searched, so its absence is not evidence for an axis
+    if "E1" not in names:
+        exchange_cut = False
+    elif mirror:
+        exchange_cut = bool(_at_bound(names, minima[1]["x"], fit["lower"], fit["upper"]))
+    else:
+        exchanged = _swap(names, x)
+        exchange_cut = bool(np.any(exchanged < fit["lower"]) or np.any(exchanged > fit["upper"]))
     others = [m for m in minima[1:] if not mirror or m is not minima[1]]
     reasons = []
     if not all(s["success"] for s in fit["starts"]):
@@ -951,9 +984,15 @@ def run_tuning(inputs: AbaqusPlateInputs, request: TuningRequest, fe_elastic=(),
     if others:
         reasons.append(f"{len(others)} further minimum/minima besides the best: the minimum is not unique within the range.")
     if mirror:
-        reasons.append("Two minima with E1 and E2 exchanged fit almost equally (costs " + ", ".join(
-            f"{m['cost']:.6g}" for m in minima[:2]) + "): the frequencies support a stiff and a soft in-plane direction but "
-            "not which plate axis (FE X or Y) is which. That needs the physical orientation of the test plate.")
+        reasons.append(
+            f"Two minima have E1 and E2 exchanged (parameters alike within {MIRROR_TOLERANCE:.0%}). That is a similarity of "
+            "the parameters, not of the fit; their costs are " + " and ".join(f"{m['cost']:.6g}" for m in minima[:2])
+            + " (FIT RMS " + " and ".join(f"{math.sqrt(2.0 * m['cost'] / len(fit_rows)):.3g}" for m in minima[:2])
+            + " in ln f). Which plate axis (FE X or Y) is the stiff one is not established, and a lower cost does not "
+              "establish it. That needs the physical orientation of the test plate.")
+    if exchange_cut:
+        reasons.append("The search range cuts off the assignment with E1 and E2 exchanged, so that assignment was not "
+                       "fully compared: the axis assignment is unresolved and no candidate is given.")
     if reasons and reasons[0].startswith("A start"):
         status = NOT_CONVERGED
     elif rank < len(names) or condition > CONDITION_LIMIT:
@@ -962,6 +1001,8 @@ def run_tuning(inputs: AbaqusPlateInputs, request: TuningRequest, fe_elastic=(),
         status = AT_BOUND
     elif others:
         status = STARTS_DISAGREE
+    elif exchange_cut:
+        status = NOT_IDENTIFIABLE
     else:
         status = MIRROR if mirror else SUPPORTED
     fitted = {k: float(v) for k, v in _moduli(names, np.exp(x), inputs).items()}
@@ -1039,10 +1080,11 @@ def run_tuning(inputs: AbaqusPlateInputs, request: TuningRequest, fe_elastic=(),
         minima=[{"values": dict(m["values"]), "cost": m["cost"]} for m in minima], evaluations=problem.count + all_rows.count)
 
 
-def _first_mode_check(inputs, request, names, x, cancel) -> dict:
+def _first_mode_check(inputs, request, names, x, bounds, cancel) -> dict:
     """The same fit with the lowest kept experimental record left out (not removed from the result): how much the estimates
     lean on it. Only that record leaves: every other observation keeps its declared surrogate rank and its role, so the
-    correspondence is neither renumbered nor rematched (REAL-FIT.R1.F2)."""
+    correspondence is neither renumbered nor rematched (REAL-FIT.R1.F2). ``bounds``: the baseline fit's own range
+    (lower, upper) in ln p, which the refit keeps (PMI-01A), as every REAL-FIT.R2 refit does."""
     kept = sorted((o for o in request.observations if o.role != EXCLUDED), key=lambda o: (o.hz, o.record))
     measured = min(request.observations, key=lambda o: (o.hz, o.record))
     origin = {"lowest_measured_record": measured.record, "lowest_measured_role": measured.role}
@@ -1055,9 +1097,8 @@ def _first_mode_check(inputs, request, names, x, cancel) -> dict:
     if len(fit_rows) <= len(names):
         return {"done": False, "reason": "too few FIT records without it", **origin}
     problem = _Problem(inputs, names, fit_rows, request.degree, cancel, None, request.tracked_spectrum)
-    fit = _solve(problem, x, request.search_factor)
-    candidates = [m for m in fit["minima"]]
-    nearest = min(candidates, key=lambda m: float(np.max(np.abs(m["x"] - x))))
+    fit = _solve(problem, x, request.search_factor, bounds=bounds)
+    nearest = min(fit["minima"], key=lambda m: float(np.max(np.abs(m["x"] - x))))
     singular = np.linalg.svd(problem.jacobian(nearest["x"]), compute_uv=False)
     changes = {n: float(math.exp(a - b) - 1.0) for n, a, b in zip(names, nearest["x"], x)}
     return {"done": True, **origin,
@@ -1065,6 +1106,8 @@ def _first_mode_check(inputs, request, names, x, cancel) -> dict:
             "ranks_kept": {o.record: o.surrogate_rank for o in fit_rows},
             "values": dict(zip(names, np.exp(nearest["x"]).tolist())), "change": changes,
             "largest_change": max(abs(v) for v in changes.values()),
+            "converged": all(s["success"] for s in fit["starts"]),
+            "active_bounds": _at_bound(names, nearest["x"], *bounds),
             "condition_number": float(singular[0] / singular[-1]) if singular[-1] > 0 else math.inf}
 
 

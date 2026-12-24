@@ -43,9 +43,11 @@ SURROGATE_NOTE = ("Ritz values are frequencies of the Kirchhoff plate surrogate,
 STATUS_TEXT = {
     rft.SUPPORTED: ("Optimizer: converged, full practical rank, no bound, the starts agree. A numerical statement only: it "
                     "does not say that the model reproduces the spectrum (see the spectral fit quality)."),
-    rft.MIRROR: ("Optimizer: converged to two minima with E1 and E2 exchanged. Numerical estimates E_stiff, E_soft, G12; no "
-                 "oriented candidate, because which plate axis is stiff is not identifiable."),
-    rft.NOT_IDENTIFIABLE: "Optimizer: no candidate, the selected frequencies cannot separate the parameters.",
+    rft.MIRROR: ("Optimizer: converged to two minima with E1 and E2 exchanged (similar parameters; their costs are listed "
+                 "and may differ). Numerical estimates E_stiff, E_soft, G12; no oriented candidate, because which plate axis "
+                 "is stiff is not identifiable, and a lower cost does not establish it."),
+    rft.NOT_IDENTIFIABLE: ("Optimizer: no candidate, the selected frequencies cannot separate the parameters, or the search "
+                           "range cuts off the exchanged E1 / E2 assignment (see the reasons)."),
     rft.AT_BOUND: "Optimizer: no candidate, a parameter ended at its bound.",
     rft.NOT_CONVERGED: "Optimizer: no candidate, the fit did not converge.",
     rft.STARTS_DISAGREE: "Optimizer: no candidate, different starts end at different minima.",
@@ -433,6 +435,11 @@ def first_mode_rows(result: rft.TuningResult) -> tuple:
     rows += [(f"{('E1 = E2' if name == 'E' else name)} without it", f"{value:.0f} MPa ({check['change'][name]:+.1%})")
              for name, value in check["values"].items()]
     rows.append(("Condition number without it", f"{check['condition_number']:.4g}"))
+    if check.get("converged") is False:  # absent in an export of before PMI-01A
+        rows.append(("Convergence without it", "a start did not converge: the change is diagnostic only"))
+    if check.get("active_bounds"):
+        rows.append(("At a bound without it", ", ".join(check["active_bounds"]) + ": the search range of the full fit limits "
+                                              "the change shown"))
     return tuple(rows)
 
 
@@ -2965,8 +2972,9 @@ ABAQUS_EXPORT = "Export for Abaqus (TXT/CSV)..."
 ABAQUS_FIELD_CHARS = 20  # an Abaqus floating-point data item may use at most 20 characters
 ABAQUS_FIELDS = ("E1", "E2", "E3", "nu12", "nu13", "nu23", "G12", "G13", "G23")  # the ENGINEERING CONSTANTS order
 ABAQUS_STATUS = ("RESEARCH CANDIDATE FOR A MANUAL ABAQUS CHECK — NOT VALIDATED IN ABAQUS — NOT A MATERIAL PROPERTY")
-ABAQUS_MIRROR = ("Axis assignment: NOT IDENTIFIABLE. Minimum A and minimum B fit the measured frequencies almost equally; "
-                 "the frequencies do not say which plate axis is the stiff one. Both are exported, each in its own files; "
+ABAQUS_MIRROR = ("Axis assignment: NOT IDENTIFIABLE. Minimum A and minimum B have E1 and E2 exchanged; that is a similarity "
+                 "of the parameters, not of the fit. The cost and the FIT residual RMS of each are given in its own files. "
+                 "A lower cost does not say which plate axis is the stiff one. Both are exported, each in its own files; "
                  "neither is selected or preferred. The letters follow the order in which the tuning lists its minima.")
 ABAQUS_USE = ("Use: put the *Elastic data lines below into a COPY of the INP, in place of the data lines of its *Elastic "
               "block, and run that copy in Abaqus yourself. Never edit the original INP. Only that Abaqus run can check "
