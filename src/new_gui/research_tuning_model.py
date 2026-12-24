@@ -1218,14 +1218,22 @@ SENSITIVITY_HEADERS = ("Input", "What is held", "Measure of this row (q: the qua
 EARLIER_NU12 = "d ln q / d ln nu12 (relative exponent, as saved by an earlier program version)"
 
 
+def _hypothesis_items(uncertainty: dict, key: str) -> list:
+    """(the words before the input, item) of a table: the rows of the reported minimum, then those of each other
+    hypothesis. With several hypotheses every row names its own (PMI-01C1)."""
+    others = uncertainty.get("alternatives") or []
+    found = [("Minimum A: " if others else "", item) for item in uncertainty[key]]
+    return found + [(f"Minimum {part['hypothesis']}: ", item) for part in others for item in part[key]]
+
+
 def uncertainty_sensitivity_rows(uncertainty: dict) -> tuple:
     rows = []
-    for item in uncertainty["sensitivity"]:
+    for whose, item in _hypothesis_items(uncertainty, "sensitivity"):
         measure = item.get("measure") or (EARLIER_NU12 if item["input"] == "nu12" else rru.LOGARITHMIC)
         values = item["derivatives"] if measure == rru.ABSOLUTE else item["exponents"]
         cells = tuple(f"{values[q]:+.3f}" for q in rru.QUANTITIES) if item["status"] == rru.ASSESSED else (
             (f"NOT_ASSESSED: {item['reason']}",) + ("—",) * (len(rru.QUANTITIES) - 1))
-        rows.append((INPUT_CAPTIONS[item["input"]], item["assumption"], f"{measure}: {item['method']}") + cells)
+        rows.append((whose + INPUT_CAPTIONS[item["input"]], item["assumption"], f"{measure}: {item['method']}") + cells)
     return tuple(rows)
 
 
@@ -1234,9 +1242,9 @@ RANGE_HEADERS = ("Input at", "What is held", "How") + tuple(f"{QUANTITY_CAPTIONS
 
 def uncertainty_range_rows(uncertainty: dict) -> tuple:
     rows = []
-    for item in uncertainty["ranges"]:
+    for whose, item in _hypothesis_items(uncertainty, "ranges"):
         unit = f" {item['unit']}" if item["unit"] else ""
-        head = f"{INPUT_CAPTIONS[item['input']]} {item['bound']}: {item['value']:g}{unit}"
+        head = f"{whose}{INPUT_CAPTIONS[item['input']]} {item['bound']}: {item['value']:g}{unit}"
         if item["status"] != rru.ASSESSED:
             rows.append((head, item["assumption"], item["method"], f"NOT_ASSESSED: {item['reason']}")
                         + ("—",) * (len(rru.QUANTITIES) - 1))
@@ -1248,6 +1256,40 @@ def uncertainty_range_rows(uncertainty: dict) -> tuple:
     return tuple(rows)
 
 
+EARLIER_MINIMA = ("Saved by an earlier program version: every refit gave its lowest-cost minimum, and whether that was the same "
+                  "minimum as the estimate was not checked. The numbers are shown as saved.")
+SEVERAL_MINIMA = f"the refit gives no estimate (optimizer status {rft.STARTS_DISAGREE})"  # the words of the tracked route's log
+
+
+def minimum_tracking_text(uncertainty: dict) -> str:
+    """Which minimum the values belong to and what became of it in the refits; the modal branches in their own sentence."""
+    tracking = uncertainty.get("minimum_tracking")
+    if tracking is None:
+        return EARLIER_MINIMA
+    parts = []
+    for item in tracking["hypotheses"]:
+        label, values = item["hypothesis"], item["values"]
+        notes = [note for note in tracking["continuations"] if note["hypothesis"] == label]
+        done = [note for note in notes if note["status"] == rru.ASSESSED]
+        lost = sorted({f"{INPUT_CAPTIONS[note['input']]} {note['value']:g}: {note['reason']}" for note in notes
+                       if note["status"] != rru.ASSESSED})
+        passed = sum(1 for note in done if (note.get("place_in_refit") or 1) > 1)
+        parts.append(f"Minimum {label} (E along x {values['E1']:.5g}, E along y {values['E2']:.5g}, G12 {values['G12']:.5g} MPa; "
+                     f"cost {item['cost']:.3g}): followed to {len(done)} of {len(notes)} changed inputs"
+                     + (f", in {passed} of them another minimum had the lower cost" if passed else "")
+                     + ("; NOT_ASSESSED at " + " | ".join(lost) if lost else "") + ".")
+    if len(tracking["hypotheses"]) > 1:
+        parts.append("The minima are separate hypotheses with separate numbers; they are never combined and none is chosen.")
+    off = [note for note in tracking["continuations"]
+           if (note.get("modal_branches") or {}).get("verdict") == rre.BRANCH_NOT_IDENTIFIABLE]
+    if off:
+        parts.append("Modal branches (a separate diagnostic, not the identity of a minimum): the fixed Ritz modes of FIT "
+                     "records were not followed at " + ", ".join(sorted({
+                         f"minimum {note['hypothesis']}, {INPUT_CAPTIONS[note['input']]} {note['value']:g} (record(s) "
+                         + ", ".join(map(str, note["modal_branches"]["failed_fit_records"])) + ")" for note in off})) + ".")
+    return " ".join(parts)
+
+
 def uncertainty_text(uncertainty: Optional[dict]) -> str:
     """One paragraph for the summary: what was assessed, the largest one-input change, and what was not assessed."""
     if not uncertainty:
@@ -1255,8 +1297,8 @@ def uncertainty_text(uncertainty: Optional[dict]) -> str:
     stated = [i for i in uncertainty["inputs"] if i["status"] == rru.ASSESSED]
     missing = [INPUT_CAPTIONS[i["input"]] for i in uncertainty["inputs"] if i["status"] != rru.ASSESSED]
     parts = []
-    for item in uncertainty["envelope"]:
-        parts.append(f"{INPUT_CAPTIONS[item['input']]} over its stated range ({item['assumption']}): estimates move by up "
+    for whose, item in _hypothesis_items(uncertainty, "envelope"):
+        parts.append(f"{whose}{INPUT_CAPTIONS[item['input']]} over its stated range ({item['assumption']}): estimates move by up "
                      f"to {item['largest_change']:.2%}")
     text = ("; ".join(parts) + ". " if parts else "")
     text += ("No range stated for: " + ", ".join(missing) + " (NOT_ASSESSED). " if missing else "")
@@ -1266,15 +1308,16 @@ def uncertainty_text(uncertainty: Optional[dict]) -> str:
     refits = uncertainty.get("tracked_refits")  # PLATE-DIRECT-TRACKED-REFIT-FIX-01: what the tracked refits did
     tracked = ""
     if refits:
-        done = [r for r in refits if r["status"] == rru.ASSESSED]
+        done = [r for r in refits if r["status"] == rru.ASSESSED
+                or ("minimum_tracking" in uncertainty and r["reason"] == SEVERAL_MINIMA)]  # followed: see the minima
         moved = [r for r in done if r.get("reference_ranks_moved")]
-        failed = [r for r in refits if r["status"] != rru.ASSESSED]
+        failed = [r for r in refits if r not in done]
         tracked = (f" Tracked refits: {len(done)} of {len(refits)} followed the same reference branches as the result"
                    + (f"; in {len(moved)} the reference order of the Ritz modes changed with the input and the branches "
                       "were recognised by Ritz shape, not by rank" if moved else "")
                    + (f"; {len(failed)} NOT_ASSESSED (no rank-only refit was made in their place): "
                       + " | ".join(sorted({r["reason"] for r in failed})) if failed else "") + ".")
-    return text + exact + uncertainty["statement"] + tracked
+    return text + exact + minimum_tracking_text(uncertainty) + " " + uncertainty["statement"] + tracked
 
 
 def summary_rows(result: rft.TuningResult, block: dict, stability: Optional[dict] = None,

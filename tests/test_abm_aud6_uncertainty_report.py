@@ -364,9 +364,17 @@ class SummaryTests(_Estimate):
         self.assertIn("axis ambiguity, neither chosen", rows["5. Convergence and identifiability"])
         outcome = rru.run_uncertainty(self.rset, self.plate, self.fit, self.review, result, {})
         for text in ("similarity of the parameters, not of the fit", "A has cost 1e-12, FIT RMS ", "B has cost 1.1e-12",
-                     "not identifiable", "a lower cost does not establish it", "belongs to A, the lowest-cost minimum",
-                     "B is not assessed here"):
+                     "not identifiable", "a lower cost does not establish it", "belong to A, the lowest-cost minimum",
+                     "B has its own tables", "never combined"):
             self.assertIn(text, outcome["axis_note"])
+        # PMI-01C1: A is followed; this B is a stand-in that no fit of these data ends at, so it gets a reason, no numbers
+        self.assertTrue(all(row["status"] == rru.ASSESSED for row in outcome["sensitivity"]))
+        (other,) = outcome["alternatives"]
+        self.assertEqual(other["hypothesis"], "B")
+        for row in other["sensitivity"]:
+            if row["method"].startswith(rru.REFIT):
+                self.assertEqual(row["status"], rru.NOT_ASSESSED)
+                self.assertIn("not reproduced by a local fit", row["reason"])
         self.assertNotIn("as likely", outcome["axis_note"])  # PMI-01A-F1: the frequencies gave no such probability
         self.assertNotIn("equally", outcome["axis_note"])
 
