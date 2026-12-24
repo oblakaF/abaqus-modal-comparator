@@ -357,7 +357,16 @@ class SummaryTests(_Estimate):
         self.assertNotIn("E1 (", constants)
         self.assertIn("axis ambiguity, neither chosen", rows["5. Convergence and identifiability"])
         outcome = rru.run_uncertainty(self.rset, self.plate, self.fit, self.review, result, {})
-        self.assertIn("the exchanged alternative is as likely by these frequencies", outcome["axis_note"])
+        for text in ("similarity of the parameters, not of the fit", "A has cost 1e-12, FIT RMS ", "B has cost 1.1e-12",
+                     "not identifiable", "a lower cost does not establish it", "belongs to A, the lowest-cost minimum",
+                     "B is not assessed here"):
+            self.assertIn(text, outcome["axis_note"])
+        self.assertNotIn("as likely", outcome["axis_note"])  # PMI-01A-F1: the frequencies gave no such probability
+        self.assertNotIn("equally", outcome["axis_note"])
+
+    def test_a_saved_axis_note_of_before_is_opened_as_it_was_written(self):
+        saved = dict(self.uncertainty, axis_note="fit equally: as likely by these frequencies")
+        self.assertEqual(rru.check(json.loads(json.dumps(saved)))["axis_note"], saved["axis_note"])
 
     def test_the_readable_summary_holds_the_points_and_the_tables(self):
         text = rm.summary_text(self.result, self.block, self.stability, self.uncertainty)

@@ -811,8 +811,8 @@ def tracked_identities_report(result: rft.TuningResult, request: rft.TuningReque
                              f"shape {text}.")
     others = len(result.minima) - (2 if result.status == rft.MIRROR else 1)
     if result.status == rft.MIRROR:
-        ambiguity.append("Two minima with the moduli along x and y exchanged fit the frequencies almost equally under the "
-                         "same fixed branches. Both are shown; neither is chosen.")
+        ambiguity.append(rre.exchanged_minima_note(result.minima, len(request.fit_rows()), "the moduli along x and y")
+                         + " Both were found under the same fixed branches. Both are shown; neither is chosen.")
     if others > 0:
         ambiguity.append(f"{others} further minimum/minima were reached from the starts under the same fixed branches: the "
                          "fit is not unique in the search range. The rows here describe the lowest minimum only; it is not "
@@ -917,8 +917,8 @@ def identities_report(inputs: rft.AbaqusPlateInputs, result: rft.TuningResult, r
     lowest = min(request.observations, key=lambda o: (o.hz, o.record))
     ambiguity = []
     if result.status == rft.MIRROR:
-        ambiguity.append("Two minima with the moduli along x and y exchanged fit the frequencies almost equally: which "
-                         "plate edge is the stiff one is not identifiable. Both are shown; neither is chosen.")
+        ambiguity.append(rre.exchanged_minima_note(result.minima, len(request.fit_rows()), "the moduli along x and y")
+                         + " Both are shown; neither is chosen.")
     others = len(result.minima) - (2 if result.status == rft.MIRROR else 1)
     if others > 0:
         ambiguity.append(f"{others} further minimum/minima were reached from the starts: the fit is not unique in the "
@@ -1048,8 +1048,9 @@ def constants_report(result: rft.TuningResult, plate: rre.Plate, presentation: M
         for row in minima:
             rows += named(row, f"minimum {row['minimum']}: ")
     elif result.status == rft.MIRROR:
-        reasons.append("Two minima with Ex and Ey exchanged fit almost equally: both alternatives are listed and neither "
-                       "is chosen.")
+        fit_count = sum(row.get("role") == rft.FIT for row in result.rows)
+        reasons.append(rre.exchanged_minima_note(result.minima, fit_count, "Ex and Ey")
+                       + " Both alternatives are listed and neither is chosen.")
         rows = []
         for label, minimum in zip(("alternative A: ", "alternative B: "), result.minima[:2]):
             rows += named(_minimum_moduli(result, minimum), label)

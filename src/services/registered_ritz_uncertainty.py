@@ -223,8 +223,8 @@ def run_uncertainty(rset: rre.RegisteredSet, plate: rre.Plate, request: rft.Tuni
         "nominal": nominal, "frame": dict(zip(("x", "y"), plate.direction_names())), "status": result.status,
         "inputs": inputs, "sensitivity": sensitivity, "ranges": rows, "envelope": envelope, "refits": refits,
         "step": STEP, "not_quantified": list(NOT_QUANTIFIED), "statement": STATEMENT,
-        "axis_note": ("Two minima with the in-plane moduli exchanged fit equally: every value here belongs to the lowest "
-                      "minimum, and the exchanged alternative is as likely by these frequencies."
+        "axis_note": (rre.exchanged_minima_note(result.minima, len(request.fit_rows()), "the in-plane moduli")
+                      + " Every value here belongs to A, the lowest-cost minimum; B is not assessed here."
                       if result.status == rft.MIRROR else ""),
     })
 

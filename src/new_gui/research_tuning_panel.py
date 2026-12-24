@@ -70,14 +70,15 @@ FILE_ROLES = ("INP: the FE model; its material, density, shell thickness and siz
               "modes. The Kirchhoff-Ritz surrogate is a thin homogeneous plate: it does not automatically apply to a solid "
               "or sandwich FE model.")
 FORMS_TEXT = ("E1=E2, G12: one in-plane modulus for both directions and the shear modulus (two unknowns). E1, E2, G12: "
-              "separate moduli (three unknowns); then E1 and E2 exchanged may fit the frequencies equally well. In both, "
+              "separate moduli (three unknowns); then a second minimum with E1 and E2 exchanged may be found. In both, "
               "nu12 is fixed at the entered value. E1=E2, G12, nu12 estimated: orthotropic plate without an FE model "
               "only; nu12 is searched over its whole range with E1 = E2 and G12 (three unknowns, at least four FIT "
               "records), and is reported only when the FIT records resolve it. E1, E2, G12 and nu12 together are not "
               "estimated.")
 KINDS_TEXT = ("Measured: the PolyMAX frequencies. Fixed: the INP's thickness, density, nu12 and other constants, assumed "
               "as written. Fitted: the exploratory E and G values, research estimates only.")
-MIRROR_TEXT = ("Why two alternatives: exchanging E1 and E2 gives the same frequencies here, so frequency agreement alone "
+MIRROR_TEXT = ("Why two alternatives: the fit found two minima with E1 and E2 exchanged. Their parameters are similar; "
+               "their fit need not be, so each is listed with its own cost. A lower cost or frequency agreement alone "
                "cannot tell which plate axis is stiff. Neither is chosen; deciding needs independent evidence of the fibre "
                "axes, such as a registered shape comparison or the layup record.")
 ROLES = (rft.FIT, rft.HOLDOUT, rft.EXCLUDED)

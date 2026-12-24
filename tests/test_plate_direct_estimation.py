@@ -269,6 +269,32 @@ class CorrespondenceTests(_Solved):
         self.assertIn("nearer in frequency to another Ritz rank", " ".join(block["identities"]["ambiguity"]))
         self.assertIn("Declared by the user: record 3 -> rank 4", " ".join(result.correspondence["notes"]))
 
+    def test_exchanged_minima_are_given_with_their_own_costs_and_reopened(self):
+        """PMI-01A-F1: a nearly square plate. The two minima are alike in their parameters, not in their cost."""
+        plate = replace(declared(301.0, 300.0), nu12=0.05)
+        pset = measured(spectrum(plate, (60000.0, 44000.0, 4800.0)))
+        result, block = spe.run_estimation(pset, plate, request(pset, rft.FREE))
+        self.assertEqual(result.status, rft.MIRROR, result.reasons)
+        first, second = (m["cost"] for m in result.minima)
+        self.assertGreater(second, 1e3 * first)
+        for text in (" ".join(block["identities"]["ambiguity"]), " ".join(block["constants"]["reasons"])):
+            for words in (f"A has cost {first:.6g}, FIT RMS ", f"B has cost {second:.6g}, FIT RMS ",
+                          "a lower cost does not establish it", "neither is chosen"):
+                self.assertIn(words, text)
+        self.assertNotIn("equally", json.dumps(block))
+        self.assertIsNone(result.candidate)
+        path = Path(tempfile.mkdtemp()) / "plate.json"
+        rft.write_export(spe.export_document(result, block), path)
+        document = rft.read_export(path)
+        old = json.loads(json.dumps(document))
+        for part in (document, old):
+            if part is old:  # a record of before: its saved words stay, the conclusions are computed as always
+                part["standalone_plate_estimation"]["identities"]["ambiguity"] = ["fit the frequencies almost equally"]
+            opened = spe.block_from_export(part, rft.result_from_export(part))
+            self.assertEqual(opened["constants"], block["constants"])
+            self.assertEqual(opened["identities"]["ambiguity"],
+                             part["standalone_plate_estimation"]["identities"]["ambiguity"])
+
     def test_a_plate_whose_lowest_minimum_is_not_the_truth_is_still_only_competing_hypotheses(self):
         """A low shear modulus: the frequency-only fit ends away from the known constants. Nothing verifies it."""
         plate = declared()

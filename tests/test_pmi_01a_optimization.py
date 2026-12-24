@@ -24,6 +24,7 @@ for path in (ROOT / "src", Path(__file__).resolve().parent):
         sys.path.insert(0, str(path))
 
 from new_gui import research_tuning_model as rm  # noqa: E402
+from services import registered_ritz_estimation as rre  # noqa: E402
 from services import research_frequency_stability as rfs  # noqa: E402
 from services import research_frequency_tuning as rft  # noqa: E402
 from test_real_fit_r1_tuning import _files  # noqa: E402  (the same test plate INP)
@@ -305,6 +306,21 @@ class HonestWords(_Case):
         for document, cost in zip(documents, (first, second)):  # each file gives the actual cost of its own minimum
             self.assertIn(rm.full(cost), document["txt"])
         self.assertIsNone(self.result.candidate)
+
+    def test_no_plate_page_text_claims_an_equal_fit(self):
+        from new_gui import research_tuning_panel as rtp
+
+        for text in (rtp.MIRROR_TEXT, rtp.FORMS_TEXT):
+            for claim in ("equally", "same frequencies", "as likely"):
+                self.assertNotIn(claim, text)
+        self.assertIn("its own cost", rtp.MIRROR_TEXT)
+        self.assertIn("cannot tell which plate axis is stiff", rtp.MIRROR_TEXT)
+
+    def test_the_shared_note_gives_the_numbers_without_a_verdict(self):
+        minima = [{"cost": 0.5}, {"cost": 2.0}]
+        self.assertIn("A has cost 0.5, FIT RMS 0.5 in ln f; B has cost 2, FIT RMS 1 in ln f",
+                      rre.exchanged_minima_note(minima, 4, "Ex and Ey"))
+        self.assertNotIn("RMS", rre.exchanged_minima_note(minima, 0, "Ex and Ey"))  # no FIT count: no invented RMS
 
     def test_the_result_is_exported_and_reopened_as_before(self):
         document = rft.export_document(self.result, self.inputs, {"inp": "plate.inp"})

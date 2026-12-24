@@ -109,6 +109,21 @@ class RecoveryTests(_Recovered):
             self.assertEqual(row["reference_rank"], self.ortho["declared"][row["record"]])
         self.assertTrue(any(row["fitted_rank"] != row["reference_rank"] for row in block["mac_change"]))
 
+    def test_exchanged_minima_of_a_tracked_fit_are_given_with_their_own_costs(self):
+        """PMI-01A-F1. The tracked fit resolves this plate, so the second minimum is a stand-in; only words are tested."""
+        minima = [{"values": {"E1": 30000.0, "E2": 20000.0, "G12": 9000.0}, "cost": 4.0e-6},
+                  {"values": {"E1": 20100.0, "E2": 29900.0, "G12": 9010.0}, "cost": 1.0e-2}]
+        result = replace(self.ortho_result, status=rft.MIRROR, minima=minima)
+        block = json.loads(json.dumps(self.ortho_block))
+        block["minima"] = [dict(block["minima"][0]), dict(block["minima"][0])]
+        identities = " ".join(spe.tracked_identities_report(result, self.ortho["request"], self.ortho_block)["ambiguity"])
+        constants = " ".join(spe.complete(block, result)["constants"]["reasons"])
+        for text in (identities, constants):  # 8 FIT records: RMS = sqrt(2 cost / 8)
+            self.assertIn("A has cost 4e-06, FIT RMS 0.001 in ln f; B has cost 0.01, FIT RMS 0.05 in ln f", text)
+            self.assertIn("a lower cost does not establish it", text)
+            self.assertIn("neither is chosen", text)
+            self.assertNotIn("equally", text)
+
     def test_a_low_shear_plate_is_recovered_where_the_rank_only_fit_is_not(self):
         result, block = self.shear_result, self.shear_block
         self.assertLess(off(result.fitted, self.shear["truth"]), 1.0e-5)

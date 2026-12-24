@@ -796,6 +796,27 @@ class QualityTests(_Rectangle):
             self.assertEqual(len(block["stiffness"]["alternatives"]), 2)
             self.assertIn("not identifiable", " ".join(block["constants"]["reasons"]))
 
+    def test_exchanged_minima_are_given_with_their_own_costs_and_reopened(self):
+        """PMI-01A-F1: a nearly square plate by rank alone. The two minima are alike in their parameters, not in cost."""
+        truth = truth_plate(301.0, 300.0, 60000.0, 44000.0, 4800.0)
+        rset = measured_set(301.0, 300.0, truth)
+        result, block, _none = estimate(rset, plate(301.0, 300.0, (50000.0, 50000.0, 5000.0), linked=False), reviewed=False)
+        self.assertEqual(result.status, rft.MIRROR, result.reasons)
+        first, second = (m["cost"] for m in result.minima)
+        self.assertGreater(second, 1e3 * first)
+        reasons = " ".join(block["constants"]["reasons"])
+        for text in (f"A has cost {first:.6g}, FIT RMS ", f"B has cost {second:.6g}, FIT RMS ", "not identifiable",
+                     "a lower cost does not establish it"):
+            self.assertIn(text, reasons)
+        self.assertNotIn("equally", json.dumps(block))
+        self.assertEqual([a["cost"] for a in block["stiffness"]["alternatives"]], [first, second])
+        self.assertIsNone(result.candidate)
+        path = Path(tempfile.mkdtemp()) / "estimate.json"
+        rft.write_export(rre.export_document(result, block), path)
+        document = rft.read_export(path)
+        reopened = rft.result_from_export(document)
+        self.assertEqual(rre.block_from_export(document, reopened)["constants"], block["constants"])
+
 
 # ------------------------------------------------------------------------------------------- saving
 

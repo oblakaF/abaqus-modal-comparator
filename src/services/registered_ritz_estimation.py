@@ -686,6 +686,19 @@ def stiffness_report(fitted: Mapping[str, float], plate: Plate, status: str, min
                      "fix D / (surface mass). The moduli follow from D only through the declared thickness (E ~ h^-3).")}
 
 
+def exchanged_minima_note(minima: Sequence[Mapping], fit_count: int, moduli: str) -> str:
+    """The words for two minima with exchanged in-plane moduli, for every plate route (PMI-01A-F1): alike in their
+    parameters, each with its own cost and FIT RMS (the cost is half the sum of squares). It judges no difference."""
+    def fit(minimum) -> str:
+        cost = float(minimum["cost"])
+        rms = f", FIT RMS {math.sqrt(2.0 * cost / fit_count):.3g} in ln f" if fit_count else ""
+        return f"cost {cost:.6g}{rms}"
+
+    return (f"Two minima have {moduli} exchanged. That is a similarity of the parameters, not of the fit: A has "
+            f"{fit(minima[0])}; B has {fit(minima[1])}. Which direction is stiff is not identifiable from these "
+            "frequencies, and a lower cost does not establish it.")
+
+
 def presentation_of(status: str, quality: Mapping, block: Mapping) -> dict:
     """Whether the estimate may be shown as a numerically supported research estimate, from the saved facts alone. Every
     reason is listed; a research presentation rule, which uses the existing diagnostic levels and adds none."""
@@ -717,7 +730,7 @@ def presentation_of(status: str, quality: Mapping, block: Mapping) -> dict:
 
 
 def constants_report(fitted: Mapping[str, float], plate: Plate, status: str, presentation: Mapping,
-                     parameter_names: Sequence[str]) -> dict:
+                     parameter_names: Sequence[str], minima: Sequence[Mapping] = (), fit_count: int = 0) -> dict:
     """Conditional E1, E2, G12 only when the fit is a supported estimate, the optimizer found one oriented minimum and the
     material axis 1 is stated with its evidence. Otherwise the values are kept without an axis name, or withheld."""
     names = plate.direction_names()
@@ -726,8 +739,7 @@ def constants_report(fitted: Mapping[str, float], plate: Plate, status: str, pre
     if presentation["verdict"] != SUPPORTED_ESTIMATE:
         reasons.append("The estimate is not numerically supported (see the presentation reasons).")
     if status == rft.MIRROR:
-        reasons.append("Two minima with the in-plane moduli exchanged fit equally: which direction is stiff is not "
-                       "identifiable from these frequencies.")
+        reasons.append(exchanged_minima_note(minima, fit_count, "the in-plane moduli"))
     if not plate.material_axis:
         reasons.append("The direction of material axis 1 is not stated with independent evidence.")
     conditions = (f"thickness {plate.thickness_mm:g} mm, mass {plate.mass_g:g} g, {plate.length_mm:g} x {plate.width_mm:g} "
@@ -942,7 +954,7 @@ def complete(block: dict, result: rft.TuningResult) -> dict:
     block["stiffness"] = _plain(stiffness_report(result.fitted, plate, result.status, result.minima,
                                                  result.parameter_names))
     block["constants"] = _plain(constants_report(result.fitted, plate, result.status, block["presentation"],
-                                                 result.parameter_names))
+                                                 result.parameter_names, result.minima, quality.get("fit_count", 0)))
     return block
 
 
@@ -994,6 +1006,6 @@ __all__ = ["AGREES", "AMBIGUOUS", "ASSUMPTIONS", "AXES", "AXIS_LENGTH", "AXIS_WI
            "NO_ESTIMATE", "Plate", "RANK_HYPOTHESIS", "REGISTRATION_REQUIRED", "REVIEW_STALE", "RegisteredSet", "SCHEMA",
            "SHAPE_REVIEWED", "SUPPORTED_ESTIMATE", "TRACKED", "TRACKING_MINIMUM_MAC", "UNCERTAIN",
            "UNSUPPORTED_MEASUREMENT", "block_from_export", "branch_report", "complete", "constants_report",
-           "correspondence_table", "export_document", "observation_set", "plate_frame", "plate_inputs", "plate_problems",
+           "correspondence_table", "exchanged_minima_note", "export_document", "observation_set", "plate_frame", "plate_inputs", "plate_problems",
            "presentation_of", "quantity_table", "registered_set", "review_correspondence", "review_is_current",
            "run_estimation", "shape_review", "statements", "stiffness_report", "tracked_request", "validate_plate"]
