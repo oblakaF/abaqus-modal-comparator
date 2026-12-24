@@ -265,7 +265,7 @@ def headline(result: rft.TuningResult) -> dict:
     if quality.get("holdout_count"):
         fit += (f" HOLDOUT RMS {_rms(quality.get('holdout_rms_ln'))}"
                 + (" — HOLDOUT DISAGREES (record " + ", ".join(map(str, quality.get("holdout_records_off", [])))
-                   + " more than 5 % off)." if off else "."))
+                   + f": |ln(Ritz / EXP)| above {rft.HOLDOUT_WARNING:g})." if off else "."))
     else:
         fit += " No HOLDOUT record."
     proposal = result.candidate_presentation == rft.PROPOSAL
@@ -279,11 +279,18 @@ def headline(result: rft.TuningResult) -> dict:
     }
 
 
+ERROR_TERMS = ("Log residual: ln(Ritz / EXP), signed; it is what the fit minimizes. Relative error: Ritz / EXP − 1. RMS: the root "
+               "mean square of the log residuals, given as 100 × ln in per cent (2% is 0.02 in ln f). "
+               f"The diagnostic levels are levels of ln: the HOLDOUT level |ln(Ritz / EXP)| = {rft.HOLDOUT_WARNING:g} is a "
+               f"relative error of {math.expm1(rft.HOLDOUT_WARNING):+.2%} or {math.expm1(-rft.HOLDOUT_WARNING):+.2%}, not exactly 5 %.")
+
+
 def fit_quality_rows(result: rft.TuningResult) -> tuple:
     q = quality_of(result)
 
     def largest(item):
-        return "—" if not item else f"record {item['record']}: {_pct(item['ln'])}"
+        return "—" if not item else (f"record {item['record']}: ln(Ritz / EXP) {item['ln']:+.4f}, relative error "
+                                     f"{_pct(item['ln'])}")
 
     rows = [("Spectral fit quality", q.get("verdict", rft.FIT_NOT_ASSESSED)),
             ("FIT residual RMS (ln f)", f"{_rms(q.get('fit_rms_ln'))} over {q.get('fit_count', 0)} FIT record(s)"),
@@ -292,7 +299,7 @@ def fit_quality_rows(result: rft.TuningResult) -> tuple:
             ("HOLDOUT (not fitted)", q.get("holdout_verdict", rft.NO_HOLDOUT)),
             ("HOLDOUT residual RMS (ln f)", f"{_rms(q.get('holdout_rms_ln'))} over {q.get('holdout_count', 0)} HOLDOUT record(s)"),
             ("Largest HOLDOUT residual", largest(q.get("largest_holdout_residual"))),
-            ("Meaning", q.get("statement", ""))]
+            ("Meaning", q.get("statement", "")), ("How the errors are given", ERROR_TERMS)]
     if q.get("derived_when_opened"):
         rows.append(("Origin", "Derived from the saved residuals when the file was opened (saved before this assessment "
                                "existed); nothing was re-fitted."))
@@ -347,10 +354,11 @@ def frequency_rows(result: rft.TuningResult) -> tuple:
                  for r in result.rows)
 
 
-FREQUENCY_HEADERS = ("EXP record", "Role", "Surrogate rank", "EXP (Hz)", "Ritz at INP values (Hz)", "Error before",
-                     "Ritz at fitted values (Hz)", "Error after")
+FREQUENCY_HEADERS = ("EXP record", "Role", "Surrogate rank", "EXP (Hz)", "Ritz at INP values (Hz)",
+                     "Error before (Ritz / EXP − 1)", "Ritz at fitted values (Hz)", "Error after (Ritz / EXP − 1)")
 REGISTERED_FREQUENCY_HEADERS = ("EXP record", "Role", "Fixed Ritz rank (at the reference)", "EXP (Hz)",
-                                "Ritz at reference values (Hz)", "Error before", "Ritz at fitted values (Hz)", "Error after")
+                                "Ritz at reference values (Hz)", "Error before (Ritz / EXP − 1)", "Ritz at fitted values (Hz)",
+                                "Error after (Ritz / EXP − 1)")
 
 
 def candidate_rows(result: rft.TuningResult) -> tuple:
@@ -383,6 +391,31 @@ def candidate_note(result: rft.TuningResult) -> str:
                        if result.status == rft.MIRROR else "the optimizer status gives no candidate.")
 
 
+def _sd_text(sd_log: float) -> str:
+    text = f"±{np.expm1(sd_log):.1%}"
+    return text if text != "±0.0%" else text + " (scatter of an almost exact fit; not a zero uncertainty)"
+
+
+def _condition(value, digits: int = 4) -> str:
+    return "—" if value is None else f"{value:.{digits}g}" if math.isfinite(value) else "infinite (a singular value is zero)"
+
+
+def correlation_text(result: rft.TuningResult) -> str:
+    """The parameter correlation, or that it is not available and why. A result of before PMI-01B may hold NaN there: its
+    exact fit had a zero residual variance, and 0 / 0 was saved. It is shown as undefined, not recomputed."""
+    if not result.correlation:
+        return f"{rft.NOT_AVAILABLE}. " + (result.statistics.get("correlation_reason") or "It was not computed for this result.")
+    if any(v is None or not math.isfinite(v) for row in result.correlation for v in row):
+        return f"{rft.NOT_AVAILABLE}. The saved value is undefined (an exact fit in an earlier program version)."
+    return "; ".join(", ".join(f"{v:+.3f}" for v in row) for row in result.correlation)
+
+
+def accuracy_text(result: rft.TuningResult) -> str:
+    """The result's own accuracy statement; with a statistical SD also what a very small one does not mean."""
+    said = result.accuracy_statement
+    return said if not result.log_sd or rft.SD_NOTE in said else f"{said} {rft.SD_NOTE}".strip()
+
+
 def estimate_rows(result: rft.TuningResult) -> tuple:
     if not result.estimates:
         return ()
@@ -392,7 +425,7 @@ def estimate_rows(result: rft.TuningResult) -> tuple:
         sd = {"E_stiff": result.log_sd[stiff], "E_soft": result.log_sd[soft], "G12": result.log_sd["G12"]}
     elif result.log_sd:
         sd = {"E (E1 = E2)": result.log_sd["E"], "G12": result.log_sd["G12"]}
-    return tuple((name, f"{value:.0f}", "—" if name not in sd else f"±{np.exp(sd[name]) - 1:.1%}")
+    return tuple((name, f"{value:.0f}", "—" if name not in sd else _sd_text(sd[name]))
                  for name, value in result.estimates.items())
 
 
@@ -434,7 +467,7 @@ def first_mode_rows(result: rft.TuningResult) -> tuple:
                                                             "its rank")]
     rows += [(f"{('E1 = E2' if name == 'E' else name)} without it", f"{value:.0f} MPa ({check['change'][name]:+.1%})")
              for name, value in check["values"].items()]
-    rows.append(("Condition number without it", f"{check['condition_number']:.4g}"))
+    rows.append(("Condition number without it", _condition(check["condition_number"])))
     if check.get("converged") is False:  # absent in an export of before PMI-01A
         rows.append(("Convergence without it", "a start did not converge: the change is diagnostic only"))
     if check.get("active_bounds"):
@@ -468,7 +501,7 @@ def diagnostic_rows(result: rft.TuningResult) -> tuple:
             ("Forward solves", str(result.evaluations)),
             ("Singular values (d ln f / d ln p)", ", ".join(f"{v:.4g}" for v in result.singular_values)),
             ("Practical rank", f"{result.practical_rank} of {len(result.parameter_names)}"),
-            ("Condition number", "—" if result.condition_number is None else f"{result.condition_number:.4g}"),
+            ("Condition number", _condition(result.condition_number)),
             ("Active bounds", ", ".join(result.active_bounds) or "none"),
             ("FIT RMS before / after (ln f)", f"{result.rms_fit_before:.4f} / " + ("—" if result.rms_fit_after is None
                                                                                else f"{result.rms_fit_after:.4f}")),
@@ -476,8 +509,8 @@ def diagnostic_rows(result: rft.TuningResult) -> tuple:
              f"{result.rms_holdout_before:.4f} / {result.rms_holdout_after:.4f}")]
     if result.log_sd:
         rows.append(("Statistical SD of ln p (conditional on the model)", ", ".join(f"{k} {v:.3g}" for k, v in result.log_sd.items())))
-    if result.correlation:
-        rows.append(("Parameter correlation", "; ".join(", ".join(f"{v:+.3f}" for v in row) for row in result.correlation)))
+        rows.append(("Meaning of the SD", rft.SD_NOTE))
+    rows.append(("Parameter correlation (local coupling, unscaled information matrix)", correlation_text(result)))
     for index, start in enumerate(result.starts):
         rows.append((f"Start {index + 1} from " + ", ".join(f"{k} {v:.0f}" for k, v in start["start"].items()),
                      ", ".join(f"{k} {v:.0f}" for k, v in start["values"].items()) + f"; cost {start['cost']:.6g}"))
@@ -508,7 +541,7 @@ def _signed(value) -> str:
 def stability_headers(stability: dict) -> tuple:
     names = tuple(stability["baseline"]["estimates"])
     return (("Left out", "Rank", "EXP (Hz)") + tuple(f"{n} change" for n in names)
-            + ("FIT RMS (ln f)", "Left-out error", "Holdout RMS", "Rank / cond.", "Converged", "Bounds", "Minima"))
+            + ("FIT RMS (ln f)", "Left-out ln(Ritz / EXP)", "Holdout RMS (ln f)", "Rank / cond.", "Converged", "Bounds", "Minima"))
 
 
 def stability_rows(stability: dict) -> tuple:
@@ -524,12 +557,14 @@ def stability_rows(stability: dict) -> tuple:
             notes.append("mirror pair" + (", lowest cost exchanged (" + ", ".join(
                 f"{n} {item['lowest_cost_change'][n]:+.2%}" for n in names) + ")" if item["lowest_cost_in_other_assignment"] else ""))
         for m in item["competing_minima"]:
-            notes.append(f"further minimum, cost × {m['cost_ratio_to_lowest']:.2f}")
+            ratio = m["cost_ratio_to_lowest"]  # undefined when the lowest cost is zero
+            notes.append(f"further minimum, cost × {ratio:.2f}" if ratio is not None and math.isfinite(ratio) else
+                         f"further minimum, cost {m['cost']:.3g} (the lowest is {item['lowest_cost']:.3g})")
         rows.append((str(item["record"]), str(item["rank"]), f"{item['hz']:.4f}")
                     + tuple(_signed(item["change"][n]) for n in names)
-                    + (f"{item['fit_rms_ln']:.4f}", _signed(item["left_out_residual_ln"]),
+                    + (f"{item['fit_rms_ln']:.4f}", f"{item['left_out_residual_ln']:+.4f}",
                        "—" if item["holdout_rms_ln"] is None else f"{item['holdout_rms_ln']:.4f}",
-                       f"{item['practical_rank']} / {item['condition_number']:.3g}", "yes" if item["converged"] else "NO",
+                       f"{item['practical_rank']} / {_condition(item['condition_number'], 3)}", "yes" if item["converged"] else "NO",
                        ", ".join(item["active_bounds"]) or "none", "; ".join(notes) or "one"))
     return tuple(rows)
 
@@ -1178,16 +1213,19 @@ def uncertainty_input_rows(uncertainty: dict) -> tuple:
     return tuple(rows)
 
 
-SENSITIVITY_HEADERS = ("Input", "What is held", "How") + tuple(f"d ln {QUANTITY_CAPTIONS[q]} / d ln input"
-                                                             for q in rru.QUANTITIES)
+SENSITIVITY_HEADERS = ("Input", "What is held", "Measure of this row (q: the quantity of the column), how") + tuple(
+    f"Sensitivity of {QUANTITY_CAPTIONS[q]}" for q in rru.QUANTITIES)
+EARLIER_NU12 = "d ln q / d ln nu12 (relative exponent, as saved by an earlier program version)"
 
 
 def uncertainty_sensitivity_rows(uncertainty: dict) -> tuple:
     rows = []
     for item in uncertainty["sensitivity"]:
-        cells = tuple(f"{item['exponents'][q]:+.3f}" for q in rru.QUANTITIES) if item["status"] == rru.ASSESSED else (
+        measure = item.get("measure") or (EARLIER_NU12 if item["input"] == "nu12" else rru.LOGARITHMIC)
+        values = item["derivatives"] if measure == rru.ABSOLUTE else item["exponents"]
+        cells = tuple(f"{values[q]:+.3f}" for q in rru.QUANTITIES) if item["status"] == rru.ASSESSED else (
             (f"NOT_ASSESSED: {item['reason']}",) + ("—",) * (len(rru.QUANTITIES) - 1))
-        rows.append((INPUT_CAPTIONS[item["input"]], item["assumption"], item["method"]) + cells)
+        rows.append((INPUT_CAPTIONS[item["input"]], item["assumption"], f"{measure}: {item['method']}") + cells)
     return tuple(rows)
 
 
@@ -1285,7 +1323,7 @@ def summary_rows(result: rft.TuningResult, block: dict, stability: Optional[dict
     minima = (f"{len(result.minima)} minimum/minima reached"
               + ("; two of them with the in-plane moduli exchanged (axis ambiguity, neither chosen)"
                  if result.status == rft.MIRROR else ""))
-    condition = "—" if result.condition_number is None else f"{result.condition_number:.3g}"
+    condition = _condition(result.condition_number, 3)
     registration = ("2. Registration", f"{r.get('kind', '')}, hash {r.get('registration_hash', '')}"
                                        + (f"; confirmed by {r['confirmed_by']} on {r.get('confirmed_at', '')}; evidence: "
                                           f"{r.get('evidence_location', '')}" if r.get("confirmed_by") else "")

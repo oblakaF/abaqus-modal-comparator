@@ -57,7 +57,7 @@ from domain.plate_material_problem import PlateBendingParameters, PlateGeometry
 from services.plate_ritz_forward import RitzNumericalConfig, solve_ritz
 # AUDIT-FIX-01: the safe writing of every research export, offered to the pages beside write_export
 from services.research_export_safety import (JSON_SUFFIX, TEXT_SUFFIX, ExportRefused, existing_files, named_sources, pair_of,
-                                             write_files, write_json, write_pair, write_text)
+                                             restore_non_finite, write_files, write_json, write_pair, write_text)
 
 RESULT_LABEL = "EXPLORATORY_FE_INPUT_CANDIDATE — NOT_A_MATERIAL_PROPERTY — NOT_VALIDATED_IN_ABAQUS"
 SCHEMA = "research-frequency-tuning/1"
@@ -69,7 +69,7 @@ SUPPORTED, NOT_IDENTIFIABLE, AT_BOUND, NOT_CONVERGED, STARTS_DISAGREE, CANCELLED
 MIRROR = "E1_E2_AXIS_ASSIGNMENT_NOT_IDENTIFIABLE"  # two minima with E1 and E2 exchanged: which plate axis is stiff is open
 MIRROR_TOLERANCE = 0.05  # relative difference for "exchanged" (numerical policy): similar PARAMETERS, never an equal fit
 MISFIT_RMS = 0.02  # FIT residual RMS (ln f) above which the parameterization does not reproduce the spectrum (diagnostic)
-HOLDOUT_WARNING = 0.05  # a HOLDOUT frequency predicted further off than this (ln f) is warned about (diagnostic)
+HOLDOUT_WARNING = 0.05  # a HOLDOUT record with |ln(f_model / f_exp)| above this is warned about (diagnostic); not exactly 5 %
 FIT, HOLDOUT, EXCLUDED = "FIT", "HOLDOUT", "EXCLUDED"
 # ABM-AUD-1: spectral fit quality, a statement separate from the optimizer status (it uses MISFIT_RMS, unchanged)
 FIT_WITHIN, HIGH_MISFIT, FIT_NOT_ASSESSED = "FIT_WITHIN_DIAGNOSTIC_THRESHOLD", "HIGH_MISFIT", "FIT_NOT_ASSESSED"
@@ -788,6 +788,37 @@ def _percent(sd_log: float) -> float:
     return math.exp(sd_log) - 1.0
 
 
+AVAILABLE, NOT_AVAILABLE = "AVAILABLE", "NOT_AVAILABLE"
+SD_NOTE = ("The statistical SD is computed from the scatter of the FIT residuals, so it goes to zero for an exact fit; a zero "
+           "or very small SD is not a zero physical uncertainty.")
+
+
+def _covariance_parts(J: np.ndarray, residual: np.ndarray) -> tuple:
+    """(SD of ln p, correlation) of a full-rank J = U S V^T, without forming or inverting J^T J (PMI-01B): the unscaled
+    covariance is (J^T J)^-1 = W W^T with W = V S^-1. The correlation is that of W W^T, whose rows are never zero: the
+    residual variance is a common factor that cancels, so an exact fit (variance 0) leaves the correlation defined.
+    Only the SD carries the variance r^T r / (n - p)."""
+    _U, s, Vt = np.linalg.svd(J, full_matrices=False)
+    W = Vt.T / s
+    length = np.linalg.norm(W, axis=1)
+    unit = W / length[:, None]
+    correlation = np.clip(unit @ unit.T, -1.0, 1.0)
+    np.fill_diagonal(correlation, 1.0)
+    return length * math.hypot(*residual) / math.sqrt(J.shape[0] - J.shape[1]), correlation
+
+
+def _statistics_note(rank: int, count: int) -> dict:
+    """What the SD and the correlation of a result mean, and why they are absent when they are."""
+    full = rank == count
+    return {"correlation": AVAILABLE if full else NOT_AVAILABLE,
+            "correlation_reason": "" if full else (f"Practical rank {rank} of {count}: the covariance of the parameters is "
+                                                   "not defined."),
+            "correlation_meaning": ("Correlation of the unscaled inverse information matrix (J^T J)^-1, J = d ln f / d ln p "
+                                    "of the FIT records: the local coupling of the parameters for equal, independent errors "
+                                    "of ln f. It does not depend on the size of the residuals."),
+            "sd_meaning": SD_NOTE}
+
+
 @dataclass
 class TuningResult:
     status: str
@@ -830,6 +861,7 @@ class TuningResult:
     correspondence: dict = field(default_factory=dict)  # the rank hypothesis that was fitted, in data and in words
     validity: dict = field(default_factory=dict)  # physical validity: never established by this tool
     candidate_presentation: str = NO_CANDIDATE  # PROPOSAL, DIAGNOSTIC_ONLY or NO_CANDIDATE
+    statistics: dict = field(default_factory=dict)  # PMI-01B: what ``log_sd`` and ``correlation`` mean, or why there are none
 
     def to_dict(self) -> dict:
         return {"schema": SCHEMA, **asdict(self)}
@@ -841,7 +873,7 @@ def _residuals(frequencies: np.ndarray, rows: Sequence[Observation]) -> np.ndarr
 
 ACCURACY_STATEMENT = ("Frequency errors are not parameter errors. The statistical SD is conditional on the model, the rank "
                       "hypothesis and the fixed inputs; it leaves out the thickness and density assumptions, the support "
-                      "stiffness and any missed mode. A 10 % engineering accuracy of the parameters is a target, not a "
+                      "stiffness and any missed mode. " + SD_NOTE + " A 10 % engineering accuracy of the parameters is a target, not a "
                       "demonstrated or certified property of these estimates.")
 
 
@@ -866,6 +898,12 @@ def quantity_table(inputs: AbaqusPlateInputs, names, fe_classification: str) -> 
         {"quantity": "FE rigid-body / elastic classification", "category": "SHAPE-BASED" if fe_classification.startswith("shape")
          else "UNAVAILABLE", "source": fe_classification},
     ]
+
+
+def holdout_limit_text() -> str:
+    """The HOLDOUT warning level in its own unit, with the conventional relative errors it corresponds to."""
+    return (f"|ln(f_model / f_exp)| above {HOLDOUT_WARNING:g}, that is a relative error f_model / f_exp - 1 above "
+            f"{math.expm1(HOLDOUT_WARNING):+.2%} or below {math.expm1(-HOLDOUT_WARNING):+.2%}")
 
 
 def fit_verdict(fit_rms: Optional[float]) -> str:
@@ -903,8 +941,8 @@ def assess_fit_quality(rows: Sequence[Mapping], derived_when_opened: bool = Fals
     else:
         statement = "The spectral fit quality is not assessed: there is no fitted residual."
     if holdout == HOLDOUT_DISAGREES:
-        statement += (" HOLDOUT record(s) " + ", ".join(map(str, off)) + f" are predicted more than "
-                      f"{HOLDOUT_WARNING:.0%} off: the fit does not predict the frequencies it did not use.")
+        statement += (" HOLDOUT record(s) " + ", ".join(map(str, off)) + f" have {holdout_limit_text()}: the fit does not "
+                      "predict the frequencies it did not use.")
     return {"verdict": verdict, "fit_rms_ln": fit_rms, "threshold_ln": MISFIT_RMS, "fit_count": fit_count,
             "largest_fit_residual": fit_largest, "holdout_verdict": holdout, "holdout_rms_ln": holdout_rms,
             "holdout_count": holdout_count, "holdout_warning_ln": HOLDOUT_WARNING, "holdout_records_off": off,
@@ -953,12 +991,10 @@ def run_tuning(inputs: AbaqusPlateInputs, request: TuningRequest, fe_elastic=(),
     rank = int(np.sum(singular > PRACTICAL_RANK_RATIO * singular[0])) if singular.size else 0
     condition = float(singular[0] / singular[-1]) if singular.size and singular[-1] > 0 else math.inf
     r_after = _residuals(fitted_spectrum[:], fit_rows)
-    dof = len(fit_rows) - len(names)
     correlation = log_sd = None
     if rank == len(names):
-        covariance = np.linalg.inv(J.T @ J) * float(r_after @ r_after) / dof
-        sd = np.sqrt(np.diag(covariance))
-        correlation = (covariance / np.outer(sd, sd)).round(6).tolist()
+        sd, unscaled = _covariance_parts(J, r_after)
+        correlation = unscaled.round(6).tolist()
         log_sd = dict(zip(names, sd.tolist()))
     active = _at_bound(names, x, fit["lower"], fit["upper"])
     minima = fit["minima"]
@@ -1036,7 +1072,7 @@ def run_tuning(inputs: AbaqusPlateInputs, request: TuningRequest, fe_elastic=(),
                         "this parameterization and the frequency correspondence do not reproduce the measured spectrum; "
                         "the fitted values absorb model-form or correspondence error and are diagnostic only.")
     if any(abs(r["ln_after"]) > HOLDOUT_WARNING for r in rows if r["role"] == HOLDOUT):
-        warnings.append("A HOLDOUT frequency is predicted more than 5 % off after the fit.")
+        warnings.append(f"After the fit a HOLDOUT frequency has {holdout_limit_text()}.")
     if correspondence["lowest_excluded_note"]:
         warnings.append(correspondence["lowest_excluded_note"])
     if first_mode.get("largest_change", 0.0) > 0.05:
@@ -1056,7 +1092,7 @@ def run_tuning(inputs: AbaqusPlateInputs, request: TuningRequest, fe_elastic=(),
         baseline={"E1": inputs.E1, "E2": inputs.E2, "G12": inputs.G12, "nu12": inputs.nu12},
         fitted={**fitted, "nu12": inputs.nu12},
         candidate=candidate, fit_quality=quality, correspondence=correspondence, validity=dict(VALIDITY),
-        candidate_presentation=candidate_presentation_of(candidate, quality),
+        candidate_presentation=candidate_presentation_of(candidate, quality), statistics=_statistics_note(rank, len(names)),
         estimates=estimates, axis_assignments=axes,
         rows=rows, sensitivity=[dict(zip(names, row)) | {"record": o.record} for o, row in zip(fit_rows, J.tolist())],
         singular_values=singular.tolist(), condition_number=condition, practical_rank=rank, correlation=correlation,
@@ -1178,7 +1214,9 @@ EXPORT_MAX_BYTES = 20 * 2 ** 20  # an export is a few hundred kB; anything far l
 
 
 def read_export(path, max_bytes: int = EXPORT_MAX_BYTES) -> dict:
-    """An exported proposal as JSON, size-limited. Only this file is read: no path named in it is looked at."""
+    """An exported proposal as JSON, size-limited. Only this file is read: no path named in it is looked at. Undefined
+    numbers that the export lists (``non_finite_values``) get their value back; the bare NaN and Infinity of an export of
+    before PMI-01B are still read."""
     path = Path(path)
     try:
         size = path.stat().st_size
@@ -1193,7 +1231,10 @@ def read_export(path, max_bytes: int = EXPORT_MAX_BYTES) -> dict:
         raise TuningRefused(f"Not a Research Tuning export: the file is not valid JSON ({type(error).__name__}).") from None
     if not isinstance(document, dict):
         raise TuningRefused("Not a Research Tuning export: the file holds no JSON object.")
-    return document
+    try:
+        return restore_non_finite(document)
+    except ValueError as error:
+        raise TuningRefused(f"The export is damaged: {error}") from None
 
 
 def restore_record_keys(value):
@@ -1205,7 +1246,8 @@ def restore_record_keys(value):
     return value
 
 
-ADDED_FIELDS = {"fit_quality": dict, "correspondence": dict, "validity": dict, "candidate_presentation": str}  # ABM-AUD-1
+ADDED_FIELDS = {"fit_quality": dict, "correspondence": dict, "validity": dict, "candidate_presentation": str,  # ABM-AUD-1
+                "statistics": dict}  # PMI-01B; absent in an earlier export, and then empty
 
 
 def result_from_export(document: Mapping) -> TuningResult:
@@ -1268,4 +1310,5 @@ __all__ = ["FIT_WITHIN", "HIGH_MISFIT", "FIT_NOT_ASSESSED", "HOLDOUT_WITHIN", "H
            "COMPATIBLE", "SOLID_MODEL", "MIXED_ELEMENTS", "NO_SHELL_ELEMENTS", "IN_INCLUDE", "MISSING_DEFINITION",
            "UNSUPPORTED_MATERIAL", "COMPOSITE_LAYUP", "MORE_THAN_ONE", "SOLID_BACKEND_NOTE", "InpCompatibility",
            "InpNotSupported", "element_family", "inspect_inp", "ExportRefused", "JSON_SUFFIX", "TEXT_SUFFIX",
-           "existing_files", "named_sources", "pair_of", "write_files", "write_pair", "write_text"]
+           "existing_files", "named_sources", "pair_of", "write_files", "write_pair", "write_text", "holdout_limit_text", "SD_NOTE",
+           "AVAILABLE", "NOT_AVAILABLE"]

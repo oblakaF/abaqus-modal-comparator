@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -153,7 +154,12 @@ class DimensionAndPoissonTests(_Estimate):
     def test_nu12_moves_the_estimates_little_and_d12_follows_it(self):
         row = self.sensitivity("nu12")
         self.assertEqual(row["status"], rru.ASSESSED)
-        self.assertLess(max(abs(v) for v in row["exponents"].values()), 0.05)
+        # PMI-01B: the absolute derivative d ln q / d nu12; the old bound 0.05 on nu12 d ln q / d nu12 is 0.05 / 0.05 here
+        self.assertEqual((row["measure"], row["exponents"]), (rru.ABSOLUTE, {}))
+        self.assertLess(max(abs(v) for v in row["derivatives"].values()), 0.05 / self.plate.nu12)
+        low, high = self.refit(nu12=0.04), self.refit(nu12=0.06)  # the ordinary estimation, with another step
+        for name in rru.QUANTITIES:
+            self.assertAlmostEqual(row["derivatives"][name], math.log(high[name] / low[name]) / 0.02, delta=0.002, msg=name)
         values = self.refit(nu12=0.08)
         high = self.ranged("nu12", "high")
         for name in rru.QUANTITIES:

@@ -11,11 +11,15 @@ ones are removed; when that is impossible the earlier content stays in a ``.bak`
 Limitation: two files cannot be replaced in one atomic step. If the process or the machine stops between the two
 replacements, the JSON record may be new while the .txt is the earlier one (or missing). Neither file is ever partial, and
 the earlier content is in the ``.bak`` files beside them; leftover ``.tmp`` and ``.bak`` files are not removed later.
+
+PMI-01B: a record is strict JSON, which has no NaN and no Infinity. An undefined number is written as null, and its place
+and what it was are listed under ``non_finite_values``; a record without one is written exactly as before.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -193,8 +197,50 @@ def _text_bytes(text: str) -> bytes:
     return text.replace("\n", os.linesep).encode("utf-8")  # as Path.write_text wrote the exports before
 
 
+NON_FINITE = "non_finite_values"
+_NAMED = {"NaN": math.nan, "Infinity": math.inf, "-Infinity": -math.inf}
+
+
+def _without_non_finite(value: Any, place: tuple, found: list) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        found.append({"path": list(place), "value": "NaN" if math.isnan(value) else "Infinity" if value > 0 else "-Infinity"})
+        return None
+    if isinstance(value, dict):  # record numbers are the only other keys
+        return {key: _without_non_finite(item, (*place, key if isinstance(key, str) else str(key)),
+                                         found) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_without_non_finite(item, (*place, index), found) for index, item in enumerate(value)]
+    return value
+
+
 def _json_text(document: Any) -> str:
-    return json.dumps(document, indent=1, default=str, ensure_ascii=False)
+    found: list = []
+    strict = _without_non_finite(document, (), found)
+    if found:
+        if not isinstance(strict, dict) or NON_FINITE in strict:
+            raise ValueError("an undefined number cannot be marked in this record")
+        strict[NON_FINITE] = found
+    return json.dumps(strict, indent=1, default=str, ensure_ascii=False, allow_nan=False)
+
+
+def restore_non_finite(document: dict) -> dict:
+    """The record with the undefined numbers it lists put back, each where the file holds null. ``ValueError`` when the
+    list does not fit the record."""
+    if NON_FINITE not in document:
+        return document
+    listed = document.pop(NON_FINITE)
+    try:
+        for item in listed:
+            *parents, last = item["path"]
+            holder = document
+            for step in parents:
+                holder = holder[step]
+            if holder[last] is not None:
+                raise ValueError("not null")
+            holder[last] = _NAMED[item["value"]]
+    except (KeyError, IndexError, TypeError, ValueError) as error:
+        raise ValueError(f"its list of undefined numbers does not fit it ({type(error).__name__}).") from None
+    return document
 
 
 def write_json(document: Mapping, path, protected: Iterable = (), overwrite: Iterable = ()) -> Path:
@@ -224,4 +270,4 @@ def write_pair(document: Mapping, text: str, path, protected: Iterable = (), ove
 
 
 __all__ = ["COLLISION", "EXISTS", "ExportRefused", "JSON_SUFFIX", "PROTECTED", "TABLE_SUFFIX", "TEXT_SUFFIX", "WRONG_NAME",
-           "existing_files", "named_sources", "pair_of", "write_files", "write_json", "write_pair", "write_text"]
+           "existing_files", "named_sources", "pair_of", "restore_non_finite", "write_files", "write_json", "write_pair", "write_text"]

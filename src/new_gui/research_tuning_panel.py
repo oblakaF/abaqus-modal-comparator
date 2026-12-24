@@ -4879,7 +4879,7 @@ class ResearchTuningPanel(QWidget):
             label.style().unpolish(label)
             label.style().polish(label)
         self.reasons.setText("\n".join([rm.STATUS_TEXT.get(result.status, result.status)] + list(result.reasons) + list(result.warnings)))
-        self.accuracy.setText(result.accuracy_statement)
+        self.accuracy.setText(rm.accuracy_text(result))
         self.mirror_note.setVisible(result.status == rft.MIRROR)
         self.estimate_note.setVisible(head["high_misfit"] and bool(result.estimates) and not registered)
         # a registered result shows its own stiffness and constants, under its own presentation rule

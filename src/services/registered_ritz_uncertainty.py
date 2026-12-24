@@ -6,12 +6,14 @@ with ONE declared input changed, or from the exact scaling of the homogeneous Ki
 
 Two things are reported, and kept apart:
 
-* SENSITIVITY: the local exponent d ln q / d ln x of every estimate q to every input x. For the length, the width and
-  nu12 it is a central difference of two refits at x (1 -/+ STEP). For the mass and the thickness it is exact: the
-  frequencies fix D / (surface mass), so with the MEASURED MASS held every D is proportional to the mass and does not
-  depend on the thickness, and E = 12 D (1 - nu12 nu21) / h^3 goes as h^-3; if instead the VOLUME DENSITY were held, the
-  mass would grow with h, D would go as h and E as h^-2. The two thickness assumptions are different statements and are
-  shown as such.
+* SENSITIVITY: for the length, the width, the mass and the thickness the local exponent d ln q / d ln x of every
+  estimate q. For the length and the width it is a central difference of two refits at x (1 -/+ STEP). For nu12, a
+  dimensionless number that may be zero or negative, it is the ABSOLUTE derivative d ln q / d nu12 (PMI-01B), from two
+  refits at nu12 -/+ an absolute step and divided by the actual distance between them. For the mass and the thickness
+  it is exact: the frequencies fix D / (surface mass), so with the MEASURED MASS held every D is proportional to the
+  mass and does not depend on the thickness, and E = 12 D (1 - nu12 nu21) / h^3 goes as h^-3; if instead the VOLUME
+  DENSITY were held, the mass would grow with h, D would go as h and E as h^-2. The two thickness assumptions are
+  different statements and are shown as such.
 * RANGES: for an input whose range the user stated, the estimates at its two ends, the other inputs at their nominal
   values. A range is a deterministic interval of one input. It is not a confidence interval, the inputs are not
   combined, and no accuracy of the estimate is derived from it. An input without a stated range is NOT_ASSESSED.
@@ -29,9 +31,14 @@ from typing import Mapping, Optional, Sequence
 from services import registered_ritz_estimation as rre
 from services import research_frequency_tuning as rft
 
-SCHEMA = "registered-ritz-uncertainty/1"
+SCHEMA = "registered-ritz-uncertainty/2"
+# /1 (before PMI-01B) held the relative exponent d ln q / d ln nu12 for nu12; it is opened and named as what it was
+EARLIER_SCHEMA = "registered-ritz-uncertainty/1"
+LOGARITHMIC, ABSOLUTE = "d ln q / d ln input", "d ln q / d nu12 (absolute)"
 ASSESSED, NOT_ASSESSED = "ASSESSED", "NOT_ASSESSED"
 STEP = 0.01  # the relative step of the central differences (a numerical step, not a tolerance of any input)
+NU12_STEP = 0.003  # the absolute step of nu12 (numerical, as above); smaller only where the admissible range ends
+NU12_SMALLEST_STEP = 1.0e-5  # below it the difference of two refits is not resolved: NOT_ASSESSED
 INPUTS = (("length", "length_mm", "mm"), ("width", "width_mm", "mm"), ("thickness", "thickness_mm", "mm"),
           ("mass", "mass_g", "g"), ("nu12", "nu12", ""))
 QUANTITIES = ("D11", "D22", "D66", "E_x", "E_y", "G12")
@@ -126,12 +133,28 @@ def _scaled(nominal: Mapping[str, float], stiffness: float, moduli: float) -> di
 def exact_rows(nominal: Mapping[str, float]) -> list:
     """The exact exponents of the homogeneous plate at fixed measured frequencies, plan and nu12."""
     def row(name, assumption, stiffness, moduli):
-        return {"input": name, "assumption": assumption, "method": EXACT, "status": ASSESSED,
+        return {"input": name, "assumption": assumption, "method": EXACT, "status": ASSESSED, "measure": LOGARITHMIC,
                 "exponents": {q: (stiffness if q.startswith("D") else moduli) for q in QUANTITIES}, "reason": ""}
 
     return [row("mass", "the plan dimensions and the thickness are held", 1.0, 1.0),
             row("thickness", MASS_HELD, 0.0, -3.0),
             row("thickness", DENSITY_HELD, 1.0, -2.0)]
+
+
+def nu12_step(nu12: float, *moduli) -> float:
+    """The absolute step for nu12: NU12_STEP, or half the distance to the nearest end of the admissible range
+    |nu12| < sqrt(E1 / E2) of every given (E1, E2) when that is less. Zero or negative: there is no room."""
+    return min(NU12_STEP, *(0.5 * (math.sqrt(E1 / E2) - abs(nu12)) for E1, E2 in moduli))
+
+
+def _difference(low: Mapping, high: Mapping, span: float) -> tuple:
+    """({quantity: (ln q_high - ln q_low) / span}, "") of two refits, or ({}, why there is none)."""
+    failed = next((item for item in (low, high) if not item["done"]), None)
+    if failed is not None:
+        return {}, failed["reason"]
+    if any(not (math.isfinite(item["values"][q]) and item["values"][q] > 0.0) for item in (low, high) for q in QUANTITIES):
+        return {}, "a refit gives a value that is not a positive number"
+    return {q: math.log(high["values"][q] / low["values"][q]) / span for q in QUANTITIES}, ""
 
 
 def run_uncertainty(rset: rre.RegisteredSet, plate: rre.Plate, request: rft.TuningRequest, review: Optional[Mapping],
@@ -167,16 +190,24 @@ def run_uncertainty(rset: rre.RegisteredSet, plate: rre.Plate, request: rft.Tuni
             if name in ("mass", "thickness"):
                 continue
             value = getattr(plate, attribute)
-            low, high = at(name, value * (1.0 - STEP)), at(name, value * (1.0 + STEP))
-            row = {"input": name, "assumption": "every other input is held", "method": REFIT + f" by -/+ {STEP:.0%}",
-                   "status": NOT_ASSESSED, "exponents": {}, "reason": ""}
-            if low["done"] and high["done"]:
-                span = math.log((1.0 + STEP) / (1.0 - STEP))
-                row["exponents"] = {q: math.log(high["values"][q] / low["values"][q]) / span for q in QUANTITIES}
-                row["status"] = ASSESSED
-            else:
-                row["reason"] = next(item["reason"] for item in (low, high) if not item["done"])
+            row = {"input": name, "assumption": "every other input is held", "status": NOT_ASSESSED, "exponents": {},
+                   "reason": ""}
             sensitivity.append(row)
+            if name == "nu12":  # "derivatives", never "exponents": the two are different quantities
+                step = nu12_step(value, plate.reference[:2], (result.fitted["E1"], result.fitted["E2"]))
+                row.update(measure=ABSOLUTE, method=REFIT, derivatives={}, low=None, high=None)
+                if not step >= NU12_SMALLEST_STEP:
+                    row["reason"] = "nu12 is too close to the end of its admissible range for a difference on both sides"
+                    continue
+                low, high = value - step, value + step
+                row.update(method=REFIT + f" by -/+ {step:.3g} (absolute)", low=low, high=high)
+                row["derivatives"], row["reason"] = _difference(at(name, low), at(name, high), high - low)
+                row["status"] = ASSESSED if row["derivatives"] else NOT_ASSESSED
+                continue
+            row.update(measure=LOGARITHMIC, method=REFIT + f" by -/+ {STEP:.0%}")
+            row["exponents"], row["reason"] = _difference(at(name, value * (1.0 - STEP)), at(name, value * (1.0 + STEP)),
+                                                          math.log((1.0 + STEP) / (1.0 - STEP)))
+            row["status"] = ASSESSED if row["exponents"] else NOT_ASSESSED
         inputs, rows = [], []
         for name, attribute, unit in INPUTS:
             value = getattr(plate, attribute)
@@ -188,7 +219,7 @@ def run_uncertainty(rset: rre.RegisteredSet, plate: rre.Plate, request: rft.Tuni
             if not stated:
                 continue
             for bound, end in zip(("low", "high"), (float(v) for v in ranges[name])):
-                factor = end / value
+                factor = end / value if name in ("mass", "thickness") else None  # nu12 may be zero
                 def exact(stiffness: float, moduli: float) -> dict:
                     return {"done": True, "values": _scaled(nominal, stiffness, moduli)}
 
@@ -233,7 +264,7 @@ def check(uncertainty) -> Optional[dict]:
     """A saved uncertainty part, or None when there is none. Refused when it is of another version or incomplete."""
     if uncertainty is None:
         return None
-    if not isinstance(uncertainty, dict) or uncertainty.get("schema") != SCHEMA:
+    if not isinstance(uncertainty, dict) or uncertainty.get("schema") not in (SCHEMA, EARLIER_SCHEMA):
         raise rft.TuningRefused("The export holds an uncertainty part of another version; it is not opened.")
     missing = [key for key in ("nominal", "inputs", "sensitivity", "ranges", "envelope", "not_quantified", "statement")
                if key not in uncertainty]
@@ -242,6 +273,6 @@ def check(uncertainty) -> Optional[dict]:
     return uncertainty
 
 
-__all__ = ["ASSESSED", "DENSITY_HELD", "EXACT", "INPUTS", "MASS_HELD", "NOT_ASSESSED", "NOT_QUANTIFIED", "QUANTITIES",
-           "REFIT", "SCHEMA", "STATEMENT", "STEP", "check", "exact_rows", "quantities", "range_problems",
-           "run_uncertainty"]
+__all__ = ["ABSOLUTE", "ASSESSED", "DENSITY_HELD", "EARLIER_SCHEMA", "EXACT", "INPUTS", "LOGARITHMIC", "MASS_HELD",
+           "NOT_ASSESSED", "NOT_QUANTIFIED", "NU12_STEP", "QUANTITIES", "REFIT", "SCHEMA", "STATEMENT", "STEP", "check",
+           "exact_rows", "nu12_step", "quantities", "range_problems", "run_uncertainty"]
