@@ -277,12 +277,33 @@ class RegisteredRouteTests(_Two):
             _result, found = self.assess(tracked=True)
         row = sensitivity(found, "nu12")
         self.assertEqual(row["status"], rru.ASSESSED, row["reason"])
-        for note in found["minimum_tracking"]["continuations"]:
+        notes = self.notes("A", found=found)
+        self.assertEqual(len(notes), 2)
+        for note in notes.values():
             self.assertEqual(note["modal_branches"]["verdict"], rre.BRANCH_NOT_IDENTIFIABLE)
             self.assertEqual(note["reason"], "")
-        text = rm.minimum_tracking_text(found)
-        self.assertIn("Modal branches (a separate diagnostic, not the identity of a minimum)", text)
-        self.assertNotIn("NOT_ASSESSED at", text)
+        self.assertIn("Modal branches (a separate diagnostic, not the identity of a minimum)", rm.minimum_tracking_text(found))
+
+    def test_a_reference_mode_that_is_not_the_same_on_the_changed_plate_refuses_the_input(self):
+        """Longer than wide, the reference modes 4 and 5 change places and others mix. The refit keeps the old ranks, so it compares
+        two records with each other's mode: d ln E_x / d ln length was given as -13 and E_y as +15, as ASSESSED."""
+        _result, found = self.assess(tracked=True)
+        for name, side in (("length", 303.0), ("width", 298.485)):
+            row = sensitivity(found, name)
+            self.assertEqual((row["status"], row["exponents"]), (rru.NOT_ASSESSED, {}), name)
+            self.assertIn("is not recognised on the changed plate at the reference constants", row["reason"])
+            status = {value: note["status"] for value, note in self.notes("A", name, found).items()}
+            self.assertEqual(status.pop(side), rru.NOT_ASSESSED)
+            self.assertEqual(list(status.values()), [rru.ASSESSED])
+        self.assertEqual(sensitivity(found, "nu12")["status"], rru.ASSESSED)
+
+    def test_a_recognised_reference_mode_with_another_rank_is_named(self):
+        follower = rru._Follower(PLATE, self.request, self.result, True, False, None)
+        follower.refuse_moved_reference(replace(PLATE, length_mm=299.0))
+        with self.assertRaises(rru._Lost) as caught:
+            follower.refuse_moved_reference(replace(PLATE, length_mm=302.0))
+        self.assertIn("REFERENCE MODE, not the minimum", str(caught.exception))
+        self.assertIn("4 (rank 4 -> 5), 5 (rank 5 -> 4)", str(caught.exception))
 
     def test_the_standalone_tracked_rule_names_the_modal_branch_as_the_reason(self):
         follower = rru._Follower(PLATE, self.request, self.result, False, True, None)

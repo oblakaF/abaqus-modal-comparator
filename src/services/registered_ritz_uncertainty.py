@@ -145,15 +145,30 @@ class _Follower:
         the changed plate, they are recognised on this plate too, by the same function."""
         observations = tuple(self.request.observations)
         if [o.surrogate_rank for o in end.observations] != [o.surrogate_rank for o in observations]:
-            from services import standalone_plate_estimation as spe  # the only route that does this; it imports this module
-
-            if self._reference is None:
-                top = max(o.surrogate_rank for o in observations if o.role in (rft.FIT, rft.HOLDOUT))
-                self._reference = rre._solve(rre.plate_inputs(self.plate), self.request.degree,
-                                             rre._window(top, self.request.degree), self.plate.reference)
-            carried, _note = spe.carried_request(self._reference, self.plate, plate, self.request)
-            observations = tuple(carried.observations)
+            observations = self.recognised(plate)
         return self.case(plate, observations)
+
+    def recognised(self, plate: rre.Plate) -> tuple:
+        """The observations with the ranks that the fixed reference modes have on another plate. Refused when one of
+        them is not recognised there."""
+        from services import standalone_plate_estimation as spe  # it imports this module
+
+        if self._reference is None:
+            top = max(o.surrogate_rank for o in self.request.observations if o.role in (rft.FIT, rft.HOLDOUT))
+            self._reference = rre._solve(rre.plate_inputs(self.plate), self.request.degree,
+                                         rre._window(top, self.request.degree), self.plate.reference)
+        carried, _note = spe.carried_request(self._reference, self.plate, plate, self.request)
+        return tuple(carried.observations)
+
+    def refuse_moved_reference(self, plate: rre.Plate) -> None:
+        """The registered tracked route refits a changed plate with the ranks of the nominal one. When a FIT mode has
+        another rank there, that refit compares the record with a different mode: its minimum is no continuation."""
+        moved = [f"{old.record} (rank {old.surrogate_rank} -> {new.surrogate_rank})"
+                 for old, new in zip(self.request.observations, self.recognised(plate))
+                 if old.role == rft.FIT and old.surrogate_rank != new.surrogate_rank]
+        if moved:
+            raise _Lost("REFERENCE MODE, not the minimum: on the changed plate the fixed reference mode of record(s) "
+                        + ", ".join(moved) + " has another rank, and the refit compared the record with a different mode")
 
     @staticmethod
     def local(case: _Case, x: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> Optional[np.ndarray]:
@@ -216,6 +231,8 @@ class _Follower:
         ``result``. ``note`` receives what was found, also when the minimum is lost."""
         x = np.log([values[name] for name in self.names])
         self.start(x)
+        if self.tracked and not self.gate:
+            self.refuse_moved_reference(changed)
         lower, upper = _bounds(result, self.names)
         wide = np.minimum(lower, self.lower), np.maximum(upper, self.upper)
         end = self.case(changed, tuple(rft.Observation(**o) for o in result.request["observations"]))
