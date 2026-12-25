@@ -2464,13 +2464,21 @@ def isotropic_presentation_text(block: dict) -> str:
 
 def _iso_number(row: dict) -> str:
     unit = row.get("unit", "")
-    if row["value"] is None:
-        low, high = row["range"]
+    if row["value"] is None:  # one range per separate region of nu; never one range over the gaps
+        form = "{:.3f}" if row["quantity"] == "nu" else "{:.0f}" if unit == "MPa" else "{:.5g}"
+
+        def spans(ranges, scale: float = 1.0, form: str = form) -> str:
+            return " or ".join(form.format(low / scale) + ("" if low == high else " to " + form.format(high / scale))
+                               for low, high in ranges)
+
+        if not row["regions"]:
+            return ("NOT RESOLVED: no supported range" + (f" (FIT branch not followed, not evidence: "
+                                                          f"{spans(row['unsupported'])} {unit}".rstrip() + ")"
+                                                          if row["unsupported"] else ""))
+        text = spans(row["regions"])
         if row["quantity"] == "nu":
-            return f"NOT RESOLVED: {low:.3f} to {high:.3f} not told apart"
-        if unit == "MPa":
-            return f"{low:.0f} to {high:.0f} MPa ({low / 1000.0:.3f} to {high / 1000.0:.3f} GPa)"
-        return f"{low:.5g} to {high:.5g} {unit}"
+            return f"NOT RESOLVED: {text} not told apart"
+        return f"{text} {unit}" + (f" ({spans(row['regions'], 1000.0, '{:.3f}')} GPa)" if unit == "MPa" else "")
     value = row["value"]
     if row["quantity"] == "nu":
         return f"{value:.4f}"
@@ -2503,6 +2511,8 @@ def isotropic_minima_rows(block: dict) -> tuple:
         kind = ("BOUNDARY SOLUTION at the " + m["boundary"].lower() + " end of the range" if m.get("boundary") else
                 "declared nu" if block["nu_mode"] == sip.NU_FIXED else
                 "lowest minimum" if number == 1 else "competing minimum; not chosen")
+        if m.get("lost_fit_records"):
+            kind += "; FIT branch not followed"
         rows.append((str(number), f"{m['nu']:.4f}", f"{m['E']:.1f}", f"{m['G']:.1f}", f"{m['D']:.5g}", _rms(m["fit_rms_ln"]),
                      _rms(m["holdout_rms_ln"]) if m.get("holdout_rms_ln") is not None else "no HOLDOUT record", kind))
     return tuple(rows)
@@ -2543,9 +2553,13 @@ def isotropic_notes_text(block: dict) -> str:
     parts = []
     if resolved.get("interval"):
         span = resolved["interval"]
-        parts.append(f"At the diagnostic level ({span['level_fit_rms_ln']:.1%} FIT RMS) the FIT records do not tell apart nu "
-                     f"from {span['nu'][0]:.2f} to {span['nu'][1]:.2f} (E {span['E'][0]:.0f} to {span['E'][1]:.0f} MPa, D "
-                     f"{span['D'][0]:.5g} to {span['D'][1]:.5g} N m). This is not a confidence interval.")
+        regions = span["regions"]
+        texts = [f"nu from {r['nu'][0]:.3f} to {r['nu'][1]:.3f} (E {r['E'][0]:.0f} to {r['E'][1]:.0f} MPa, D {r['D'][0]:.5g} "
+                 f"to {r['D'][1]:.5g} N m)" for r in regions]
+        parts.append(f"At the diagnostic level ({span['level_fit_rms_ln']:.1%} FIT RMS) " + (
+            "no sampled nu is supported" if not regions else "the FIT records do not tell apart " + texts[0]
+            if len(regions) == 1 else f"the FIT records support {len(regions)} separate regions, not one range: "
+            + "; ".join(texts)) + ". This is not a confidence interval. " + span["sampling"])
     if rank and rank.get("statistical_sd"):
         parts.append(f"Statistical SD (conditional on the model and the correspondence): nu ±{rank['statistical_sd']['nu']:.4f}, "
                      f"E ±{math.exp(rank['statistical_sd']['ln_E']) - 1.0:.2%}.")
@@ -2557,7 +2571,8 @@ def isotropic_notes_text(block: dict) -> str:
 
 
 def isotropic_profile_plot(block: dict, width: int = 900, height: int = 340, scale: float = 1.0) -> Optional[bytes]:
-    """FIT and HOLDOUT residual RMS over nu, with every minimum marked. A drawing of the saved profile."""
+    """FIT and HOLDOUT residual RMS over nu, with every minimum marked, the points with a lost FIT branch shaded and the
+    separate supported regions as bars on the axis. A drawing of the saved profile."""
     points = block["profile"]
     if len(points) < 2:
         return None
@@ -2567,6 +2582,14 @@ def isotropic_profile_plot(block: dict, width: int = 900, height: int = 340, sca
     axis.plot(nu, [100.0 * p["fit_rms_ln"] for p in points], color="#2563eb", linewidth=2.0, label="FIT")
     if points[0].get("holdout_rms_ln") is not None:
         axis.plot(nu, [100.0 * p["holdout_rms_ln"] for p in points], color="#9aa5b1", linewidth=2.0, label="HOLDOUT (not fitted)")
+    half = (nu[-1] - nu[0]) / max(len(nu) - 1, 1) / 2.0
+    lost = [p["nu"] for p in points if p["lost_fit_records"]]
+    for k, place in enumerate(lost):
+        axis.axvspan(place - half, place + half, color="#e4e7eb", linewidth=0,
+                     label=None if k else "FIT branch not followed: not evidence")
+    for k, region in enumerate((block["nu_resolution"].get("interval") or {}).get("regions") or []):
+        axis.plot(region["nu"], [0.0, 0.0], color="#0f766e", linewidth=6.0, solid_capstyle="butt", clip_on=False, zorder=4,
+                  marker="|", markersize=10, label=None if k else "supported at the diagnostic level, by region")
     axis.axhline(100.0 * rft.MISFIT_RMS, color="#3e4c59", linewidth=1.0, linestyle="--")
     axis.annotate("diagnostic level", (nu[0], 100.0 * rft.MISFIT_RMS), xytext=(4, 4), textcoords="offset points", fontsize=9,
                   color="#52606d")
@@ -3635,8 +3658,11 @@ def isotropic_tiles(block: dict) -> tuple:
     tiles = []
     for row, (_name, value, category, _note) in zip(block["quantities"], isotropic_quantity_rows(block)):
         open_ = row["value"] is None
-        tiles.append((short.get(row["quantity"], row["quantity"]), value.replace("NOT RESOLVED: ", "") if open_ else value,
-                      ("NOT RESOLVED, range shown" if open_ else category), WARN if open_ else _tile_state(category)))
+        count = len(row.get("regions") or [])
+        if open_:
+            value = f"range in {count} separate regions" if count > 1 else value.replace("NOT RESOLVED: ", "")
+            category = "NOT RESOLVED, " + ("range shown" if count else "no supported range")
+        tiles.append((short.get(row["quantity"], row["quantity"]), value, category, WARN if open_ else _tile_state(category)))
     best = (block.get("minima") or [None])[0]
     if best:
         tiles.append(("FIT residual RMS", _rms(best["fit_rms_ln"]), "ln f, at the lowest minimum",

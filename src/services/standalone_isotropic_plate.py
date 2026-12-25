@@ -17,7 +17,8 @@ that tracking and, when the measurement points are documented, as a shape diagno
 A unique nu is reported only when the measured modes resolve it: the profile must have its lowest minimum inside the
 range, the two unknowns must be numerically distinguishable (the tuning service's own practical-rank rule) and no other
 minimum may fit within the tuning service's own diagnostic level. Otherwise the result says NU_NOT_RESOLVED, lists the
-competing or boundary solutions, and gives E and the bending stiffness D over the nu that cannot be told apart. D is
+competing or boundary solutions, and gives E and the bending stiffness D over the nu that cannot be told apart, by
+separate region of the sampled profile (``supported_regions``). D is
 what a plate's frequencies fix best; E and nu separately rest on how differently the modes react to nu.
 
 Every result is a conditional research estimate of the ideal model: a thin, flat, homogeneous, isotropic rectangle,
@@ -33,6 +34,7 @@ from typing import Mapping, Optional, Sequence
 import numpy as np
 from scipy.optimize import minimize_scalar
 
+from services import orthotropic_nu_profile as onp  # its names for what ends a profile region, nothing of its method
 from services import registered_ritz_estimation as rre
 from services import research_frequency_tuning as rft
 from services import standalone_plate_estimation as spe
@@ -48,6 +50,9 @@ CONDITIONAL_ESTIMATE, DIAGNOSTIC_ONLY = "CONDITIONAL_ISOTROPIC_RESEARCH_ESTIMATE
 # The range of nu the profile covers: inside the admissible isotropic interval -1 < nu < 0.5, short of its ends, where
 # the plate stiffness D = E h^3 / (12 (1 - nu^2)) and G = E / (2 (1 + nu)) degenerate. A numerical range, not a prior.
 NU_LOW, NU_HIGH, NU_STEP = -0.9, 0.49, 0.01
+COINCIDENT_NU = 1.0e-7  # the resolution of a refined minimum in nu: samples closer than this are one point
+SAMPLING_TEXT = ("Regions of a finite sample: the grid nodes of nu and the refined minima. A region or a gap narrower than the "
+                 "grid spacing may be missed. They are not confidence intervals and no proof that nu is identifiable.")
 UNIT_MPA = rft.REFERENCE_MPA  # the modulus at which the Ritz spectrum is solved; every frequency scales from it exactly
 ASSUMPTIONS = (
     "The plate is a thin, flat, homogeneous rectangle (Kirchhoff): no transverse shear, no rotary inertia, constant "
@@ -230,17 +235,101 @@ def identifiability(sweep: Sweep, observations: Sequence[rft.Observation], best:
                      "and the correspondence and is zero for exact data.")}
 
 
+def _finite(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _state(p: Mapping, level: float) -> str:
+    """"" for a point that supports its nu at ``level``, otherwise why it does not. A point with a FIT branch that was
+    not followed is no evidence, whatever its residual is."""
+    if not all(_finite(p.get(key)) for key in ("nu", "E", "D", "fit_rms_ln")):
+        return onp.FAILED_POINT
+    if p.get("lost_fit_records"):
+        return onp.INADMISSIBLE_POINT
+    return "" if p["fit_rms_ln"] <= level else onp.ABOVE_LEVEL
+
+
+def _samples(points: Sequence[Mapping], minima: Sequence[Mapping]) -> list:
+    """The computed points in the order of nu: the grid and the refined minima. The profile has ONE value at each nu, so
+    every refined minimum is a sample of it, a followed one and a lost one alike. Two samples at one nu
+    (``COINCIDENT_NU``) are one: the better followed one. When only one of the two is followed it is kept between two
+    marks of the other, so that it joins neither neighbour."""
+    seq = [p for p in sorted((p for p in points if _finite(p.get("nu"))), key=lambda p: p["nu"])]
+    for m in minima:
+        if not _finite(m.get("nu")):
+            continue
+        k = next((k for k, p in enumerate(seq) if abs(p["nu"] - m["nu"]) <= COINCIDENT_NU), None)
+        if k is None:
+            seq.insert(sum(p["nu"] < m["nu"] for p in seq), m)
+            continue
+        good, other = _state(m, math.inf) == "", _state(seq[k], math.inf) == ""
+        if good and other:
+            seq[k] = m if m["fit_rms_ln"] <= seq[k]["fit_rms_ln"] else seq[k]
+        elif good or other:
+            kept, mark = (m, seq[k]) if good else (seq[k], m)
+            seq[k:k + 1] = [mark, kept, mark]
+    return seq
+
+
+def _runs(samples: Sequence[Mapping], level: float, keep) -> list:
+    """Every run of neighbouring samples for which ``keep`` holds: its nu, what lies beyond each end and the extent of E
+    and D over the samples of this run only."""
+    def beyond(k: int) -> str:
+        return (_state(samples[k], level) or "SUPPORTED") if 0 <= k < len(samples) else onp.END_OF_RANGE
+
+    runs, start = [], None
+    for k in range(len(samples) + 1):
+        if k < len(samples) and keep(samples[k]):
+            start = k if start is None else start
+        elif start is not None:
+            held = samples[start:k]
+            runs.append({"nu": [held[0]["nu"], held[-1]["nu"]], "samples": len(held),
+                         "ends": {"lower": beyond(start - 1), "upper": beyond(k)},
+                         **{key: [min(p[key] for p in held), max(p[key] for p in held)] for key in ("E", "D")}})
+            start = None
+    return runs
+
+
+def supported_regions(points: Sequence[Mapping], minima: Sequence[Mapping], level: float) -> dict:
+    """What the sampled profile supports at ``level`` (PMI-01C2-ISO). ``regions``: the separate runs of nu whose FIT RMS
+    is within the level and whose FIT branches were followed; a point above the level, a failed one or one with a lost FIT
+    branch ends a region and is in no range of E or D. ``unsupported``: the runs within the level that rest on a lost FIT
+    branch, listed apart. ``nu``, ``E`` and ``D``: the outer extrema over the regions, a supported range only when
+    ``extent`` is ONE_REGION; None without a region."""
+    samples = _samples(points, minima) if points else []
+    regions = _runs(samples, level, lambda p: _state(p, level) == "")
+    unsupported = _runs(samples, level, lambda p: _state(p, level) == onp.INADMISSIBLE_POINT and p["fit_rms_ln"] <= level)
+    out = {"level_fit_rms_ln": level, "regions": regions, "unsupported": unsupported, "sampling": SAMPLING_TEXT,
+           "extent": None if not regions else onp.ONE_REGION if len(regions) == 1 else onp.SEPARATE_REGIONS}
+    for key in ("nu", "E", "D"):
+        out[key] = [min(r[key][0] for r in regions), max(r[key][1] for r in regions)] if regions else None
+    return out
+
+
+def _regions_text(regions: Sequence[Mapping]) -> str:
+    return ", ".join(f"[{r['nu'][0]:.3f}, {r['nu'][1]:.3f}]" for r in regions)
+
+
 def resolution(mode: str, minima: Sequence[Mapping], points: Sequence[Mapping], rank: Optional[Mapping]) -> dict:
     """Whether a unique nu may be reported, from the profile alone and with existing levels only."""
     if mode == NU_FIXED:
         return {"verdict": NU_HELD, "reasons": ["nu is declared and held; it is not identified by this estimation."],
                 "notes": [], "competing": [], "interval": None}
-    best = minima[0]
-    level = max(rft.MISFIT_RMS, best["fit_rms_ln"])
+    best = minima[0] if minima else None
+    known = best is not None and _finite(best.get("fit_rms_ln"))
+    level = max(rft.MISFIT_RMS, best["fit_rms_ln"]) if known else rft.MISFIT_RMS
+    span = supported_regions(points, minima, level)
+    regions = span["regions"]
+    # the ends that the FIT residual alone does not exclude, also where a branch is lost: the refusal rests on them
+    within = [p["nu"] for p in list(points) + ([best] if known else []) if _finite(p.get("fit_rms_ln")) and p["fit_rms_ln"] <= level]
+    touches = [name for name, bound in (("lower", NU_LOW), ("upper", NU_HIGH)) if any(abs(nu - bound) < 1.0e-9 for nu in within)]
+    span.update(touches=touches, meaning=(
+        "the sampled nu whose FIT RMS stays within the tuning service's diagnostic level and whose FIT branches were "
+        "followed, by separate region: what the FIT frequencies do not tell apart at that level. Not a confidence interval."))
+    if not known:
+        return {"verdict": NU_NOT_RESOLVED, "reasons": ["The profile holds no minimum with a finite FIT residual: there is "
+                                                        "nothing to report."], "notes": [], "competing": [], "interval": span}
     competing = [m for m in minima[1:] if m["fit_rms_ln"] <= level]
-    within = [p["nu"] for p in points if p["fit_rms_ln"] <= level]
-    interval = [min(within + [best["nu"]]), max(within + [best["nu"]])]
-    touches = [name for name, bound in (("lower", NU_LOW), ("upper", NU_HIGH)) if abs(interval[0 if name == "lower" else 1] - bound) < 1.0e-9]
     reasons = []
     if best["boundary"]:
         reasons.append(f"The lowest FIT residual is at the {best['boundary'].lower()} end of the range (nu = {best['nu']:g}): "
@@ -252,8 +341,12 @@ def resolution(mode: str, minima: Sequence[Mapping], points: Sequence[Mapping], 
         reasons.append(f"{len(competing)} other minimum/minima of the profile fit within the diagnostic level (nu = "
                        + ", ".join(f"{m['nu']:.3f}" for m in competing) + "): competing hypotheses, none is chosen.")
     if len(touches) == 2:
-        reasons.append(f"At the diagnostic level ({level:.1%} FIT RMS) the FIT records fit over the WHOLE range of nu: they "
-                       "do not tell one nu from another.")
+        whole = len(regions) == 1 and set(regions[0]["ends"].values()) == {onp.END_OF_RANGE}
+        reasons.append(f"At the diagnostic level ({level:.1%} FIT RMS) the FIT records fit " + (
+            "over the WHOLE range of nu, at every searched point" if whole else
+            "at both ends of the range of nu, but the whole range is not supported: "
+            + (f"the supported nu form {len(regions)} region(s), {_regions_text(regions)}" if regions else "no nu is supported"))
+            + ". They do not tell one nu from another.")
     if best["lost_fit_records"]:
         reasons.append("FIT record(s) " + ", ".join(map(str, best["lost_fit_records"])) + " are compared with a branch that "
                        "was not followed from the reference nu to the estimated nu.")
@@ -261,15 +354,17 @@ def resolution(mode: str, minima: Sequence[Mapping], points: Sequence[Mapping], 
     if len(touches) == 1 and not best["boundary"]:
         notes.append(f"At the diagnostic level ({level:.1%} FIT RMS) the FIT records do not exclude the {touches[0]} end of "
                      "the range of nu.")
+    if len(regions) > 1:
+        notes.append(f"The nu within the diagnostic level form {len(regions)} separate regions, not one interval: "
+                     f"{_regions_text(regions)}. The gaps between them are not supported.")
+    if not regions:
+        notes.append("No nu is supported at the diagnostic level: no range of nu, E or D is given.")
+    if span["unsupported"]:
+        notes.append(f"The nu {_regions_text(span['unsupported'])} fit within the diagnostic level only with a FIT branch that "
+                     "was not followed: not evidence, and in no supported range.")
     return {"verdict": NU_NOT_RESOLVED if reasons else NU_RESOLVED, "reasons": reasons, "notes": notes,
             "competing": [{k: m[k] for k in ("nu", "E", "G", "D", "fit_rms_ln", "holdout_rms_ln", "boundary")} for m in competing],
-            "interval": {"level_fit_rms_ln": level, "nu": interval, "touches": touches,
-                         "E": [min(p["E"] for p in points if interval[0] - 1e-12 <= p["nu"] <= interval[1] + 1e-12),
-                               max(p["E"] for p in points if interval[0] - 1e-12 <= p["nu"] <= interval[1] + 1e-12)],
-                         "D": [min(p["D"] for p in points if interval[0] - 1e-12 <= p["nu"] <= interval[1] + 1e-12),
-                               max(p["D"] for p in points if interval[0] - 1e-12 <= p["nu"] <= interval[1] + 1e-12)],
-                         "meaning": "the nu of the grid whose FIT RMS stays within the tuning service's diagnostic level: "
-                                    "what the FIT frequencies do not tell apart at that level. Not a confidence interval."}}
+            "interval": span}
 
 
 def check_request(pset, plate: rre.Plate, observations: Sequence[rft.Observation], mode: str, nu: float, degree: int) -> None:
@@ -458,19 +553,32 @@ def presentation_of(block: Mapping) -> dict:
 
 def quantities(block: Mapping) -> list:
     """What is reported, and in which form: single values when nu is held or resolved; otherwise E, G and D as ranges
-    over the nu that the FIT records do not tell apart, and no single nu."""
+    over the nu that the FIT records do not tell apart, and no single nu. ``regions`` holds the range of each separate
+    region of nu, in one order for every quantity; ``range`` is their outer extrema (``extent`` says which it is) or None;
+    ``unsupported`` holds the ranges that rest on a FIT branch that was not followed."""
     best, resolved, plate = block["best"], block["nu_resolution"], block["plate"]
     density = plate["mass_g"] * 1.0e-3 / (plate["length_mm"] * plate["width_mm"] * plate["thickness_mm"] * 1.0e-9)
     rows = []
     if resolved["verdict"] == NU_NOT_RESOLVED:
         span = resolved["interval"]
-        rows += [{"quantity": "nu", "value": None, "range": span["nu"], "status": NU_NOT_RESOLVED,
-                  "note": "no unique value is reported; the range is what the FIT records do not tell apart at the "
-                          "diagnostic level"},
-                 {"quantity": "E", "unit": "MPa", "value": None, "range": span["E"], "status": NU_NOT_RESOLVED,
-                  "note": "the closed-form E over that range of nu"},
-                 {"quantity": "D", "unit": "N m", "value": None, "range": span["D"], "status": "RESEARCH ESTIMATE (RANGE)",
-                  "note": "D = E h^3 / (12 (1 - nu^2)) over that range of nu; the quantity the frequencies fix best"}]
+        count = len(span["regions"])
+        over = "that range of nu" if count == 1 else "each separate region of nu, in the same order"
+
+        def ranges(key: str) -> dict:
+            return {"value": None, "range": span[key], "extent": span["extent"], "regions": [r[key] for r in span["regions"]],
+                    "unsupported": [r[key] for r in span["unsupported"]]}
+
+        none = "no supported range: no sampled nu fits within the diagnostic level with every FIT branch followed"
+        rows += [{"quantity": "nu", **ranges("nu"), "status": NU_NOT_RESOLVED,
+                  "note": none if not count else "no unique value is reported; " + (
+                      "the range is" if count == 1 else f"the {count} separate regions are")
+                  + " what the FIT records do not tell apart at the diagnostic level"},
+                 {"quantity": "E", "unit": "MPa", **ranges("E"), "status": NU_NOT_RESOLVED,
+                  "note": none if not count else "the closed-form E over " + over},
+                 {"quantity": "D", "unit": "N m", **ranges("D"),
+                  "status": "RESEARCH ESTIMATE (RANGE)" if count else NU_NOT_RESOLVED,
+                  "note": none if not count else f"D = E h^3 / (12 (1 - nu^2)) over {over}; the quantity the frequencies fix "
+                                                 "best"}]
     else:
         held = resolved["verdict"] == NU_HELD
         rows += [{"quantity": "nu", "value": best["nu"], "range": None,
@@ -656,4 +764,4 @@ __all__ = ["ASSESSED", "ASSUMPTIONS", "NOT_ASSESSED", "changed_point", "sensitiv
            "NU_HELD", "NU_HIGH", "NU_LOW", "NU_MODES", "NU_NOT_RESOLVED", "NU_RESOLVED", "NU_STEP", "SCHEMA", "Sweep",
            "block_from_export", "check_request", "complete", "export_document", "flexural_rigidity", "identifiability",
            "isotropic_plate", "local_minima", "plate_problems", "point", "profile", "resolution", "run_estimation",
-           "shear"]
+           "shear", "supported_regions"]
