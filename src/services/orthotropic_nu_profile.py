@@ -29,6 +29,12 @@ or where a second tracking path (the other axis first) follows a FIT branch to a
 residual is computed and shown, but it is not evidence. Minima there are listed apart, a minimum at the edge of such a
 region is not a resolved minimum, and no interval or range crosses one.
 
+Regions (PMI-01C2). The nu12 that fit within a level need not form one interval. ``profile_regions`` lists every run of
+neighbouring evidence points (the admissible points of the profile and the refined admissible minima between them) apart;
+a point above the level, an inadmissible point or a failed one ends a region. The lowest and highest nu12 of several
+regions are outer extrema, not a supported interval. The profile is sampled at a finite grid: a region or a gap narrower
+than its spacing may be missed, so the regions are no proof that nu12 is identifiable over the whole range.
+
 Bounds. The constitutive (mathematical) bounds of this material class are E > 0, G12 > 0 and -1 < nu12 < 1 (the in-plane
 compliance is positive definite: 1 - nu12 nu21 = 1 - nu12^2 > 0 for E1 = E2; unlike the isotropic solid there is no
 upper bound 0.5, because G12 is independent). The grid covers a numerical range inside them. A material-specific prior
@@ -83,6 +89,7 @@ DISCRETIZATION_FACTOR = 10.0  # residuals not larger than this multiple of the R
 SENSITIVITY_STEP = 0.01  # the relative change of the length or the width for the numerical sensitivities
 REFINEMENT_RECENTRES = 12  # how often the bracket of a refined minimum may be centred on it again
 CROSSING_CHECKS = 3  # interior points between the inner profile point and an interval end that must stay inside
+CROSSING_XTOL = 1.0e-7  # the resolution of an interval end in nu12; points closer than this are one point
 CONFIDENCE = 0.95
 MINIMUM_FIT = 4  # three unknowns and one record to spare
 PARAMETERS = ("ln_E", "ln_G12", "nu12")
@@ -94,6 +101,15 @@ PATH_DISAGREES = "TRACKING_PATHS_DISAGREE"
 PATHS = ("ratio_first", "nu_first")  # the axis walked first from the reference point
 DIAGNOSTIC_KIND = "DIAGNOSTIC_RANGE_NOT_A_CONFIDENCE_INTERVAL"
 STATISTICAL_KIND = "CONDITIONAL_STATISTICAL_INTERVAL"
+# what lies beyond an end of a profile region
+END_OF_RANGE, ABOVE_LEVEL = "END_OF_THE_SEARCHED_RANGE", "ABOVE_THE_LEVEL"
+INADMISSIBLE_POINT, FAILED_POINT = "INADMISSIBLE", "FAILED"
+REGION_ENDS = (END_OF_RANGE, ABOVE_LEVEL, INADMISSIBLE_POINT, FAILED_POINT)
+ONE_REGION, SEPARATE_REGIONS = "ONE_REGION", "OUTER_EXTREMA_OF_SEPARATE_REGIONS"
+# whether the refits that verified an interval end were checked for admissibility (absent: saved before PMI-01C2)
+ADMISSIBILITY_CHECKED, ADMISSIBILITY_NOT_REPORTED = "CHECKED", "NOT_REPORTED_BY_THE_REFIT"
+SAMPLING_TEXT = ("Found from the grid nodes of nu12 and the refined admissible minima. A region or a gap narrower than the "
+                 "grid spacing may be missed: this is a finite sample, not a proof of what is identifiable.")
 
 ASSUMPTIONS = (
     "The plate is thin, flat and homogeneous (Kirchhoff): no transverse shear, no rotary inertia, constant thickness and "
@@ -565,8 +581,9 @@ def profile(field: Field, observations, thickness_mm: float, costs: np.ndarray) 
     step = float(field.ln_grid[1] - field.ln_grid[0])
     out = []
     for i, nu in enumerate(field.nu_grid):
-        row = np.where(valid[i], costs[i], np.inf)
-        j = int(np.argmin(row)) if np.isfinite(row).any() else int(np.argmin(costs[i]))
+        finite = np.where(np.isfinite(costs[i]), costs[i], np.inf)
+        row = np.where(valid[i], finite, np.inf)
+        j = int(np.argmin(row)) if np.isfinite(row).any() else int(np.argmin(finite))
         point = _refine_ratio(field, observations, thickness_mm, float(nu), float(field.ln_grid[j]), step)
         if not point["admissible"] and valid[i, j]:
             point = _node_point(field, observations, thickness_mm, i, j)
@@ -756,37 +773,112 @@ def _runs(points: Sequence[Mapping], keep) -> list:
     return runs
 
 
-def diagnostic_range(points: Sequence[Mapping], level: float) -> dict:
-    """The admissible nu12 of the profile whose refitted FIT RMS stays within ``level``. Inadmissible points are not
-    evidence either way: they are neither inside nor outside, and the range says where it meets them."""
-    inadmissible = _runs(points, lambda p: not p["admissible"])
-    within_index = [k for k, p in enumerate(points) if p["admissible"] and p["fit_rms_ln"] <= level]
-    out = {"kind": DIAGNOSTIC_KIND, "level_fit_rms_ln": level, "inadmissible_nu12": inadmissible,
+def _usable(point: Mapping) -> bool:
+    """Evidence: an admissible point with a finite FIT cost."""
+    return bool(point["admissible"]) and _finite(point["cost"]) and _finite(point["fit_rms_ln"])
+
+
+def _finite(value) -> bool:
+    return value is not None and math.isfinite(value)
+
+
+def _evidence(points: Sequence[Mapping], minima: Sequence[Mapping], key: str, level: float) -> list:
+    """[(point, numbers of the refined minima it stands for)] in the order of nu12: the profile points and the refined
+    admissible minima within the level. The profile is the lowest admissible fit at each nu12, so a minimum within the
+    level is evidence for its nu12, while a higher one says nothing against it (the grid point there may fit better) and
+    is not inserted. At one nu12 (``CROSSING_XTOL``) the better admissible solution stands; an inadmissible or failed
+    grid point there keeps the minimum apart from both neighbours."""
+    seq = [(p, ()) for p in sorted(points, key=lambda p: p["nu"])]
+    for number, m in enumerate(minima, start=1):
+        if not _usable(m) or not m[key] <= level:
+            continue
+        near = [k for k, (p, _n) in enumerate(seq) if abs(p["nu"] - m["nu"]) <= CROSSING_XTOL]
+        k = next((k for k in near if _usable(seq[k][0])), None)
+        if k is not None:
+            p, numbers = seq[k]
+            seq[k] = (m if m["cost"] <= p["cost"] else p, numbers + (number,))
+        elif near:
+            seq[near[0]:near[-1] + 1] = [seq[near[0]], (m, (number,)), seq[near[-1]]]
+        else:
+            seq.insert(sum(p["nu"] < m["nu"] for p, _n in seq), (m, (number,)))
+    return seq
+
+
+def profile_regions(points: Sequence[Mapping], minima: Sequence[Mapping], level: float, key: str = "fit_rms_ln") -> list:
+    """The separate regions of nu12 whose ``key`` ("fit_rms_ln" or "cost") stays within ``level``: every run of
+    neighbouring evidence points, with what lies beyond each end, the refined minima it holds and the extent of the other
+    quantities inside it. Regions are never merged. None without a profile."""
+    if not points:
+        return []
+    seq = _evidence(points, minima, key, level)
+    inside = [_usable(p) and p[key] <= level for p, _n in seq]
+
+    def beyond(k: int) -> str:
+        if not 0 <= k < len(seq):
+            return END_OF_RANGE
+        point = seq[k][0]
+        return INADMISSIBLE_POINT if not point["admissible"] else ABOVE_LEVEL if _usable(point) else FAILED_POINT
+
+    regions, start = [], None
+    for k in range(len(seq) + 1):
+        if k < len(seq) and inside[k]:
+            start = k if start is None else start
+        elif start is not None:
+            held = [p for p, _n in seq[start:k]]
+            region = {"nu12": [held[0]["nu"], held[-1]["nu"]], "ends": {"lower": beyond(start - 1), "upper": beyond(k)},
+                      "evidence_points": len(held), "minima": sorted(n for _p, numbers in seq[start:k] for n in numbers)}
+            for name in ("E", "G12", "D11", "D12", "D66", "H"):
+                region[name] = [min(p[name] for p in held), max(p[name] for p in held)]
+            regions.append(region)
+            start = None
+    return regions
+
+
+def regions_text(regions: Sequence[Mapping]) -> str:
+    words = {END_OF_RANGE: "end of the searched range", ABOVE_LEVEL: "above the level", INADMISSIBLE_POINT: "inadmissible",
+             FAILED_POINT: "failed"}
+    return "; ".join(f"[{r['nu12'][0]:.3f}, {r['nu12'][1]:.3f}] (below it: {words[r['ends']['lower']]}, above it: "
+                     f"{words[r['ends']['upper']]})" for r in regions)
+
+
+def diagnostic_range(points: Sequence[Mapping], level: float, minima: Sequence[Mapping] = ()) -> dict:
+    """The admissible nu12 of the profile (with its refined admissible minima) whose refitted FIT RMS stays within
+    ``level``, as separate ``regions``. ``nu12`` and the other quantities at the top are the outer extrema over all
+    regions: a supported interval only when ``extent`` is ONE_REGION. Inadmissible points are not evidence either way:
+    they are neither inside nor outside, and the regions say where they meet them."""
+    regions = profile_regions(points, minima, level)
+    out = {"kind": DIAGNOSTIC_KIND, "level_fit_rms_ln": level, "sampling": SAMPLING_TEXT,
+           "inadmissible_nu12": _runs(points, lambda p: not p["admissible"]), "regions": regions,
            "meaning": ("the admissible nu12 of the profile whose refitted FIT RMS stays within the tuning service's "
                        "diagnostic level: what the FIT frequencies do not tell apart at that level. A diagnostic range, "
                        "NOT a confidence interval.")}
-    if not within_index:
-        out.update(nu12=None, touches=[], meets_inadmissible=False, contiguous=None)
+    if not regions:
+        out.update(nu12=None, extent=None, touches=[], meets_inadmissible=False, contiguous=None)
         return out
-    within = [points[k] for k in within_index]
-    nus = [p["nu"] for p in within]
-    touches = [name for name, k in (("lower", 0), ("upper", len(points) - 1)) if k in within_index]
-    meets = any(0 <= k + d < len(points) and not points[k + d]["admissible"] for k in within_index for d in (-1, 1))
-    out.update(nu12=[min(nus), max(nus)], touches=touches, meets_inadmissible=meets,
-               contiguous=within_index[-1] - within_index[0] + 1 == len(within_index))
+    out.update(nu12=[regions[0]["nu12"][0], regions[-1]["nu12"][1]],
+               extent=ONE_REGION if len(regions) == 1 else SEPARATE_REGIONS,
+               touches=[side for side, region in (("lower", regions[0]), ("upper", regions[-1]))
+                        if region["ends"][side] == END_OF_RANGE],
+               meets_inadmissible=any(INADMISSIBLE_POINT in r["ends"].values() for r in regions),
+               contiguous=len(regions) == 1)
     for key in ("E", "G12", "D11", "D12", "D66", "H"):
-        out[key] = [min(p[key] for p in within), max(p[key] for p in within)]
+        out[key] = [min(r[key][0] for r in regions), max(r[key][1] for r in regions)]
     return out
 
 
 def resolution(minima: Sequence[Mapping], rejected: Sequence[Mapping], points: Sequence[Mapping], ident: Mapping,
                convergence: Mapping) -> dict:
     """Whether a unique nu12 may be reported, from the FIT records alone and with existing levels only."""
+    if not minima and not rejected:
+        return {"verdict": NU_NOT_RESOLVED, "reasons": ["The profile holds no minimum: there is nothing to report."],
+                "notes": [], "competing": [], "inadmissible_within_level": [],
+                "diagnostic_range": diagnostic_range(points, rft.MISFIT_RMS)}
     best = minima[0] if minima else rejected[0]
     level = max(rft.MISFIT_RMS, best["fit_rms_ln"])
     competing = [m for m in minima[1:] if m["fit_rms_ln"] <= level]
     hidden = [m for m in rejected if m["fit_rms_ln"] <= level]
-    span = diagnostic_range(points, level)
+    span = diagnostic_range(points, level, minima)
+    regions = span["regions"]
     reasons = []
     if not best["admissible"]:
         reasons.append("No admissible minimum: every minimum lies where a FIT branch is not followed or the tracking paths "
@@ -821,7 +913,9 @@ def resolution(minima: Sequence[Mapping], rejected: Sequence[Mapping], points: S
                        + "; ".join(f"nu12 = {m['nu']:.3f}, G12/E = {m['ratio']:.4g}" for m in hidden)
                        + "): there the correspondence is not established, so the data neither support nor exclude them.")
     if len(span["touches"]) == 2:
-        reasons.append(f"At the diagnostic level ({level:.1%} FIT RMS) the FIT records fit over the WHOLE range of nu12.")
+        reasons.append(f"At the diagnostic level ({level:.1%} FIT RMS) the FIT records fit " + (
+            "over the WHOLE range of nu12: every searched node lies within it." if len(regions) == 1 else
+            f"at both ends of the searched range of nu12, but only in {len(regions)} separate regions, not between them."))
     if best["lost_fit_records"]:
         reasons.append("FIT record(s) " + ", ".join(map(str, best["lost_fit_records"])) + " are compared with a branch that "
                        "was not followed from the reference point.")
@@ -830,8 +924,9 @@ def resolution(minima: Sequence[Mapping], rejected: Sequence[Mapping], points: S
     notes = []
     if len(span["touches"]) == 1:
         notes.append(f"At the diagnostic level the FIT records do not exclude the {span['touches'][0]} end of the range.")
-    if span.get("nu12") is not None and not span.get("contiguous", True):
-        notes.append("The nu12 within the diagnostic level do not form one interval: other basins fit nearly as well.")
+    if len(regions) > 1:
+        notes.append(f"The nu12 within the diagnostic level form {len(regions)} separate regions, not one interval: "
+                     + regions_text(regions) + ". The gaps between them are not supported.")
     if span.get("meets_inadmissible"):
         notes.append("The diagnostic range meets an inadmissible region of the profile: there it is bounded by the "
                      "branch tracking, not by the data.")
@@ -857,78 +952,112 @@ def _summary(point: Mapping) -> dict:
 # ---------------------------------------------------------------------------------------------- statistics
 
 
-def _interval(points: Sequence[Mapping], limit: float, refit=None, best: Optional[Mapping] = None) -> dict:
+class _NotEvidence(Exception):
+    """A refit inside a crossing bracket that is inadmissible or failed."""
+
+
+def _interval(points: Sequence[Mapping], limit: float, refit=None, best: Optional[Mapping] = None,
+              minima: Sequence[Mapping] = ()) -> dict:
     """The nu12 where the refitted profile cost stays at or below ``limit``: the connected set of admissible points
-    around the refined best point (added to the grid points, so an interval narrower than the grid spacing around an
-    off-grid minimum is found). Each end is found between the last point inside and the first point outside by a root
-    search on the refitted profile (``refit(nu, ln_ratio_hint)``: the cost with E and G12 refitted at that nu) and
-    verified: the inner point is inside, the outer point outside, and ``CROSSING_CHECKS`` points between the inner point
-    and the end stay inside. Without ``refit`` the ends are interpolated and not verified. An end at an end of the range
-    is ``open``; an end where the next point is inadmissible is ``stopped_at_inadmissible``: neither is a crossing."""
-    seq = [dict(p) for p in points]
-    if best is not None and all(abs(p["nu"] - best["nu"]) > 1.0e-9 for p in points):
-        seq.append({**best, "refined_minimum": True})
-    seq.sort(key=lambda p: p["nu"])
-    nus = np.array([p["nu"] for p in seq])
-    cost = np.array([p["cost"] for p in seq])
-    usable = np.array([bool(p["admissible"]) for p in seq])
-    inside = (cost <= limit) & usable
-    k = (int(np.argmin(np.abs(nus - best["nu"]))) if best is not None
-         else int(np.argmin(np.where(usable, cost, np.inf))))
+    around the refined best point (added to the grid points with the other refined ``minima``, so an interval narrower than
+    the grid spacing around an off-grid minimum is found). Each end is found between the last point inside and the first
+    point outside by a root search on the refitted profile and verified: the inner point is inside, the outer point
+    outside, and ``CROSSING_CHECKS`` points between the inner point and the end stay inside.
+
+    ``refit(nu, ln_ratio_hint)``: the point with E and G12 refitted at that nu (its cost and whether it is admissible), or
+    its cost alone, which is then recorded as admissibility not reported. A refit in the bracket that is inadmissible or
+    failed is no evidence: the end stays at the last point inside and is not verified. Without ``refit`` the ends are
+    interpolated and not verified. An end at an end of the range is ``open``; an end where an inadmissible point is met is
+    ``stopped_at_inadmissible``: neither is a crossing."""
     empty = {"nu12": None, "open": [], "stopped_at_inadmissible": [], "crossings": [], "verified": False,
              "other_regions_within": False, "limit_cost": limit}
-    if not inside[k]:
+    added = [] if best is None else [best]
+    added += [m for m in minima if best is None or (m["nu"], m["ln_ratio"]) != (best["nu"], best["ln_ratio"])]
+    entries = _evidence(points, added, "cost", limit) if points else []
+    seq = [p for p, _numbers in entries]
+    nus = [float(p["nu"]) for p in seq]
+    cost = [float(p["cost"]) if _finite(p["cost"]) else math.inf for p in seq]
+    inside = [_usable(p) and p["cost"] <= limit for p in seq]
+    if best is not None:
+        k = next((k for k, (_p, numbers) in enumerate(entries) if 1 in numbers), None)
+    else:
+        k = min((k for k in range(len(seq)) if inside[k]), key=lambda k: cost[k], default=None)
+    if k is None:
         return empty
     lo = hi = k
     while lo > 0 and inside[lo - 1]:
         lo -= 1
     while hi < len(nus) - 1 and inside[hi + 1]:
         hi += 1
+    reported = []
 
     def cross(a: int, b: int, side: str) -> tuple:
-        na, nb = float(nus[a]), float(nus[b])
+        na, nb = nus[a], nus[b]
         la, lb = float(seq[a]["ln_ratio"]), float(seq[b]["ln_ratio"])
         record = {"side": side, "bracket": [na, nb]}
         if refit is None:
             end = na if cost[b] == cost[a] else na + (limit - cost[a]) * (nb - na) / (cost[b] - cost[a])
             record.update(method="linear interpolation of the grid profile", verified=False,
                           why="no refit was available")
-            return float(end), record
+            return float(end), record, False
 
         def g(nu: float) -> float:
-            return refit(float(nu), la + (nu - na) / (nb - na) * (lb - la)) - limit
+            try:
+                found = refit(float(nu), la + (nu - na) / (nb - na) * (lb - la))
+            except (rft.TuningRefused, prf.PlateForwardRefusal, np.linalg.LinAlgError) as error:
+                raise _NotEvidence(FAILED_POINT, float(nu), str(error)) from None
+            reported.append(isinstance(found, Mapping))
+            value = found["cost"] if reported[-1] else found
+            if reported[-1] and not found["admissible"]:
+                raise _NotEvidence(INADMISSIBLE_POINT, float(nu), ", ".join(found.get("inadmissible_because") or ()))
+            if not _finite(value):
+                raise _NotEvidence(FAILED_POINT, float(nu), "the refit has no finite cost")
+            return float(value) - limit
 
-        ga, gb = g(na), g(nb)
-        record.update(method="root of the refitted profile", g_inside=ga, g_outside=gb)
-        if not (ga <= 0.0 < gb):
-            end = na if cost[b] == cost[a] else na + (limit - cost[a]) * (nb - na) / (cost[b] - cost[a])
-            record.update(verified=False, why=("the refitted profile does not change sign between the inner and the "
-                                               "outer point; the end is interpolated"))
-            return float(end), record
-        end = float(brentq(g, na, nb, xtol=1.0e-7))
-        checks = [g(na + (end - na) * q / (CROSSING_CHECKS + 1)) for q in range(1, CROSSING_CHECKS + 1)]
+        record["method"] = "root of the refitted profile"
+        try:
+            ga, gb = g(na), g(nb)
+            record.update(g_inside=ga, g_outside=gb)
+            if not (ga <= 0.0 < gb):
+                end = na if cost[b] == cost[a] else na + (limit - cost[a]) * (nb - na) / (cost[b] - cost[a])
+                record.update(verified=False, why=("the refitted profile does not change sign between the inner and the "
+                                                   "outer point; the end is interpolated"))
+                return float(end), record, False
+            end = float(brentq(g, na, nb, xtol=CROSSING_XTOL))
+            checks = [g(na + (end - na) * q / (CROSSING_CHECKS + 1)) for q in range(1, CROSSING_CHECKS + 1)]
+            record["g_end"] = g(end)
+        except _NotEvidence as problem:
+            kind, nu, why = problem.args
+            record.update(verified=False, not_evidence={"kind": kind, "nu12": nu}, why=(
+                f"the refit at nu12 = {nu:.6f} inside the bracket is {'inadmissible' if kind == INADMISSIBLE_POINT else 'failed'}"
+                + (f" ({why})" if why else "") + "; the end stays at the last point inside"))
+            return na, record, kind == INADMISSIBLE_POINT
         verified = all(value <= 0.0 for value in checks)
-        record.update(g_end=g(end), interior=checks, verified=verified,
+        record.update(interior=checks, verified=verified,
                       why="" if verified else "the refitted profile leaves the interval between the inner point and the end")
-        return end, record
+        return end, record, False
 
     crossings, opened, stopped = [], [], []
     ends = []
     for side, edge, outer in (("lower", lo, lo - 1), ("upper", hi, hi + 1)):
         if outer < 0 or outer >= len(nus):
-            ends.append(float(nus[edge]))
+            ends.append(nus[edge])
             opened.append(side)
-        elif not usable[outer]:
-            ends.append(float(nus[edge]))
+        elif not _usable(seq[outer]):  # inadmissible or failed: the data do not end the interval here
+            ends.append(nus[edge])
             stopped.append(side)
         else:
-            end, record = cross(edge, outer, side)
+            end, record, met = cross(edge, outer, side)
             ends.append(end)
             crossings.append(record)
-    others = bool(np.any(inside[:lo]) or np.any(inside[hi + 1:]))
+            if met:
+                stopped.append(side)
+    others = any(inside[:lo]) or any(inside[hi + 1:])
     return {"nu12": ends, "open": opened, "stopped_at_inadmissible": stopped, "crossings": crossings,
             "verified": bool(crossings) and all(c["verified"] for c in crossings) and not opened and not stopped,
             "other_regions_within": others, "limit_cost": limit,
+            "crossing_admissibility": (ADMISSIBILITY_CHECKED if reported and all(reported)
+                                       else ADMISSIBILITY_NOT_REPORTED),
             "contains_refined_minimum": bool(best is not None and ends[0] <= best["nu"] <= ends[1])}
 
 
@@ -943,21 +1072,23 @@ def _limits(best_cost: float, fit_count: int, sd: Optional[float]) -> dict:
 
 
 def interval_evidence(points: Sequence[Mapping], best: Mapping, fit_count: int, frequency_sd_ln: Optional[float],
-                      refit=None) -> dict:
+                      refit=None, minima: Sequence[Mapping] = ()) -> dict:
     """The profile-likelihood intervals (the solved part of the statistics): with a declared SD, {nu: cost <= cost_min +
     sd^2 chi2_1(95 %)}; from the residual SD, {nu: cost <= cost_min (1 + F(1, dof)(95 %) / dof)}."""
     out = {"declared_sd": None, "residual_sd": None}
     for kind, limit in _limits(best["cost"], fit_count, frequency_sd_ln).items():
-        out[kind] = _interval(points, limit, refit, best)
+        out[kind] = _interval(points, limit, refit, best, minima)
     return out
 
 
 def judge_statistics(evidence: Mapping, best: Mapping, ident: Mapping, verdict: str, fit_count: int,
-                     frequency_sd_ln: Optional[float], discretization: Optional[float] = None) -> dict:
+                     frequency_sd_ln: Optional[float], discretization: Optional[float] = None,
+                     points: Sequence[Mapping] = (), minima: Sequence[Mapping] = ()) -> dict:
     """Statistical statements from the saved intervals, kept apart from the diagnostic range. Every interval is marked
     justified only when nu12 is resolved, the minimum is interior, both ends are verified crossings inside the range
     and inside the admissible region, no other region lies within the level, and (declared SD) the residuals agree
-    with the declared SD; (residual SD) there are 3 or more degrees of freedom and the residuals are larger than the
+    with the declared SD (``points`` and ``minima``: the other regions are looked for again, with the refined minima, also
+    for a saved interval); (residual SD) there are 3 or more degrees of freedom and the residuals are larger than the
     Ritz discretization (numerical policy ``DISCRETIZATION_FACTOR``)."""
     dof = fit_count - 3
     out = {"kind": STATISTICAL_KIND, "confidence": CONFIDENCE, "dof": dof, "statement": STATISTICS_TEXT,
@@ -991,13 +1122,15 @@ def judge_statistics(evidence: Mapping, best: Mapping, ident: Mapping, verdict: 
         if interval["open"]:
             why.append("the interval reaches an end of the numerical range (" + ", ".join(interval["open"]) + ")")
         if interval["stopped_at_inadmissible"]:
-            why.append("the interval reaches an inadmissible region (" + ", ".join(interval["stopped_at_inadmissible"])
-                       + "): its end there is set by the branch tracking, not by the data")
+            why.append("the interval reaches an inadmissible region or a failed point ("
+                       + ", ".join(interval["stopped_at_inadmissible"]) + "): its end there is not set by the data")
         unverified = [c["side"] for c in interval["crossings"] if not c["verified"]]
         if unverified:
             why.append("an interval end is not a verified crossing of the refitted profile (" + ", ".join(unverified) + ")")
-        if interval.get("other_regions_within"):
-            why.append("other regions of nu12 lie within the same level")
+        regions = profile_regions(points, minima, interval["limit_cost"], "cost")
+        if interval.get("other_regions_within") or len(regions) > 1:
+            why.append("other regions of nu12 lie within the same level"
+                       + (": " + regions_text(regions) if len(regions) > 1 else ""))
         return why
 
     if frequency_sd_ln is not None and evidence.get("declared_sd") is not None:
@@ -1035,10 +1168,11 @@ def judge_statistics(evidence: Mapping, best: Mapping, ident: Mapping, verdict: 
 
 
 def statistics(points: Sequence[Mapping], best: Mapping, ident: Mapping, verdict: str, fit_count: int,
-               frequency_sd_ln: Optional[float], refit=None, discretization: Optional[float] = None) -> dict:
+               frequency_sd_ln: Optional[float], refit=None, discretization: Optional[float] = None,
+               minima: Sequence[Mapping] = ()) -> dict:
     """``interval_evidence`` and ``judge_statistics`` in one call."""
-    evidence = interval_evidence(points, best, fit_count, frequency_sd_ln, refit)
-    return judge_statistics(evidence, best, ident, verdict, fit_count, frequency_sd_ln, discretization)
+    evidence = interval_evidence(points, best, fit_count, frequency_sd_ln, refit, minima)
+    return judge_statistics(evidence, best, ident, verdict, fit_count, frequency_sd_ln, discretization, points, minima)
 
 
 # ---------------------------------------------------------------------------------------------- input sensitivity
@@ -1309,11 +1443,12 @@ def prior_comparison(prior, minima: Sequence[Mapping], span: Mapping, best: Mapp
     if prior is None:
         return None
     low, high, source = float(prior[0]), float(prior[1]), str(prior[2])
-    rng = span.get("nu12")
+    regions = span.get("regions") or []
     return {"nu12": [low, high], "source": source, "kind": "MATERIAL_SPECIFIC_PRIOR_NOT_USED_IN_THE_ESTIMATE",
             "best_inside": low <= best["nu"] <= high,
             "minima_inside": [m["nu"] for m in minima if low <= m["nu"] <= high],
-            "diagnostic_range_overlaps": None if rng is None else bool(rng[0] <= high and rng[1] >= low),
+            "diagnostic_range_overlaps": (any(r["nu12"][0] <= high and r["nu12"][1] >= low for r in regions)
+                                          if regions else None),
             "statement": ("A declared prior is compared with the result only. It did not limit the profile, choose a "
                           "minimum or change the verdict; the mathematical bounds are -1 < nu12 < 1.")}
 
@@ -1454,7 +1589,7 @@ def complete(block: Mapping) -> dict:
     resolved = resolution(minima, rejected, points, ident, converged)
     changes = list((converged.get("relative_frequency_change") or {}).values())
     stats = judge_statistics(out["interval_evidence"], best, ident, resolved["verdict"], fit_count,
-                             request["frequency_sd_ln"], max(map(abs, changes)) if changes else None)
+                             request["frequency_sd_ln"], max(map(abs, changes)) if changes else None, points, minima)
     rows = frequency_rows(observations, best)
     constants = ({"E1 = E2": best["E"], "G12": best["G12"], "nu12": best["nu"]} if resolved["verdict"] == NU_RESOLVED
                  else None)
@@ -1520,6 +1655,8 @@ def run_profile(request: ProfileRequest, cancel=None, progress=None) -> Optional
             field.solves = other.solves
             del other
         costs = cost_grid(field, observations, plate.thickness_mm)
+        if not np.isfinite(costs).any():
+            raise rre.EstimationRefused(rre.MODEL_REFUSED, "No grid node has a finite FIT residual: there is no profile.")
         points = profile(field, observations, plate.thickness_mm, costs)
         minima, rejected = local_minima(field, observations, plate.thickness_mm, costs)
         best = (minima or rejected)[0]
@@ -1529,10 +1666,11 @@ def run_profile(request: ProfileRequest, cancel=None, progress=None) -> Optional
         facts = convergence_facts(field, plate, observations, best, best_state, best_solution, request)
         ln_step = float(field.ln_grid[1] - field.ln_grid[0])
 
-        def refit(nu: float, ln_hint: float) -> float:
-            return _refine_ratio(field, observations, plate.thickness_mm, nu, ln_hint, ln_step)["cost"]
+        def refit(nu: float, ln_hint: float) -> dict:
+            return _refine_ratio(field, observations, plate.thickness_mm, nu, ln_hint, ln_step)
 
-        intervals = interval_evidence(points, _slim(best), len(fit_ranks), request.frequency_sd_ln, refit)
+        intervals = interval_evidence(points, _slim(best), len(fit_ranks), request.frequency_sd_ln, refit,
+                                      [_slim(m) for m in minima])
         rows = input_sensitivity(field, plate, observations, best, best_state, best_solution, request)
         checks = mode_checks(field, observations, best, best_state, best_solution)
         cross = tuning_cross_check(plate, observations, best, best_state, best_solution, request.degree)
@@ -1648,7 +1786,7 @@ def _check_point(point, keys, observations, thickness: float, search: Mapping, w
               f"{what}: the refinement record is damaged")
 
 
-def _check_interval(interval, limit: float, best: Mapping, search: Mapping, what: str) -> None:
+def _check_interval(interval, limit: float, best: Mapping, search: Mapping, points: Sequence[Mapping], what: str) -> None:
     _need(isinstance(interval, dict), f"{what} is not a record")
     for key in ("nu12", "open", "stopped_at_inadmissible", "crossings", "verified", "other_regions_within", "limit_cost"):
         _need(key in interval, f"{what}: {key} missing")
@@ -1661,9 +1799,18 @@ def _check_interval(interval, limit: float, best: Mapping, search: Mapping, what
           f"{what}: it does not contain the best nu12")
     s_low, s_high = search["nu12"]["searched"]
     _need(s_low - 1.0e-9 <= low and high <= s_high + 1.0e-9, f"{what}: it leaves the searched range")
+    for p in points:  # the interval is one region: every profile point between its ends is evidence within the level
+        if low + CROSSING_XTOL < p["nu"] < high - CROSSING_XTOL and abs(p["nu"] - best["nu"]) > CROSSING_XTOL:
+            _need(p["admissible"] and p["cost"] <= limit, f"{what}: it crosses the profile point at nu12 = {p['nu']:.4f}, "
+                  "which is inadmissible or above the level")
+    _need(interval.get("crossing_admissibility", ADMISSIBILITY_CHECKED) in (ADMISSIBILITY_CHECKED,
+                                                                           ADMISSIBILITY_NOT_REPORTED),
+          f"{what}: unknown admissibility record")
     for crossing in interval["crossings"]:
         _need(isinstance(crossing, dict) and crossing.get("side") in ("lower", "upper")
               and isinstance(crossing.get("verified"), bool), f"{what}: a crossing is damaged")
+        _need("not_evidence" not in crossing or not crossing["verified"],
+              f"{what}: a crossing is verified through a refit that is no evidence")
         a, b = crossing["bracket"]
         end = low if crossing["side"] == "lower" else high
         _need(min(a, b) - 1.0e-12 <= end <= max(a, b) + 1.0e-12, f"{what}: an end lies outside its bracket")
@@ -1765,7 +1912,7 @@ def block_from_export(document: Mapping) -> dict:
         for kind in ("declared_sd", "residual_sd"):
             _need((intervals[kind] is None) == (kind not in limits), f"the {kind} interval does not match the request")
             if intervals[kind] is not None:
-                _check_interval(intervals[kind], limits[kind], best, search, f"the {kind} interval")
+                _check_interval(intervals[kind], limits[kind], best, search, points, f"the {kind} interval")
         rows = block["sensitivity_rows"]
         _need(isinstance(rows, list) and [r.get("input") for r in rows] == ["thickness", "mass", "length", "width"],
               "the sensitivity rows are damaged")
@@ -1801,5 +1948,5 @@ __all__ = ["ASSUMPTIONS", "DERIVED_KEYS", "DIAGNOSTIC_KIND", "EVIDENCE_KEYS", "E
            "LOST_BRANCH", "MATHEMATICAL_BOUNDS", "NU_NOT_RESOLVED", "NU_RESOLVED", "PATHS", "PATH_DISAGREES",
            "PROVISIONAL", "ProfileRequest", "SCHEMA", "STATISTICAL_KIND", "bending", "block_from_export", "check_request",
            "complete", "diagnostic_range", "evaluate", "export_document", "grids", "identifiability", "interval_evidence",
-           "judge_statistics", "local_minima", "profile", "request_problems", "resolution", "run_profile",
-           "search_record", "statistics"]
+           "judge_statistics", "local_minima", "profile", "profile_regions", "regions_text", "request_problems",
+           "resolution", "run_profile", "search_record", "statistics"]

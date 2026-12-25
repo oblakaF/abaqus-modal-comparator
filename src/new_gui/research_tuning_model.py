@@ -4019,6 +4019,18 @@ def _span(values, form: str) -> str:
     return "—" if not values else f"{form.format(values[0])} to {form.format(values[1])}"
 
 
+def _region_spans(rng: dict, key: str, form: str) -> str:
+    """The extent of a quantity in every separate region of the diagnostic range; never one span over the gaps."""
+    return " or ".join(form.format(r[key][0]) if r[key][0] == r[key][1] else _span(r[key], form)
+                       for r in rng.get("regions") or []) or "—"
+
+
+NU_REGION_END_TEXT = {onp.END_OF_RANGE: "end of the searched range", onp.ABOVE_LEVEL: "above the level",
+                      onp.INADMISSIBLE_POINT: "inadmissible (not evidence)", onp.FAILED_POINT: "failed (not evidence)"}
+NU_EARLIER_CROSSINGS = ("saved before the admissibility of the refits at the interval ends was checked: it is not known for "
+                        "this interval")
+
+
 def _justified_interval(block: dict) -> Optional[tuple]:
     """(low, high, method) of the first statistically justified nu12 interval, or None."""
     stats = block.get("statistics") or {}
@@ -4040,7 +4052,7 @@ def nu_quantity_rows(block: dict) -> tuple:
     bending_kind = "ESTIMATED (conditional)" if released else "DIAGNOSTIC ONLY"
     rows = []
     for name, key in (("D11 = D22", "D11"), ("D12", "D12"), ("D66", "D66"), ("H = D12 + 2 D66", "H")):
-        rows.append((f"{name} (N m)", f"{stiffness[key]:.5g}", bending_kind, _span(rng.get(key), "{:.5g}"), "—"))
+        rows.append((f"{name} (N m)", f"{stiffness[key]:.5g}", bending_kind, _region_spans(rng, key, "{:.5g}"), "—"))
     interval = _justified_interval(block)
     for name, key, form in (("E1 = E2 (MPa)", "E", "{:.0f}"), ("G12 (MPa)", "G12", "{:.0f}"), ("nu12", "nu12", "{:.4f}")):
         value = None if constants is None else constants["E1 = E2" if key == "E" else key]
@@ -4052,19 +4064,23 @@ def nu_quantity_rows(block: dict) -> tuple:
         if key == "nu12":
             stat = (f"{interval[0]:.4f} to {interval[1]:.4f}" if interval and value is not None
                     else "not given: not statistically justified")
-        rows.append((name, shown, kind, _span(rng.get(key), form), stat))
+        rows.append((name, shown, kind, _region_spans(rng, key, form), stat))
     return tuple(rows)
 
 
 def nu_tiles(block: dict) -> tuple:
     """((caption, value, category, state), ...): the quantities as the quantity table gives them, then the residuals."""
     tiles = []
+    count = len((block["nu_resolution"].get("diagnostic_range") or {}).get("regions") or [])
     for name, value, kind, span, _stat in nu_quantity_rows(block):
         resolved = value != "NOT RESOLVED"
-        tiles.append((name, value if resolved else f"range {span}", kind if resolved else "NOT RESOLVED, range shown",
+        shown = f"range {span}" if count < 2 else f"range in {count} separate regions"
+        tiles.append((name, value if resolved else shown, kind if resolved else "NOT RESOLVED, range shown",
                       PLAIN if resolved and "DIAGNOSTIC" not in kind else WARN))
     quality = block["fit_quality"]
-    tiles.append(("FIT residual RMS", _rms(quality["fit_rms_ln"]), "ln f, at the best admissible point",
+    tiles.append(("FIT residual RMS", _rms(quality["fit_rms_ln"]),
+                  "ln f, at the best admissible point" if block["best"]["admissible"] else
+                  "ln f, at an inadmissible point: not evidence",
                   WARN if quality["fit_rms_ln"] > rft.MISFIT_RMS else PLAIN))
     if quality.get("holdout_rms_ln") is not None:
         tiles.append(("HOLDOUT residual RMS", _rms(quality["holdout_rms_ln"]), "ln f, not fitted",
@@ -4125,11 +4141,22 @@ def nu_interval_rows(block: dict) -> tuple:
     rows = []
     rng = block["nu_resolution"].get("diagnostic_range")
     if rng:
-        rows.append(("DIAGNOSTIC RANGE, not a confidence interval",
-                     f"admissible profile points within {rng['level_fit_rms_ln']:.1%} FIT RMS",
-                     _span(rng.get("nu12"), "{:.4f}"),
-                     ("meets an inadmissible region; " if rng.get("meets_inadmissible") else "")
-                     + ("contiguous" if rng.get("contiguous") else "NOT contiguous")))
+        regions = rng.get("regions") or []
+        method = f"admissible profile points and refined minima within {rng['level_fit_rms_ln']:.1%} FIT RMS"
+        if len(regions) > 1:
+            rows.append(("DIAGNOSTIC RANGE, not a confidence interval", method, f"{len(regions)} separate regions",
+                         f"NOT one interval; the outer extrema {_span(rng['nu12'], '{:.4f}')} are not a supported range: "
+                         "the gaps are not supported"))
+        for number, r in enumerate(regions, start=1):
+            title = (f"DIAGNOSTIC REGION {number} of {len(regions)}, not a confidence interval" if len(regions) > 1 else
+                     "DIAGNOSTIC RANGE, not a confidence interval")
+            rows.append((title, method, _region_spans({"regions": [r]}, "nu12", "{:.4f}"),
+                         ("" if len(regions) > 1 else "one region at the grid spacing; ")
+                         + f"below it: {NU_REGION_END_TEXT[r['ends']['lower']]}; above it: "
+                         + NU_REGION_END_TEXT[r["ends"]["upper"]]))
+        if not regions:
+            rows.append(("DIAGNOSTIC RANGE, not a confidence interval", method, "none", "no admissible point fits within the "
+                         "level"))
     stats = block.get("statistics") or {}
     for key, caption in (("declared_sd", "with the declared SD"), ("residual_sd", "with the SD of the FIT residuals")):
         item = stats.get(key)
@@ -4140,7 +4167,8 @@ def nu_interval_rows(block: dict) -> tuple:
         nu12 = (item.get("interval") or {}).get("nu12")
         if item.get("justified") and nu12:
             rows.append((title, item["method"], _span(nu12, "{:.4f}"),
-                         f"justified; {stats.get('confidence', 0.95):.0%}, conditional on the model and the correspondence"))
+                         f"justified; {stats.get('confidence', 0.95):.0%}, conditional on the model and the correspondence"
+                         + ("" if "crossing_admissibility" in item["interval"] else "; " + NU_EARLIER_CROSSINGS)))
         else:
             rows.append((title, item["method"], "not given",
                          "NOT JUSTIFIED: " + "; ".join(item.get("not_justified_because") or ["no interval"])))
@@ -4209,7 +4237,8 @@ def nu_statement_rows(block: dict) -> tuple:
     rows = [("Presentation", block["presentation"]["kind"]), ("nu12", resolution["verdict"])]
     rows += [("Why nu12 is not resolved", reason) for reason in resolution.get("reasons") or []]
     rows += [("Note", note) for note in resolution.get("notes") or []]
-    rows += [("Spectral fit", block["fit_quality"]["statement"]), ("Correspondence", block["correspondence"]["statement"]),
+    rows += [("Sampling", (resolution.get("diagnostic_range") or {}).get("sampling") or "—"),
+             ("Spectral fit", block["fit_quality"]["statement"]), ("Correspondence", block["correspondence"]["statement"]),
              ("Statistics", block["statistics"]["statement"]), ("Physical validity", block["validity"])]
     rows += [("Assumption", text) for text in block["assumptions"]]
     return tuple(rows)
@@ -4226,7 +4255,8 @@ def nu_counts_text(block: dict) -> str:
 
 def nu_profile_plot(block: dict, width: int = 900, height: int = 340, scale: float = 1.0) -> Optional[bytes]:
     """FIT and HOLDOUT residual RMS over nu12 at the admissible profile points; inadmissible stretches are shaded and
-    break the line; admissible minima are numbered, rejected ones crossed. A drawing of the saved profile."""
+    break the line; the separate regions within the diagnostic level are bars on the axis; admissible minima are numbered,
+    rejected ones crossed. A drawing of the saved profile."""
     points = block["profile"]
     if len(points) < 2:
         return None
@@ -4255,6 +4285,10 @@ def nu_profile_plot(block: dict, width: int = 900, height: int = 340, scale: flo
                       ha="center", fontsize=9, color="#3e4c59")
     for m in block.get("inadmissible_minima") or []:
         axis.plot([m["nu"]], [100.0 * m["fit_rms_ln"]], marker="x", markersize=8, color="#7b8794", linestyle="none")
+    for number, region in enumerate((block["nu_resolution"].get("diagnostic_range") or {}).get("regions") or []):
+        low, high = region["nu12"]  # one bar per region, on the axis: a gap between regions stays open
+        axis.plot([low, high], [0.0, 0.0], color="#0f766e", linewidth=6.0, solid_capstyle="butt", clip_on=False, zorder=4,
+                  marker="|", markersize=10, label=None if number else "within the diagnostic level, by region")
     axis.set_xlabel("nu12 (the whole searched range)", fontsize=10, color="#52606d")
     axis.set_ylabel("Residual RMS, % (ln f)", fontsize=10, color="#52606d")
     axis.set_title("Profile over nu12 (minima numbered, rejected ones crossed)", fontsize=11, loc="left",
