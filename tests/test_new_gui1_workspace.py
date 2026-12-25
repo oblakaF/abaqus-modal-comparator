@@ -99,7 +99,8 @@ class ArbitraryPlateTests(_Files):
         self.assertEqual(workspace.experimental.path, self.unv.resolve())
         for kind in ws.KINDS:
             self.assertEqual(workspace.choice(kind).status, "File chosen; content not checked")
-        self.assertEqual(workspace.fe.file_type, "Abaqus output database (.odb) — not viewable in this interface")
+        self.assertEqual(workspace.fe.file_type,
+                         "Abaqus output database (.odb) — its modal results are extracted on your command")  # RC6
         self.assertEqual(workspace.experimental.file_type, "Universal file (.unv)")
         self.assertEqual(workspace.analysis, ws.ANALYSIS_NOT_RUN)
 
@@ -333,27 +334,97 @@ class SeparationTests(unittest.TestCase):
                        # PLATE-ONLY-R1: the research plate study service (no fit, no FE solve)
                        "services.plate_study",
                        # PRIORITY-5A: the archived research results reader (no computation, no solver)
-                       "services.research_results_reader"}
+                       "services.research_results_reader",
+                       # RC6: the ODB import adapter (the Abaqus bridge is behind it; nothing starts unconfirmed)
+                       "services.odb_import_service",
+                       # UNIVERSAL-REG-1: the diagnostic evidence check (no FrozenRegistration, no comparator)
+                       "services.generic_registration",
+                       # UNIVERSAL-REG-3: a person's confirmation; only its revalidation reaches the comparator
+                       "services.confirmed_registration",
+                       # REAL-FIT.R1: the research-only frequency tuning service (Ritz surrogate; no Abaqus, no workflow)
+                       "services.research_frequency_tuning",
+                       # REAL-FIT.R2: the stability check of a tuning result (same surrogate; no Abaqus, no workflow)
+                       "services.research_frequency_stability"}
     # NEW-GUI.6: the scientific comparator and the program's own final drawing / report owners, each only in the one
     # module that calls it (the report layers are installed by report_export in src/main.py's order, tested there).
     SCIENTIFIC_MODULES = {"comparison_model.py": {"modal_core", "amplitude_correlation", "reporting_hardening",
                                                   "numpy"},
-                          "report_export.py": {"reporting"}}
+                          # PREVIEW-01-COMPARISON-REPORT-FIX: the statement in front of the written workbook and PDF
+                          "report_export.py": {"reporting", "openpyxl", "pypdf", "matplotlib", "matplotlib.figure",
+                                               "matplotlib.backends.backend_pdf"},
+                          # GUI-UX-R1: drawing of already loaded values; display scaling of a saved pair, no comparison
+                          "review_model.py": {"matplotlib.backends.backend_agg", "matplotlib.figure",
+                                              "matplotlib.patches", "numpy"},
+                          "mac_points_model.py": {"matplotlib.backends.backend_agg", "matplotlib.figure", "numpy",
+                                                  "modal_scaling"},
+                          # MAT-3: the one adapter over the shared inverse workflow, for synthetic studies only
+                          "materials_study_model.py": {"matplotlib.backends.backend_agg", "matplotlib.figure",
+                                                       "matplotlib.patches", "matplotlib.ticker", "numpy",  # MAT-4.UX1: drawing only
+                                                       "scipy", "domain.plate_inverse_problem",
+                                                       "domain.plate_material_problem",
+                                                       "services.matrix_model_service",
+                                                       "services.plate_forward_adapter",
+                                                       "services.plate_material_workflow",
+                                                       "services.plate_ritz_forward"},
+                          "materials_study_panel.py": {"domain.plate_material_problem"},
+                          # REAL-FIT.R1: the research tuning page draws its own result
+                          "research_tuning_model.py": {"matplotlib.backends.backend_agg", "matplotlib.figure", "numpy"}}
+    # "from services import x" passes the "services" entry above whatever x is, so the modules added since the list was
+    # last reviewed have the exact services they may take from that package. Every module not listed takes none new.
+    # ABM-PLATE-POINT-MAC-GUI-1: trial_point_mac takes numpy, scipy, modal_core and reviewed_core only; it reads the modes it
+    # is given, writes no file and starts no process
+    # ABM-SANDWICH-SP13-1: sandwich_trial_candidates reads the chosen INP, the pinned repository records and the archived
+    # shape packs; it writes only the export files the user asks for and starts no process
+    # TRIAL-MAC-EXPORT-1: trial_mac_export takes numpy and trial_point_mac's constants only; it computes no MAC, starts no
+    # process and writes only the one new ZIP file the user asks for
+    # MAC-MAPPING-03: mac_points_model reads and checks the INP the person chooses with fe_surface_mesh (read only; it
+    # writes nothing and starts no process); mac_points_panel takes no service of its own
+    REVIEWED_SERVICES = {"mac_points_model.py": {"analysis_project", "fe_surface_mesh", "trial_mac_export",
+                                                 "trial_point_mac"},
+                         "materials_study_model.py": {"materials_project"},
+                         "materials_study_panel.py": {"analysis_project", "materials_project"},
+                         "materials_workspace_model.py": {"odb_import_service"},
+                         "analyze_summary.py": set(), "mac_points_panel.py": set(), "materials_workspace.py": set(),
+                         # MODAL-AUTO-MATCH-01: the exploratory Trial MAC correspondence, read-only, on the Review page
+                         "review_model.py": {"trial_modal_assignment"}, "review_panel.py": {"trial_modal_assignment"},
+                         "research_tuning_model.py": {"modal_data_viewer", "registered_ritz_estimation", "registered_ritz_uncertainty",
+                                                      "research_frequency_tuning", "sandwich_trial_candidates",
+                                                      "solid_c3d8i_forward", "solid_c3d8i_model", "solid_forward_runner",
+                                                      "standalone_plate_estimation",  # PLATE-DIRECT-ESTIMATION-01
+                                                      "beam_analytical_estimation",  # CANTILEVER-BEAM-ESTIMATION-01
+                                                      "standalone_isotropic_plate",  # ISOTROPIC-PLATE-ESTIMATION-01
+                                                      "orthotropic_nu_profile"},  # MATERIAL-ESTIMATION-NU-GUI-01
+                         "research_tuning_panel.py": {"registered_ritz_estimation", "research_frequency_stability", "research_frequency_tuning",
+                                                      "sandwich_trial_candidates", "solid_forward_runner",
+                                                      "standalone_isotropic_plate", "standalone_plate_estimation"}}
 
     def test_the_new_gui_imports_only_its_own_modules_and_the_read_only_services(self):
         files = sorted(NEW_GUI.glob("*.py"))
-        self.assertEqual([p.name for p in files], ["__init__.py", "__main__.py", "archive_dialog.py",
+        self.assertEqual([p.name for p in files], ["__init__.py", "__main__.py", "analyze_model.py", "analyze_panel.py",
+                                                   "analyze_summary.py", "archive_dialog.py",
                                                    "comparison_model.py", "comparison_panel.py",
+                                                   "confirmation_dialog.py",
                                                    "diagnostic_model.py", "diagnostic_panel.py",
                                                    "fe_response_panel.py", "generic_plate_panel.py",
                                                    "known_sources.py",
-                                                   "known_sources_dialog.py", "materials_model.py",
-                                                   "materials_panel.py", "physical_review_panel.py",
+                                                   "known_sources_dialog.py", "mac_points_model.py",
+                                                   "mac_points_panel.py", "materials_model.py",
+                                                   "materials_panel.py", "materials_status_panel.py",
+                                                   "materials_study_model.py", "materials_study_panel.py",
+                                                   "materials_workspace.py", "materials_workspace_model.py",
+                                                   "odb_import_dialog.py",
+                                                   "odb_import_model.py", "physical_review_panel.py",
                                                    "plate_study_model.py",
                                                    "plate_study_panel.py", "preview_model.py", "preview_panel.py",
-                                                   "registration_check_model.py", "registration_check_panel.py",
+                                                   "production_window.py", "project_model.py", "project_panel.py",
+                                                   "registration_check_model.py",
+                                                   "registration_check_panel.py", "registration_dialog.py",
                                                    "report_export.py", "research_results_model.py",
-                                                   "research_results_panel.py", "shape_model.py", "shape_panel.py",
+                                                   "research_results_panel.py", "research_tuning_model.py",
+                                                   "research_tuning_panel.py", "review_model.py", "review_panel.py",
+                                                   "shape_model.py", "shape_panel.py",
+                                                   "theme.py",
+                                                   "tuning_widgets.py",  # WINDOWS-PREVIEW-02: layout widgets, no service
                                                    "window.py", "workspace_state.py"])
         stdlib = set(sys.stdlib_module_names) | {"__future__"}
         for path in files:
@@ -363,6 +434,25 @@ class SeparationTests(unittest.TestCase):
                     if top in stdlib or top in ("PySide6", "new_gui"):
                         continue
                     self.assertIn(name, self.PROJECT_MODULES | self.SCIENTIFIC_MODULES.get(path.name, set()))
+        for name, allowed in self.REVIEWED_SERVICES.items():
+            with self.subTest(services_of=name):
+                tree = ast.parse((NEW_GUI / name).read_text(encoding="utf-8"))
+                taken = {alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+                         and node.module == "services" for alias in node.names}
+                self.assertEqual(taken, allowed)
+
+    def test_the_inverse_workflow_is_reached_only_through_the_materials_page_run_command(self):
+        """MAT-3: one adapter calls the workflow, and only the page's run slot calls that adapter."""
+        callers: dict[str, set[str]] = {}
+        for path in sorted(NEW_GUI.glob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+            names |= {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+            for target in ("run_plate_inverse_study", "execute_study"):
+                if target in names:
+                    callers.setdefault(target, set()).add(path.name)
+        self.assertEqual(callers, {"run_plate_inverse_study": {"materials_study_model.py"},
+                                   "execute_study": {"materials_study_panel.py"}})
 
     def test_no_tkinter_program_no_install_layer_and_no_solver(self):
         forbidden = ("main", "home_dashboard", "tkinter", "subprocess", "abaqus_bridge", "modal_core",

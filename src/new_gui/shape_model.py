@@ -45,6 +45,20 @@ SHAPE_NOTE = ("One shape on its own coordinates, as the service draws it. It is 
               "no overlay, orientation, node correspondence, MAC or mode pair. The normal is taken to the best-fit "
               "plane of this data set alone.")
 PROVISIONAL_TEXT = "PROVISIONAL — NOT A VALIDATED FITTED MODE"
+FRF_PEAK_SHORT = "FRF peak — not fitted"
+PROJECTION_TEXT = ("Independent display projection: the best-fit plane of this data set alone, not the source axes, and "
+                   "not aligned with the other view. The source data state no length unit.")
+SOURCE_AXES_TEXT = ("Source coordinates of this data set, with no length unit stated by the source. The two views keep their "
+                    "own systems, so they are not aligned unless a registration says so.")
+ADJUSTED_TEXT = " Rotate and Mirror change this picture only: no coordinate, registration, MAC or pairing."
+VIEWS = (("source", "Source axes"), ("xy", "Source XY"), ("xz", "Source XZ"), ("yz", "Source YZ"),
+         ("best_fit", "Best-fit plane"))
+ROTATIONS = (0, 90, 180, 270)
+DEFAULT_VIEW = ("source", 0, False)  # (plane, rotation, mirror)
+NOT_MEASURED = "not measured"
+FE_COMPONENT_NOTE = ("U1, U2, U3: FE displacement along the FE model's own axes; Magnitude has no sign. A view that looks "
+                     "uniformly near zero is small next to this mode's largest motion as drawn; it does not prove the nodal "
+                     "values are zero.")
 
 _RENDER = threading.Lock()  # one drawing at a time across both sides (matplotlib figures)
 
@@ -116,33 +130,73 @@ def is_provisional(preview_set, index: int) -> bool:
     return bool(preview_set.records[index].provisional)
 
 
+def record_components(preview_set, index: int) -> frozenset:
+    """The components this record can show: X, Y and Z only where the importer recorded a measured DOF or data."""
+    from services import local_experimental_preview as xp
+    from services import modal_data_viewer as viewer
+
+    mode = preview_set.dataset.modes[index]
+    mask = xp._measured_mask(mode)
+    axes = viewer.measured_axes(mode) if mask is None else tuple(a for a, used in zip("xyz", mask.any(axis=0)) if used)
+    return frozenset(("magnitude", *axes) + (("normal",) if viewer.out_of_plane_available(mode) else ()))
+
+
+def component_text(kind: str, component: str, allowed=None) -> str:
+    """The component's name; an experimental X, Y or Z that the record does not hold says so (it cannot be chosen)."""
+    text = COMPONENT_LABEL[kind][component]
+    if kind == EXPERIMENTAL and allowed is not None and component in ("x", "y", "z") and component not in allowed:
+        return f"{text} ({NOT_MEASURED})"
+    return text
+
+
+def measured_note(allowed) -> str:
+    """Which directions this record measured, and that Magnitude hides the sign; nothing is filled in for the others."""
+    axes = [axis.upper() for axis in "xyz" if axis in allowed]
+    if not axes:
+        return "No measured direction is recorded for this record: only what the file holds can be drawn."
+    missing = [axis.upper() for axis in "xyz" if axis not in allowed]
+    absent = f" {' and '.join(missing)} {'was' if len(missing) == 1 else 'were'} not measured and cannot be chosen." if missing else ""
+    signed = "Z keeps it" if axes == ["Z"] else "the measured components keep it"
+    return f"Measured: {', '.join(axes)}{' only' if missing else ''}.{absent} Magnitude hides the sign; {signed}."
+
+
 # ---------------------------------------------------------------------------------------------- drawing
 
 
-def render(kind: str, source, index: int, component: str, directory, cancel_event=None):
+def view_text(plane: str) -> str:
+    return (PROJECTION_TEXT if plane == "best_fit" else SOURCE_AXES_TEXT) + ADJUSTED_TEXT
+
+
+def render(kind: str, source, index: int, component: str, directory, cancel_event=None, display=None):
     """Call the service of ``kind``: ``source`` is the FE preview or the experimental PreviewSet."""
     if kind not in KINDS:
         raise ValueError(f"unknown source kind {kind!r}")
     if component not in COMPONENTS:
         raise ValueError(f"unknown component {component!r}")
     with _RENDER:
+        view = None
+        if display is not None:
+            from services.modal_data_viewer import DisplayView
+
+            view = DisplayView(*display)
         if kind == FE:
             from services import local_fe_preview as fp
 
-            return fp.render_fe_mode_shape(source, index, component, directory, cancel_event=cancel_event)
+            return fp.render_fe_mode_shape(source, index, component, directory, cancel_event=cancel_event, display=view)
         from services import local_experimental_preview as xp
 
-        return xp.render_record_shape(source, index, component, directory, cancel_event=cancel_event)
+        return xp.render_record_shape(source, index, component, directory, cancel_event=cancel_event, display=view)
 
 
 def run_render(kind: str, source, index: int, component: str, token: int,
-               cancel_event: threading.Event) -> ShapeOutcome:
+               cancel_event: threading.Event, display=None) -> ShapeOutcome:
     """Draw in a folder of this request only, read the PNG, remove the folder; every failure becomes an outcome."""
     folder = Path(tempfile.mkdtemp(prefix="new_gui_shape_"))
     try:
         if cancel_event.is_set():
             return ShapeOutcome(kind, token, cancelled=True)
-        view = render(kind, source, index, component, folder, cancel_event)
+        view = (render(kind, source, index, component, folder, cancel_event) if display is None
+                else render(kind, source, index, component, folder, cancel_event, display))
         image_path = Path(view.image_path)
         if folder.resolve() not in image_path.resolve().parents:
             return ShapeOutcome(kind, token, error="The service wrote the image outside the request's folder.")
@@ -197,5 +251,5 @@ class ShapeSlot:
         return True
 
 
-__all__ = ["COMPONENTS", "COMPONENT_LABEL", "ShapeOutcome", "ShapeSlot", "fe_mode_facts", "fe_mode_options",
+__all__ = ["FE_COMPONENT_NOTE", "component_text", "measured_note", "COMPONENTS", "COMPONENT_LABEL", "ShapeOutcome", "ShapeSlot", "fe_mode_facts", "fe_mode_options",
            "record_facts", "record_options", "record_warnings", "render", "run_render", "set_options"]

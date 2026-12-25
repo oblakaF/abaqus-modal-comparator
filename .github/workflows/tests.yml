@@ -1,60 +1,459 @@
 name: Python tests
 
+# ABM-AUD-2. What a green run means: every group below ran to unittest's own closing lines and passed.
+#   linux / full suite ........ portable pure-Python tests, the legacy (non-Qt) program's tests and the PySide6 tests
+#                               offscreen, in one process as before. Tests of the Win32 supervision are reported as
+#                               SKIPPED_WINDOWS_ONLY here; a skip is counted as a skip, never as a pass.
+#   linux / Qt stage .......... the NEW-GUI.1 Qt tests offscreen, none skipped.
+#   linux / M11 R6.5 .......... the research synthetic tests (no real data).
+#   windows-supervisor ........ the Win32 Job Object supervision natively: no skip is accepted there.
+# The Linux job runs on Python 3.11 (as before) and on Python 3.14 (the interpreter the Windows program is used with).
+# Every group is summarised by tests/ci_summary.py from its own log: a log without the closing lines (a native crash, a
+# kill, a timeout) is DID_NOT_FINISH, a failure. Logs are uploaded even when a group fails.
+
+# CI-FAST-01. When which jobs run:
+#   ordinary branch push ........ linux focused checks (Python 3.14, NOT the full regression) + windows-supervisor.
+#   pull request, push to main,
+#   manual run, tag full-ci-* ... the full Linux matrix (3.11 and 3.14) + windows-supervisor, unchanged, and the
+#                                 parallel full suite (below).
+# A full run on any feature-branch SHA without a PR or a merge: git tag full-ci-<name> <sha> && git push origin full-ci-<name>.
+# workflow_dispatch appears in the Actions tab only once this file is on the default branch.
+
+# CI-FAST-FULL-02. The full suite a second time, in 8 parallel shards for each Python version, for an answer in minutes:
+#   full-shard ................ one shard: whole test files, balanced by tests/ci_timings.json. New files are included by
+#                               themselves (every shard discovers the whole suite; see tests/ci_shards.py).
+#   full-parallel ............. every discovered test occurrence has one accepted result, in one shard. THE result.
+#   full-equivalence .......... the same commit, serial against parallel: tests, outcomes, skips, run time.
+# The serial job "test" stays the validation before a merge; the shards do not replace it.
+
 on:
   push:
+    branches: ["**"]
+    tags: ["full-ci-*"]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   test:
+    name: linux (Python ${{ matrix.python }}, offscreen Qt)
+    if: >-
+      github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/full-ci-')))
     runs-on: ubuntu-latest
+    timeout-minutes: 160
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.14"]
+    env:
+      QT_QPA_PLATFORM: offscreen
+      NEW_GUI_REQUIRE_QT: "1"
+      PYTHONFAULTHANDLER: "1"
+      # CI-LINUX-PERF-ROOT-CAUSE-1: one native thread, as in the Windows job and in the program's own solver runs. With
+      # the default, the two OpenBLAS pools (NumPy's and SciPy's) hold 13 threads on the 4 processors of the runner.
+      # Measured on one runner, same tests, same assertions: 4.5 times the CPU time and 19-38 % more wall time than with
+      # one thread; in the full suite the load stayed at 7-8 with 92 % of all four processors in user time for the whole
+      # hour of a run that then timed out (run 44477418203, Python 3.11, AMD EPYC 7763).
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python }}
       - run: python -m pip install -r requirements.txt
       - name: Install the new interface dependency (PySide6, offscreen Qt)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
           python -m pip install -r requirements-new-gui.txt
-      - name: Run unit tests
+          python -m pip freeze | tee installed-packages.txt
+      - name: Guard - Signal.emit() keeps the reference counts of True and False
+        # ABM-AUD-2: PySide6 6.12.0 for Linux on Python 3.11 lost one reference to True per emit; the full suite then
+        # ended with "Fatal Python error: bool_dealloc". requirements-new-gui.txt excludes that build; this names the
+        # defect in seconds if another build brings it back.
         shell: bash
+        timeout-minutes: 5
         env:
-          QT_QPA_PLATFORM: offscreen
-          NEW_GUI_REQUIRE_QT: "1"
+          PROBE_QUICK: "1"
+        run: python -X faulthandler tests/ci_bool_refcount_probe.py
+      - name: Record the machine before the full suite (CI-LINUX-PERF-ROOT-CAUSE-1)
+        continue-on-error: true
+        shell: bash
+        run: python tests/ci_blas_threading_probe.py --rounds 0 --out machine-before.json --title "machine before the suite"
+      - name: Run unit tests (full suite, one process)
+        shell: bash
+        timeout-minutes: 120
         run: |
-          set -o pipefail
-          python -m unittest discover -s tests -v 2>&1 | tee test-results.txt
+          # CI-LINUX-PERF-ROOT-CAUSE-1: once a minute, beside the suite: load, free memory and swap, CPU time by kind.
+          ( while true; do
+              echo "$(date +%s) $(cut -d' ' -f1 /proc/loadavg) $(awk '/^MemAvailable/{a=$2} /^SwapFree/{s=$2} END{print a, s}' /proc/meminfo) $(head -1 /proc/stat)"
+              sleep 60
+            done > machine-watch.txt ) &
+          watch=$!
+          # CI-LINUX-BLAS-FIX-1: what a Python process started from this very shell (as the suite is, next) receives.
+          python -c "import os, numpy as np; from scipy import linalg; a = np.eye(300) + 1; linalg.eigh(a); np.linalg.solve(a, a); print('::notice title=native threads of the suite process::' + ' '.join(n + '=' + str(os.environ.get(n)) for n in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS')) + '; threads after BLAS calls: ' + [l.split()[1] for l in open('/proc/self/status') if l.startswith('Threads:')][0])" || true
+          # CI-LINUX-MEMORY-ROOT-CAUSE-1: what the per-test memory trace shows so far, twice on the way, so that a run
+          # whose machine is lost still leaves it (the trace itself is flushed after every test).
+          ( for minute in 25 50; do
+              sleep 1500 > /dev/null 2>&1 < /dev/null
+              python tests/ci_run_suite.py --summarise-memory memory-trace.jsonl --title "at minute $minute, " | head -2 || true
+            done ) &
+          progress=$!
+          set +e
+          python -X faulthandler tests/ci_run_suite.py --trace refcount-trace.jsonl --memory memory-trace.jsonl \
+            --occurrences occurrences.jsonl 2>&1 | tee test-results.txt
+          code=${PIPESTATUS[0]}
+          printf '\n{"event": "exit", "code": %d}\n' "$code" >> occurrences.jsonl
+          echo "{\"event\": \"shell_saw_the_process_end\", \"time\": $(date +%s.%3N), \"exit_code\": $code}" >> memory-trace.jsonl
+          kill "$watch" "$progress" 2>/dev/null
+          set -e
+          python tests/ci_summary.py test-results.txt --group "Linux full suite" --exit-code "$code" \
+            --min-tests 4000 --refcounts refcount-trace.jsonl
+      - name: Record the machine after the full suite (CI-LINUX-PERF-ROOT-CAUSE-1)
+        continue-on-error: true
+        if: always()
+        shell: bash
+        run: python tests/ci_blas_threading_probe.py --rounds 0 --out machine-after.json --title "machine after the suite" --watched machine-watch.txt
+      - name: What the memory trace of the full suite shows (CI-LINUX-MEMORY-ROOT-CAUSE-1)
+        continue-on-error: true
+        if: always()
+        shell: bash
+        run: python tests/ci_run_suite.py --summarise-memory memory-trace.jsonl
       - name: Check that the new interface Qt tests run offscreen (none skipped)
         if: always()
         shell: bash
-        env:
-          QT_QPA_PLATFORM: offscreen
-          NEW_GUI_REQUIRE_QT: "1"
+        timeout-minutes: 15
         run: |
-          set -o pipefail
-          python -m unittest discover -s tests -p "test_new_gui1_qt.py" 2>&1 | tee qt-test-results.txt
-          ran=$(grep -oE '^Ran [0-9]+ test' qt-test-results.txt | grep -oE '[0-9]+')
-          echo "::notice title=NEW-GUI.1 Qt tests::Ran ${ran} Qt tests offscreen; result line: $(grep -E '^(OK|FAILED)' qt-test-results.txt)"
-          test "${ran:-0}" -ge 18
-          grep -qxE 'OK' qt-test-results.txt  # plain OK: no test skipped
+          set +e
+          python -X faulthandler -m unittest discover -s tests -p "test_new_gui1_qt.py" -v 2>&1 | tee qt-test-results.txt
+          code=${PIPESTATUS[0]}
+          set -e
+          python tests/ci_summary.py qt-test-results.txt --group "NEW-GUI.1 Qt tests" --exit-code "$code" \
+            --min-tests 18 --no-skips
       - name: Run M11 R6.5 research synthetic tests (no real data)
         if: always()
         shell: bash
+        timeout-minutes: 15
         run: |
-          set -o pipefail
-          python -m unittest discover -s research/m11_r65 -v 2>&1 | tee research-test-results.txt
-          count=$(grep -oE '^Ran [0-9]+ test' research-test-results.txt | grep -oE '[0-9]+')
-          skipped=$(grep -cE '\.\.\. skipped' research-test-results.txt || true)
-          echo "::notice title=M11 R6.5 research tests::Ran ${count} research tests (${skipped} skipped on this platform)"
-          test "${count:-0}" -gt 0
+          set +e
+          python -X faulthandler -m unittest discover -s research/m11_r65 -v 2>&1 | tee research-test-results.txt
+          code=${PIPESTATUS[0]}
+          set -e
+          python tests/ci_summary.py research-test-results.txt --group "M11 R6.5 research tests" --exit-code "$code"
       - name: Upload test log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: python-test-results
+          name: python-test-results-${{ matrix.python }}
           path: |
             test-results.txt
+            refcount-trace.jsonl
+            memory-trace.jsonl
+            occurrences.jsonl
             qt-test-results.txt
             research-test-results.txt
+            installed-packages.txt
+            machine-before.json
+            machine-after.json
+            machine-watch.txt
+
+  full-shard:
+    # CI-FAST-FULL-02: one part of the full suite. A green shard alone proves nothing about the others: see full-parallel.
+    name: linux full suite, parallel (Python ${{ matrix.python }}, shard ${{ matrix.shard }}/8)
+    if: >-
+      github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/full-ci-')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.14"]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    env:  # as in the serial job
+      QT_QPA_PLATFORM: offscreen
+      NEW_GUI_REQUIRE_QT: "1"
+      PYTHONFAULTHANDLER: "1"
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: python -m pip install -r requirements.txt
+      - name: Install the new interface dependency (PySide6, offscreen Qt)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
+          python -m pip install -r requirements-new-gui.txt
+          python -m pip freeze | tee installed-packages.txt
+      - name: Guard - Signal.emit() keeps the reference counts of True and False
+        shell: bash
+        timeout-minutes: 5
+        env:
+          PROBE_QUICK: "1"
+        run: python -X faulthandler tests/ci_bool_refcount_probe.py
+      - name: Record the machine before the full suite (CI-LINUX-PERF-ROOT-CAUSE-1)
+        continue-on-error: true
+        shell: bash
+        run: python tests/ci_blas_threading_probe.py --rounds 0 --out machine-before.json --title "machine before the suite"
+      - name: Run this shard of the full suite (one process)
+        shell: bash
+        timeout-minutes: 40
+        run: |
+          ( while true; do
+              echo "$(date +%s) $(cut -d' ' -f1 /proc/loadavg) $(awk '/^MemAvailable/{a=$2} /^SwapFree/{s=$2} END{print a, s}' /proc/meminfo) $(head -1 /proc/stat)"
+              sleep 60
+            done > machine-watch.txt ) &
+          watch=$!
+          set +e
+          python -X faulthandler tests/ci_run_suite.py --trace refcount-trace.jsonl --memory memory-trace.jsonl \
+            --occurrences occurrences.jsonl --shard "${{ matrix.shard }}/8" --timings tests/ci_timings.json 2>&1 | tee test-results.txt
+          code=${PIPESTATUS[0]}
+          echo "{\"event\": \"shell_saw_the_process_end\", \"time\": $(date +%s.%3N), \"exit_code\": $code}" >> memory-trace.jsonl
+          printf '\n{"event": "exit", "code": %d}\n' "$code" >> occurrences.jsonl
+          kill "$watch" 2>/dev/null
+          set -e
+          python tests/ci_summary.py test-results.txt --group "Linux full suite (shard ${{ matrix.shard }}/8)" --exit-code "$code" \
+            --refcounts refcount-trace.jsonl
+      - name: Record the machine after the full suite (CI-LINUX-PERF-ROOT-CAUSE-1)
+        continue-on-error: true
+        if: always()
+        shell: bash
+        run: python tests/ci_blas_threading_probe.py --rounds 0 --out machine-after.json --title "machine after the suite" --watched machine-watch.txt
+      - name: What the memory trace of the full suite shows (CI-LINUX-MEMORY-ROOT-CAUSE-1)
+        continue-on-error: true
+        if: always()
+        shell: bash
+        run: python tests/ci_run_suite.py --summarise-memory memory-trace.jsonl
+      - name: Check that the new interface Qt tests run offscreen (none skipped)
+        if: always() && matrix.shard == 1
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          set +e
+          python -X faulthandler -m unittest discover -s tests -p "test_new_gui1_qt.py" -v 2>&1 | tee qt-test-results.txt
+          code=${PIPESTATUS[0]}
+          set -e
+          python tests/ci_summary.py qt-test-results.txt --group "NEW-GUI.1 Qt tests" --exit-code "$code" \
+            --min-tests 18 --no-skips
+      - name: Run M11 R6.5 research synthetic tests (no real data)
+        if: always() && matrix.shard == 1
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          set +e
+          python -X faulthandler -m unittest discover -s research/m11_r65 -v 2>&1 | tee research-test-results.txt
+          code=${PIPESTATUS[0]}
+          set -e
+          python tests/ci_summary.py research-test-results.txt --group "M11 R6.5 research tests" --exit-code "$code"
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-shard-results-${{ matrix.python }}-${{ matrix.shard }}
+          overwrite: true
+          path: |
+            test-results.txt
+            refcount-trace.jsonl
+            memory-trace.jsonl
+            occurrences.jsonl
+            qt-test-results.txt
+            research-test-results.txt
+            installed-packages.txt
+            machine-before.json
+            machine-after.json
+            machine-watch.txt
+
+  full-parallel:
+    # Fails on a missing shard, a missing or repeated test, a failure, a crash, a timeout or an incomplete record.
+    name: linux full suite, parallel (all shards, every discovered test accounted for)
+    needs: full-shard
+    if: >-
+      always() && (
+      github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/full-ci-'))) )
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: python-shard-results-*
+          path: shard-results
+      - name: Every discovered test occurrence has one accepted result
+        shell: bash
+        run: |
+          python tests/ci_shards.py verify shard-results --shards 8 --python 3.11 --python 3.14 --min-tests 4000 \
+            --jobs "${{ needs.full-shard.result }}" --timings-out measured-timings.json
+      - name: Upload the measured durations (to refresh tests/ci_timings.json)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: measured-timings
+          overwrite: true
+          path: measured-timings.json
+
+  full-equivalence:
+    # The same commit in one workflow run: the serial suite against the shards.
+    name: linux full suite, serial against parallel
+    needs: [test, full-shard]
+    if: >-
+      always() && (
+      github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/full-ci-'))) )
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: python-shard-results-*
+          path: shard-results
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: python-test-results-*
+          path: serial-results
+      - name: Compare tests, outcomes, skips and run time
+        shell: bash
+        run: python tests/ci_shards.py compare serial-results shard-results --shards 8 --python 3.11 --python 3.14
+
+  focused:
+    # CI-FAST-01: fast feedback on an ordinary branch push. FOCUSED CHECKS ONLY, NOT THE FULL REGRESSION: a green run
+    # here says nothing about the rest of the suite. The modules are split over parallel shards of about equal length;
+    # every module is its own ci_summary group (a log without the closing lines is DID_NOT_FINISH, a failure).
+    name: "linux focused checks, NOT full regression (Python 3.14, ${{ matrix.shard.name }})"
+    if: >-
+      github.event_name == 'push' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/full-ci-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - name: nu profile
+            modules: "test_orthotropic_nu_profile"
+          - name: Ritz estimation
+            modules: "test_abm_aud5_ritz_estimation"
+          - name: material estimation GUI and shared
+            modules: >-
+              test_orthotropic_nu_gui test_plate_direct_estimation test_universal_two_file_analysis test_new_gui1_qt
+              test_isotropic_plate_estimation test_thin_plate_quick_estimation test_new_gui1_workspace
+          # MAC-MAPPING-03: the trial MAC mapping methods, their export and their page (test_new_gui1_workspace runs in the
+          # shard above)
+          - name: MAC mapping
+            modules: >-
+              test_fe_surface_mesh test_element_interpolation test_trial_point_mac test_trial_point_mac_export
+              test_new_gui_trial_mac_qt
+          # MODAL-AUTO-MATCH-01: the Trial MAC correspondence and its Review page
+          - name: trial correspondence
+            modules: "test_trial_modal_assignment test_new_gui_trial_correspondence_qt"
+          # APP-READINESS-01-F2: the question before closing the program or the project with unsaved results
+          - name: unsaved results
+            modules: "test_new_gui_unsaved_results_qt test_working_draft_r2_project"
+    env:
+      QT_QPA_PLATFORM: offscreen
+      NEW_GUI_REQUIRE_QT: "1"
+      PYTHONFAULTHANDLER: "1"
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: Install the new interface dependency (PySide6, offscreen Qt)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
+          python -m pip install -r requirements-new-gui.txt
+          python -m pip freeze | tee installed-packages.txt
+      - name: Focused checks (NOT the full regression)
+        shell: bash
+        timeout-minutes: 20
+        run: |
+          failed=0
+          for module in ${{ matrix.shard.modules }}; do
+            set +e
+            python -X faulthandler -m unittest discover -s tests -p "$module.py" -v 2>&1 | tee "focused-$module.txt"
+            code=${PIPESTATUS[0]}
+            python tests/ci_summary.py "focused-$module.txt" --group "focused: $module" --exit-code "$code" || failed=1
+            set -e
+          done
+          exit $failed
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: focused-test-results-${{ strategy.job-index }}
+          path: |
+            focused-*.txt
+            installed-packages.txt
+
+  windows-supervisor:
+    name: windows (Win32 Job Object supervision, native)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      QT_QPA_PLATFORM: offscreen
+      NEW_GUI_REQUIRE_QT: "1"
+      PYTHONFAULTHANDLER: "1"
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        shell: bash
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip install -r requirements-new-gui.txt
+          python -m pip freeze | tee installed-packages.txt
+      - name: Supervised solid runner (no skip accepted)
+        shell: bash
+        timeout-minutes: 20
+        run: |
+          set +e
+          python -X faulthandler -m unittest discover -s tests -p "test_solid_forward_runner.py" -v 2>&1 | tee windows-runner-results.txt
+          code=${PIPESTATUS[0]}
+          set -e
+          python tests/ci_summary.py windows-runner-results.txt --group "Windows supervised runner" --exit-code "$code" \
+            --min-tests 24 --no-skips
+      - name: Research Tuning solid page with the real supervisor (no skip accepted)
+        if: always()
+        shell: bash
+        timeout-minutes: 20
+        run: |
+          set +e
+          python -X faulthandler -m unittest discover -s tests -p "test_research_tuning_solid_gui.py" -v 2>&1 | tee windows-gui-results.txt
+          code=${PIPESTATUS[0]}
+          set -e
+          python tests/ci_summary.py windows-gui-results.txt --group "Windows Research Tuning solid page" --exit-code "$code" \
+            --min-tests 16 --no-skips
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-supervisor-test-results
+          path: |
+            windows-runner-results.txt
+            windows-gui-results.txt
+            installed-packages.txt

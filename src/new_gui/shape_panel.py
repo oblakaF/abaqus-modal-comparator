@@ -15,15 +15,19 @@ from __future__ import annotations
 import threading
 from typing import Optional
 
+from pathlib import Path
+
 from PySide6.QtCore import QObject, Qt, Signal
-from PySide6.QtGui import QPixmap
-from PySide6.QtWidgets import (QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
-                               QVBoxLayout)
+from PySide6.QtGui import QGuiApplication, QImage, QPixmap
+from PySide6.QtWidgets import (QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
+                               QVBoxLayout, QWidget)
 
 from new_gui import shape_model as sm
 from new_gui.workspace_state import EXPERIMENTAL, FE, KIND_TITLE
 
+COPY_IMAGE, SAVE_PNG = "Copy Image", "Save PNG"
 MAX_IMAGE_HEIGHT = 560  # logical pixels; a tall image is scaled down, never cut
+SCROLLBAR_ALLOWANCE = 24  # shrinking by this little keeps the height: see ImageView._fit
 
 
 def _label(text: str = "", name: str = "") -> QLabel:
@@ -37,8 +41,19 @@ def _label(text: str = "", name: str = "") -> QLabel:
     return label
 
 
+class ScrollSafeCombo(QComboBox):
+    """The wheel never changes a closed choice: it goes on to the page or table beneath (an open list scrolls itself)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event) -> None:
+        event.ignore()
+
+
 def _combo(name: str) -> QComboBox:
-    combo = QComboBox()
+    combo = ScrollSafeCombo()
     combo.setObjectName(name)
     combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
     combo.setMinimumContentsLength(14)  # a long mode name never widens the window
@@ -49,13 +64,19 @@ def _combo(name: str) -> QComboBox:
 class ImageView(QLabel):
     """A PNG scaled to the available width with its proportions kept (never wider than the panel)."""
 
+    image_changed = Signal(bool)
+    clicked = Signal(float, float)  # a left click on the picture, in the original PNG's pixels
+
     def __init__(self):
         super().__init__()
+        self.data = b""  # the original PNG, as drawn or saved: what Copy Image and Save PNG use
         self.setObjectName("shapeImage")
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setMinimumSize(1, 1)
         self.source: Optional[QPixmap] = None
+        self._fitting = False
+        self._fitted_width: Optional[int] = None
         self.setFixedHeight(0)
 
     def set_image(self, data: bytes) -> bool:
@@ -64,30 +85,121 @@ class ImageView(QLabel):
             self.clear_image()
             return False
         self.source = pixmap
+        self.data = bytes(data)
+        self._fitted_width = None
         self._fit()
+        self.image_changed.emit(True)
         return True
 
     def clear_image(self) -> None:
         self.source = None
+        self.data = b""
+        self._fitted_width = None
         self.clear()
         self.setFixedHeight(0)
+        self.image_changed.emit(False)
 
     def _fit(self) -> None:
         if self.source is None or self.source.isNull():
             return
         width = max(1, self.width())
-        height = max(1, min(MAX_IMAGE_HEIGHT, round(width * self.source.height() / self.source.width())))
+        # In a scroll area the height decides the scroll bar, and the scroll bar decides the width. If the height followed
+        # every width, the bar would appear and vanish without end, inside one resize, until the stack overflows.
+        if self._fitted_width is None or width > self._fitted_width or self._fitted_width - width > SCROLLBAR_ALLOWANCE:
+            self._fitted_width = width
+            height = max(1, min(MAX_IMAGE_HEIGHT, round(width * self.source.height() / self.source.width())))
+        else:
+            height = max(1, self.height())
         ratio = self.devicePixelRatioF()
         scaled = self.source.scaled(round(width * ratio), round(height * ratio), Qt.AspectRatioMode.KeepAspectRatio,
                                     Qt.TransformationMode.SmoothTransformation)
         scaled.setDevicePixelRatio(ratio)
         self.setPixmap(scaled)
         if self.height() != height:
-            self.setFixedHeight(height)
+            self._fitting = True  # setFixedHeight resizes at once; the height follows the width, so no second fit is needed
+            try:
+                self.setFixedHeight(height)
+            finally:
+                self._fitting = False
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        self._fit()
+        if not self._fitting:
+            self._fit()
+
+    def image_point(self, x: float, y: float) -> Optional[tuple]:
+        """Where (x, y) of this widget falls on the original PNG, in its pixels; None outside the picture."""
+        pixmap = self.pixmap()
+        if self.source is None or pixmap is None or pixmap.isNull():
+            return None
+        ratio = pixmap.devicePixelRatio() or 1.0
+        width, height = pixmap.width() / ratio, pixmap.height() / ratio
+        left, top = (self.width() - width) / 2.0, (self.height() - height) / 2.0
+        fx, fy = (x - left) / width, (y - top) / height
+        if not (0.0 <= fx <= 1.0 and 0.0 <= fy <= 1.0):
+            return None
+        return fx * self.source.width(), fy * self.source.height()
+
+    def mousePressEvent(self, event) -> None:
+        super().mousePressEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton:
+            point = self.image_point(event.position().x(), event.position().y())
+            if point is not None:
+                self.clicked.emit(*point)
+
+
+class ImageActions(QWidget):
+    """Copy Image and Save PNG of one picture: its original bytes, never a capture of the screen. Off without a picture."""
+
+    def __init__(self, view: ImageView, name: str = "picture"):
+        super().__init__()
+        self.view = view
+        self.name = name
+        self.ask_path = self._dialog_path
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        self.copy_button = QPushButton(COPY_IMAGE)
+        self.copy_button.setObjectName("imageCopy")
+        self.copy_button.clicked.connect(lambda: self.copy())
+        self.save_button = QPushButton(SAVE_PNG)
+        self.save_button.setObjectName("imageSave")
+        self.save_button.clicked.connect(lambda: self.save())
+        row.addWidget(self.copy_button)
+        row.addWidget(self.save_button)
+        row.addStretch(1)
+        view.image_changed.connect(self._changed)
+        self._changed(bool(view.data))
+
+    def _changed(self, available: bool) -> None:
+        self.copy_button.setEnabled(available)
+        self.save_button.setEnabled(available)
+
+    def copy(self) -> bool:
+        image = QImage.fromData(self.view.data, "PNG") if self.view.data else QImage()
+        if image.isNull():
+            return False
+        QGuiApplication.clipboard().setImage(image)
+        return True
+
+    def _dialog_path(self) -> str:
+        path, _filter = QFileDialog.getSaveFileName(self, SAVE_PNG, f"{self.name}.png", "PNG image (*.png)")
+        return path
+
+    def save(self) -> bool:
+        if not self.view.data:
+            return False
+        path = self.ask_path()
+        if not path:
+            return False
+        target = Path(path)
+        target = target if target.suffix else target.with_name(target.name + ".png")
+        try:
+            target.write_bytes(self.view.data)
+        except OSError as error:
+            self.save_button.setToolTip(f"Not saved: {error}")
+            return False
+        return True
 
 
 class _Bridge(QObject):
@@ -99,9 +211,10 @@ class _Bridge(QObject):
 class ShapePanel(QFrame):
     """One side's shape view; hidden until that side's file was inspected."""
 
-    def __init__(self, kind: str):
+    def __init__(self, kind: str, compact: bool = False):
         super().__init__()
         self.kind = kind
+        self.compact = compact  # the page states the note itself; the long texts wait behind Show details
         self.setObjectName("card")
         self.preview = None
         self.slot = sm.ShapeSlot()
@@ -113,8 +226,7 @@ class ShapePanel(QFrame):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(8)
-        title = QLabel(f"{KIND_TITLE[kind]}: {'mode' if kind == FE else 'record'} shape")
-        title.setObjectName("cardTitle")
+        title = _label(f"{KIND_TITLE[kind]}: {'mode' if kind == FE else 'record'} shape", "cardTitle")
         layout.addWidget(title)
         self.hint = _label(sm.NOTHING_CHOSEN[kind], "hint")
         layout.addWidget(self.hint)
@@ -141,6 +253,9 @@ class ShapePanel(QFrame):
         grid.addWidget(QLabel("Component"), row, 0)
         grid.addWidget(self.component_combo, row, 1)
         layout.addLayout(grid)
+        self.component_note = _label("", "hint")  # ABM-UX5: which components are measured, and what Magnitude hides
+        self.component_note.setVisible(False)
+        layout.addWidget(self.component_note)
         self.facts = _label("", "hint")
         layout.addWidget(self.facts)
         self.record_warnings = _label("", "warnings")
@@ -158,11 +273,64 @@ class ShapePanel(QFrame):
         layout.addWidget(self.status)
         self.image = ImageView()
         layout.addWidget(self.image)
+        self.image_actions = ImageActions(self.image, f"{'fe' if kind == FE else 'experimental'}_shape")
+        layout.addWidget(self.image_actions)
         self.caption = _label("", "")
         layout.addWidget(self.caption)
         self.note = _label(sm.SHAPE_NOTE, "hint")
         layout.addWidget(self.note)
+        self.projection = _label(sm.view_text(sm.DEFAULT_VIEW[0]), "hint")
+        self.projection.setVisible(compact)
+        layout.addWidget(self.projection)
+        self.view_combo = self.rotation_combo = self.mirror_combo = None
+        if compact:
+            self._build_view_row(layout, grid)
+        self.details_toggle: Optional[QPushButton] = None
+        if compact:
+            self.show_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # disabled during each redraw: a focused one would scroll the pane
+            self.provisional.setText(sm.FRF_PEAK_SHORT)  # the page explains it once; the full wording is in the details
+            self.provisional.setToolTip(sm.PROVISIONAL_TEXT)
+            for combo in (self.set_combo, self.item_combo, self.component_combo):
+                if combo is not None:
+                    combo.activated.connect(lambda _row=0: self.show_shape())
+            self.details_toggle = QPushButton("Show details")
+            self.details_toggle.setObjectName("detailsToggle")
+            self.details_toggle.setCheckable(True)
+            self.details_toggle.toggled.connect(self._details_toggled)
+            layout.insertWidget(layout.indexOf(self.facts), self.details_toggle, 0, Qt.AlignmentFlag.AlignLeft)
+            for combo in (self.set_combo, self.item_combo, self.component_combo):
+                if combo is not None:
+                    combo.setMinimumContentsLength(6)
         self.setVisible(False)
+        self._refresh()
+
+    def _build_view_row(self, layout, grid) -> None:
+        self.view_combo = _combo("shapeView")
+        for plane, text in sm.VIEWS:
+            self.view_combo.addItem(text, plane)
+        self.rotation_combo = _combo("shapeRotation")
+        for degrees in sm.ROTATIONS:
+            self.rotation_combo.addItem(f"{degrees}°", degrees)
+        self.mirror_combo = _combo("shapeMirror")
+        self.mirror_combo.addItem("No", False)
+        self.mirror_combo.addItem("Left-right", True)
+        row = QHBoxLayout()
+        for caption, combo in (("View", self.view_combo), ("Rotate", self.rotation_combo), ("Mirror", self.mirror_combo)):
+            row.addWidget(QLabel(caption))
+            row.addWidget(combo, 1)
+            combo.setMinimumContentsLength(3)
+            combo.currentIndexChanged.connect(self._choice_changed)
+            combo.activated.connect(lambda _row=0: self.show_shape())
+        layout.insertLayout(layout.indexOf(self.hint) + 1, row)
+
+    def display(self):
+        """(plane, rotation, mirror) chosen for this picture; None where the panel offers no view choice."""
+        if self.view_combo is None:
+            return None
+        return (self.view_combo.currentData(), self.rotation_combo.currentData(), self.mirror_combo.currentData())
+
+    def _details_toggled(self, shown: bool) -> None:
+        self.details_toggle.setText("Hide details" if shown else "Show details")
         self._refresh()
 
     # ------------------------------------------------------------------------------------------ choices
@@ -235,16 +403,17 @@ class ShapePanel(QFrame):
         source = self.preview if self.kind == FE else self.chosen_set()
         index, component = self.chosen_index(), self.chosen_component()
         set_index = None if self.kind == FE else self.set_combo.currentData()
+        display = self.display()
         token, cancel_event = self.slot.start((set_index, index, component))
-        worker = threading.Thread(target=self._draw, args=(source, index, component, token, cancel_event),
+        worker = threading.Thread(target=self._draw, args=(source, index, component, token, cancel_event, display),
                                   name=f"new-gui-shape-{self.kind}", daemon=True)
         self._threads = [thread for thread in self._threads if thread.is_alive()] + [worker]
         worker.start()
         self._refresh()
         return True
 
-    def _draw(self, source, index, component, token, cancel_event) -> None:
-        outcome = sm.run_render(self.kind, source, index, component, token, cancel_event)  # no widget here
+    def _draw(self, source, index, component, token, cancel_event, display=None) -> None:
+        outcome = sm.run_render(self.kind, source, index, component, token, cancel_event, display)  # no widget here
         try:
             self._bridge.done.emit(outcome)
         except RuntimeError:  # the panel is already gone
@@ -285,9 +454,26 @@ class ShapePanel(QFrame):
             facts = sm.record_facts(preview_set, index)
             warnings = sm.record_warnings(preview_set, index)
             provisional = sm.is_provisional(preview_set, index)
+            allowed = sm.record_components(preview_set, index)
+            for row, component in enumerate(sm.COMPONENTS):
+                item = self.component_combo.model().item(row)
+                item.setEnabled(component in allowed)  # a component that was not measured cannot be chosen: no false data
+                item.setText(sm.component_text(self.kind, component, allowed))
+        if self.kind == FE:
+            self.component_note.setText(sm.FE_COMPONENT_NOTE if has_preview else "")
+        elif index is None:
+            for row, component in enumerate(sm.COMPONENTS):
+                self.component_combo.model().item(row).setText(sm.component_text(self.kind, component))
+            self.component_note.setText("")
+        else:
+            self.component_note.setText(sm.measured_note(allowed))
+        self.component_note.setVisible(bool(self.component_note.text()))
         self.hint.setVisible(index is None)
         self.facts.setText("\n".join(facts))
-        self.facts.setVisible(bool(facts))
+        details = not self.compact or self.details_toggle.isChecked()
+        if self.compact:
+            self.details_toggle.setVisible(bool(facts))
+        self.facts.setVisible(bool(facts) and details)
         self.record_warnings.setText("Importer warnings for this record:\n" + "\n".join(f"• {w}" for w in warnings)
                                      if warnings else "")
         self.record_warnings.setVisible(bool(warnings))
@@ -307,5 +493,7 @@ class ShapePanel(QFrame):
         else:
             self.image.clear_image()
             self.caption.setText("")
-        self.caption.setVisible(state == sm.SHOWN)
-        self.note.setVisible(has_preview)
+        self.caption.setVisible(state == sm.SHOWN and details)
+        self.note.setVisible(has_preview and not self.compact)
+        if self.view_combo is not None:
+            self.projection.setText(sm.view_text(self.view_combo.currentData()))
