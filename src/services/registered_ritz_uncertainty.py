@@ -17,6 +17,10 @@ Two things are reported, and kept apart:
 * RANGES: for an input whose range the user stated, the estimates at its two ends, the other inputs at their nominal
   values. A range is a deterministic interval of one input. It is not a confidence interval, the inputs are not
   combined, and no accuracy of the estimate is derived from it. An input without a stated range is NOT_ASSESSED.
+  What the two ends say about the values BETWEEN them differs (PMI-01C3). The exact scalings with the mass and the
+  thickness, q = q0 (x / x0)^p with a fixed p, are monotonic (or constant), so their extrema over the whole range lie at
+  its ends. A refit at another length, width or nu12 has no such property: its response may have an extremum inside the
+  range, and the two refits are endpoint evaluations only, no bound over the range.
 
 Every value belongs to ONE minimum of the fit (PMI-01C1). A search returns its lowest-cost minimum, and a changed input
 can make another minimum the lowest one. Each minimum of the nominal result (the hypothesis A, and B when the axes are
@@ -64,7 +68,16 @@ NOT_QUANTIFIED = (
     "covered by any range below.",
     "The measured frequencies and shapes: their own errors are not propagated.",
 )
-STATEMENT = ("Deterministic one-input-at-a-time ranges and local sensitivities of a research estimate. They are not "
+# what the "low", "high" and "largest_change" of an envelope entry stand for (PMI-01C3)
+MONOTONIC_SCALING, ENDPOINTS_ONLY = "EXTREMA_OVER_THE_RANGE_BY_EXACT_MONOTONIC_SCALING", "ENDPOINT_EVALUATIONS_ONLY"
+SCOPES = {
+    MONOTONIC_SCALING: ("exact monotonic scaling: the extrema over the whole stated range lie at its ends (for the "
+                        "homogeneous plate and what is held)"),
+    ENDPOINTS_ONLY: ("the lowest and the highest of the two estimates at the ends of the stated range; nothing between the ends was "
+                     "evaluated, so they are no bound over the range"),
+}
+STATEMENT = ("Deterministic estimates at the stated ends of one input at a time, and local sensitivities, of a research "
+             "estimate. Only the exact mass and thickness scalings bound the values between the ends. They are not "
              "statistical confidence intervals, they are not combined into one accuracy, and they do not establish any "
              "material property.")
 
@@ -360,14 +373,31 @@ def _difference(low: Mapping, high: Mapping, span: float) -> tuple:
     return {q: math.log(high["values"][q] / low["values"][q]) / span for q in QUANTITIES}, ""
 
 
+def envelope_scope(name: str) -> str:
+    """What the aggregate of the two ends of a range of this input says: the mass and the thickness are always scaled
+    exactly by a power (``exact_rows``), every other input is refitted at the two ends."""
+    return MONOTONIC_SCALING if name in ("mass", "thickness") else ENDPOINTS_ONLY
+
+
+def both_ends(rows: Sequence[Mapping]) -> bool:
+    """Whether the rows of one range (one input, one assumption, one hypothesis) are its low and its high end, both
+    assessed with a finite value of every quantity. Without that there is no aggregate of the two."""
+    return sorted(r["bound"] for r in rows) == ["high", "low"] and all(
+        r["status"] == ASSESSED and r["values"] and r["change"]
+        and all(math.isfinite(part[q]) for part in (r["values"], r["change"]) for q in QUANTITIES) for r in rows)
+
+
 def _envelope(rows: Sequence[Mapping]) -> list:
-    """The lowest and highest value over the two ends of each stated range; only when both ends are assessed."""
+    """The lowest and the highest of the values at the two ends of each stated range, and the largest change from the
+    nominal estimate there; only when both ends are assessed. ``scope`` says whether these are the extrema over the
+    whole range (exact monotonic scaling) or of the two evaluated ends only."""
     envelope = []
     for name, _attribute, _unit in INPUTS:
         for assumption in sorted({r["assumption"] for r in rows if r["input"] == name}):
-            found = [r for r in rows if r["input"] == name and r["assumption"] == assumption and r["values"]]
-            if len(found) == 2:
-                envelope.append({"input": name, "assumption": assumption,
+            found = [r for r in rows if r["input"] == name and r["assumption"] == assumption]
+            if both_ends(found):
+                scope = envelope_scope(name)
+                envelope.append({"input": name, "assumption": assumption, "scope": scope, "basis": SCOPES[scope],
                                  "low": {q: min(r["values"][q] for r in found) for q in QUANTITIES},
                                  "high": {q: max(r["values"][q] for r in found) for q in QUANTITIES},
                                  "largest_change": max(abs(v) for r in found for v in r["change"].values())})
@@ -526,6 +556,14 @@ def check(uncertainty) -> Optional[dict]:
                if key not in uncertainty]
     if missing:
         raise rft.TuningRefused(f"The uncertainty part is incomplete: {', '.join(missing)} missing.")
+    try:
+        for part in (uncertainty, *(uncertainty.get("alternatives") or ())):
+            for item in part["envelope"]:  # "scope" is absent in a part saved before PMI-01C3
+                if item.get("scope", envelope_scope(item["input"])) != envelope_scope(item["input"]):
+                    raise rft.TuningRefused(f"The uncertainty part contradicts itself: the {item['input']} aggregate is not "
+                                            "of the kind it names.")
+    except (KeyError, TypeError, AttributeError) as error:
+        raise rft.TuningRefused(f"The uncertainty part is incomplete ({type(error).__name__}: {error}).") from None
     if "minimum_tracking" in uncertainty:  # absent in a part saved before PMI-01C1
         try:
             for part in uncertainty["alternatives"]:
@@ -538,6 +576,7 @@ def check(uncertainty) -> Optional[dict]:
     return uncertainty
 
 
-__all__ = ["ABSOLUTE", "ASSESSED", "DENSITY_HELD", "EARLIER_SCHEMA", "EXACT", "HYPOTHESES", "INPUTS", "LOGARITHMIC", "MASS_HELD",
+__all__ = ["ABSOLUTE", "ASSESSED", "DENSITY_HELD", "EARLIER_SCHEMA", "ENDPOINTS_ONLY", "EXACT", "HYPOTHESES", "INPUTS",
+           "LOGARITHMIC", "MASS_HELD", "MONOTONIC_SCALING", "SCOPES", "both_ends", "envelope_scope",
            "NOT_ASSESSED", "NOT_QUANTIFIED", "NU12_STEP", "QUANTITIES", "REFIT", "SCHEMA", "STATEMENT", "STEP", "TRACKING_STATEMENT", "check",
            "exact_rows", "nu12_step", "quantities", "range_problems", "run_uncertainty"]

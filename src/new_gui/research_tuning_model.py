@@ -1159,9 +1159,11 @@ def open_saved_registered(path) -> tuple:
 RANGES_TITLE = "Uncertainty ranges of these inputs (optional)"
 RANGES_NOTE = ("State a lowest and a highest value only where you know them (the same units as above). Nothing is assumed "
                "for an input left empty: it is shown as NOT_ASSESSED. A range is one input's interval, not a confidence "
-               "interval.")
+               "interval. For the length, the width and nu12 only its two ends are evaluated.")
 UNCERTAINTY_NOTE = ("One input is changed at a time and the same fit is repeated, or the exact scaling of the homogeneous "
-                    "plate is used. The ranges are not combined and give no accuracy of the estimate.")
+                    "plate is used. The ranges are not combined and give no accuracy of the estimate. The mass and the "
+                    "thickness scale exactly and monotonically, so their extrema lie at the ends of the range. For the "
+                    "length, the width and nu12 only the two ends are evaluated: they are no bound over the range.")
 UNCERTAINTY_NONE = ("NOT_ASSESSED: the sensitivity and the stated ranges were not calculated for this result. Press "
                     "\"Assess input sensitivity and ranges\".")
 SUMMARY_FILTER = "Research summary (*.txt)"
@@ -1240,7 +1242,28 @@ def uncertainty_sensitivity_rows(uncertainty: dict) -> tuple:
 RANGE_HEADERS = ("Input at", "What is held", "How") + tuple(f"{QUANTITY_CAPTIONS[q]} change" for q in rru.QUANTITIES)
 
 
+def _range_groups(uncertainty: dict) -> list:
+    """(the words before the input, the input, what is held, its rows) of every stated range, in the order of the inputs:
+    one group for each hypothesis and each assumption. Nothing is merged across them."""
+    groups = {}
+    for whose, item in _hypothesis_items(uncertainty, "ranges"):
+        groups.setdefault((whose, item["input"], item["assumption"]), []).append(item)
+    return [(*key, rows) for key, rows in groups.items()]
+
+
+def _missing_ends(rows: list) -> str:
+    done = {item["bound"] for item in rows if item["status"] == rru.ASSESSED}
+    missing = [bound for bound in ("low", "high") if bound not in done]
+    return "both ends are" if len(missing) == 2 else f"the {missing[0]} end is" if missing else "an end is"
+
+
+ENDPOINTS_NOTE = ("Endpoint evaluations: nothing between the ends of these ranges was evaluated. The response may have a larger "
+                  "extremum inside a range, so the endpoint changes are no bound over it.")
+
+
 def uncertainty_range_rows(uncertainty: dict) -> tuple:
+    """The estimates at the ends, then one row for each range with the lowest and the highest change there; it is given only
+    when both ends are assessed, and says whether it holds for the whole range or for the two ends."""
     rows = []
     for whose, item in _hypothesis_items(uncertainty, "ranges"):
         unit = f" {item['unit']}" if item["unit"] else ""
@@ -1253,6 +1276,16 @@ def uncertainty_range_rows(uncertainty: dict) -> tuple:
                 else " (that refit is diagnostic only)")
         rows.append((head, item["assumption"], item["method"] + note)
                     + tuple(f"{item['change'][q]:+.2%}" for q in rru.QUANTITIES))
+    for whose, name, assumption, found in _range_groups(uncertainty):
+        scope = rru.envelope_scope(name)
+        head = f"{whose}{INPUT_CAPTIONS[name]}, " + ("extrema over the stated range" if scope == rru.MONOTONIC_SCALING else
+                                                    "endpoint extrema")
+        if rru.both_ends(found):
+            changes = [[item["change"][q] for item in found] for q in rru.QUANTITIES]
+            cells = tuple(f"{min(pair):+.2%} to {max(pair):+.2%}" for pair in changes)
+        else:
+            cells = (f"NOT_ASSESSED: {_missing_ends(found)} not assessed",) + ("—",) * (len(rru.QUANTITIES) - 1)
+        rows.append((head, assumption, rru.SCOPES[scope]) + cells)
     return tuple(rows)
 
 
@@ -1291,16 +1324,30 @@ def minimum_tracking_text(uncertainty: dict) -> str:
 
 
 def uncertainty_text(uncertainty: Optional[dict]) -> str:
-    """One paragraph for the summary: what was assessed, the largest one-input change, and what was not assessed."""
+    """One paragraph for the summary: what was assessed, the largest one-input change, and what was not assessed. The
+    change of an exact monotonic scaling holds over the stated range; that of the refits is the largest one evaluated at
+    the two ends (PMI-01C3), also for a part saved by an earlier version."""
     if not uncertainty:
         return UNCERTAINTY_NONE
     stated = [i for i in uncertainty["inputs"] if i["status"] == rru.ASSESSED]
     missing = [INPUT_CAPTIONS[i["input"]] for i in uncertainty["inputs"] if i["status"] != rru.ASSESSED]
     parts = []
-    for whose, item in _hypothesis_items(uncertainty, "envelope"):
-        parts.append(f"{whose}{INPUT_CAPTIONS[item['input']]} over its stated range ({item['assumption']}): estimates move by up "
-                     f"to {item['largest_change']:.2%}")
-    text = ("; ".join(parts) + ". " if parts else "")
+    endpoints = False
+    for whose, name, assumption, rows in _range_groups(uncertainty):
+        head = whose + INPUT_CAPTIONS[name]
+        if not rru.both_ends(rows):
+            parts.append(f"{head} at the ends of its stated range ({assumption}): no endpoint extrema, {_missing_ends(rows)} "
+                         "NOT_ASSESSED")
+            continue
+        largest = max(abs(item["change"][q]) for item in rows for q in rru.QUANTITIES)
+        if rru.envelope_scope(name) == rru.MONOTONIC_SCALING:
+            parts.append(f"{head} over its stated range ({assumption}): exact monotonic scaling, estimates move by up to "
+                         f"{largest:.2%}")
+        else:
+            endpoints = True
+            parts.append(f"{head} at the two ends of its stated range ({assumption}): largest evaluated endpoint change "
+                         f"{largest:.2%}")
+    text = ("; ".join(parts) + ". " if parts else "") + (ENDPOINTS_NOTE + " " if endpoints else "")
     text += ("No range stated for: " + ", ".join(missing) + " (NOT_ASSESSED). " if missing else "")
     if not stated:
         text = "No input range was stated: every range is NOT_ASSESSED. Local sensitivities are listed below. "

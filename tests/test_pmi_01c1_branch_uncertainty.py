@@ -329,8 +329,8 @@ class SavedTests(_Two):
         for words in ("Minimum A: nu12", "Minimum B: nu12", "another minimum had the lower cost", "none is chosen"):
             self.assertIn(words, text)
         rows = [row[0] for row in rm.uncertainty_range_rows(block["uncertainty"])]
-        self.assertEqual(sum(head.startswith("Minimum A: ") for head in rows), 4)
-        self.assertEqual(sum(head.startswith("Minimum B: ") for head in rows), 4)
+        for label in ("A", "B"):  # two ends and one aggregate for each of nu12 and the mass
+            self.assertEqual(sum(head.startswith(f"Minimum {label}: ") for head in rows), 6)
 
     def test_an_earlier_part_opens_with_its_numbers_and_says_what_was_not_checked(self):
         for schema in (rru.SCHEMA, rru.EARLIER_SCHEMA):
