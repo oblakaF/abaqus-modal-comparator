@@ -15,11 +15,12 @@ vectors, ``registered_ritz_estimation.BranchTracker``) when the order of the mod
 that tracking and, when the measurement points are documented, as a shape diagnostic; it is never part of the fit.
 
 A unique nu is reported only when the measured modes resolve it: the profile must have its lowest minimum inside the
-range, the two unknowns must be numerically distinguishable (the tuning service's own practical-rank rule) and no other
-minimum may fit within the tuning service's own diagnostic level. Otherwise the result says NU_NOT_RESOLVED, lists the
-competing or boundary solutions, and gives E and the bending stiffness D over the nu that cannot be told apart, by
-separate region of the sampled profile (``supported_regions``). D is
-what a plate's frequencies fix best; E and nu separately rest on how differently the modes react to nu.
+range and in the one region of nu that it supports (PMI-01C2-ISO-F1), the two unknowns must be numerically
+distinguishable (the tuning service's own practical-rank rule) and no other minimum may fit within the tuning service's
+own diagnostic level. Otherwise the result says NU_NOT_RESOLVED, lists the competing or boundary solutions, and gives E
+and the bending stiffness D over the nu that cannot be told apart, by separate region of the sampled profile
+(``supported_regions``). D is what a plate's frequencies fix best; E and nu separately rest on how differently the
+modes react to nu.
 
 Every result is a conditional research estimate of the ideal model: a thin, flat, homogeneous, isotropic rectangle,
 free on all edges. It is not a material property.
@@ -310,6 +311,14 @@ def _regions_text(regions: Sequence[Mapping]) -> str:
     return ", ".join(f"[{r['nu'][0]:.3f}, {r['nu'][1]:.3f}]" for r in regions)
 
 
+def _supports(points: Sequence[Mapping], regions: Sequence[Mapping], best: Mapping, level: float) -> bool:
+    """Whether the profile supports the reported point: it is evidence itself, it lies in a supported region, and no
+    failed or lost profile point stands at the same nu (``COINCIDENT_NU``)."""
+    return (_state(best, level) == "" and any(r["nu"][0] <= best["nu"] <= r["nu"][1] for r in regions)
+            and not any(_state(p, math.inf) for p in points
+                        if _finite(p.get("nu")) and abs(p["nu"] - best["nu"]) <= COINCIDENT_NU))
+
+
 def resolution(mode: str, minima: Sequence[Mapping], points: Sequence[Mapping], rank: Optional[Mapping]) -> dict:
     """Whether a unique nu may be reported, from the profile alone and with existing levels only."""
     if mode == NU_FIXED:
@@ -350,6 +359,14 @@ def resolution(mode: str, minima: Sequence[Mapping], points: Sequence[Mapping], 
     if best["lost_fit_records"]:
         reasons.append("FIT record(s) " + ", ".join(map(str, best["lost_fit_records"])) + " are compared with a branch that "
                        "was not followed from the reference nu to the estimated nu.")
+    if not regions:
+        reasons.append("No nu of the sampled profile is supported at the diagnostic level: there is no evidence for a unique nu.")
+    elif len(regions) > 1:
+        reasons.append(f"The profile supports {len(regions)} separate regions of nu at the diagnostic level: no unique nu, "
+                       "however many minima are listed.")
+    if regions and not best["lost_fit_records"] and not _supports(points, regions, best, level):
+        reasons.append(f"The reported lowest point (nu = {best['nu']:g}) is not supported by the profile: it, or the profile "
+                       "at the same nu, has no finite result or a FIT branch that was not followed.")
     notes = []
     if len(touches) == 1 and not best["boundary"]:
         notes.append(f"At the diagnostic level ({level:.1%} FIT RMS) the FIT records do not exclude the {touches[0]} end of "
@@ -607,8 +624,8 @@ def statements(block: Mapping) -> list:
             "minimum was refined in its own bracket." if block["nu_mode"] == NU_ESTIMATED else
             "nu was declared and held.")],
         ["2. Identifiability of nu", resolved["verdict"],
-         (" ".join(resolved["reasons"]) or "the lowest minimum is inside the range, E and nu are distinguishable and no "
-                                          "other minimum fits within the diagnostic level")
+         (" ".join(resolved["reasons"]) or "the lowest minimum is inside the range and in the only supported region of nu, E "
+                                          "and nu are distinguishable and no other minimum fits within the diagnostic level")
          + ("" if rank is None else f" Practical rank {rank['practical_rank']} of 2, condition number "
                                     f"{rank['condition_number']:.4g}; spread of d ln f / d nu over the FIT records "
                                     f"{rank['spread_of_d_ln_f_d_nu']:.3f}.")],

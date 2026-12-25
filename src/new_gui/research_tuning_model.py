@@ -2560,7 +2560,9 @@ def isotropic_notes_text(block: dict) -> str:
             "no sampled nu is supported" if not regions else "the FIT records do not tell apart " + texts[0]
             if len(regions) == 1 else f"the FIT records support {len(regions)} separate regions, not one range: "
             + "; ".join(texts)) + ". This is not a confidence interval. " + span["sampling"])
-    if rank and rank.get("statistical_sd"):
+    if rank and rank.get("statistical_sd") and resolved["verdict"] == sip.NU_NOT_RESOLVED:
+        parts.append("Statistical SD: not given, nu is not resolved.")
+    elif rank and rank.get("statistical_sd"):
         parts.append(f"Statistical SD (conditional on the model and the correspondence): nu ±{rank['statistical_sd']['nu']:.4f}, "
                      f"E ±{math.exp(rank['statistical_sd']['ln_E']) - 1.0:.2%}.")
     if rank:
@@ -4116,7 +4118,10 @@ def nu_tiles(block: dict) -> tuple:
     for name, value, kind, span, _stat in nu_quantity_rows(block):
         resolved = value != "NOT RESOLVED"
         shown = f"range {span}" if count < 2 else f"range in {count} separate regions"
-        tiles.append((name, value if resolved else shown, kind if resolved else "NOT RESOLVED, range shown",
+        if not count:
+            shown = "no supported range"
+        tiles.append((name, value if resolved else shown, kind if resolved else
+                      "NOT RESOLVED, " + ("range shown" if count else "no supported range"),
                       PLAIN if resolved and "DIAGNOSTIC" not in kind else WARN))
     quality = block["fit_quality"]
     tiles.append(("FIT residual RMS", _rms(quality["fit_rms_ln"]),

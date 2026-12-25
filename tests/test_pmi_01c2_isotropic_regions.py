@@ -176,6 +176,47 @@ class EmptyTests(unittest.TestCase):
         self.assertTrue(any("No nu is supported" in note for note in found["notes"]))
 
 
+class VerdictTests(unittest.TestCase):
+    """PMI-01C2-ISO-F1: a unique nu only where the profile supports one region and the reported point in it."""
+
+    @staticmethod
+    def near(nu) -> float:
+        return 0.1 * LEVEL + 0.2 * abs(nu - 0.3)
+
+    def refused(self, found, text, regions) -> None:
+        self.assertEqual(found["verdict"], sip.NU_NOT_RESOLVED)
+        self.assertEqual(len(spans(found)), regions)
+        self.assertEqual(len(found["reasons"]), 1, found["reasons"])  # nothing else refuses it
+        self.assertIn(text, found["reasons"][0])
+
+    def test_one_supported_region_with_its_minimum_stays_resolved(self):
+        for minima in (None, [point(0.3041, 0.05 * LEVEL)]):
+            found = resolved(grid(self.near), minima)
+            self.assertEqual((found["verdict"], found["reasons"], len(spans(found))), (sip.NU_RESOLVED, [], 1))
+
+    def test_two_regions_with_one_listed_minimum_are_not_resolved(self):
+        self.refused(resolved(grid(two_basins)), "2 separate regions of nu", 2)
+        points = [point(p["nu"], p["fit_rms_ln"], lost=(3,) if p["nu"] == 0.33 else ()) for p in grid(self.near)]
+        self.refused(resolved(points), "2 separate regions of nu", 2)  # one basin, cut by a lost branch
+
+    def test_no_supported_region_is_not_resolved(self):
+        self.refused(resolved([], [point(0.3, 0.1 * LEVEL)]), "No nu of the sampled profile is supported", 0)
+        failed = point(0.3, 0.1 * LEVEL)
+        failed["E"] = math.nan
+        self.refused(resolved(grid(lambda nu: 2.5 * LEVEL), [failed]), "No nu of the sampled profile is supported", 0)
+
+    def test_an_unsupported_best_point_is_not_resolved(self):
+        points = grid(lambda nu: 2.5 * LEVEL)
+        best = point(0.3, 0.1 * LEVEL)
+        for bad in (point(0.3, 0.05 * LEVEL, lost=(3,)), point(0.3, math.nan)):
+            points[GRID.index(0.3)] = bad  # the profile at the nu of the best point is no evidence
+            self.refused(resolved(points, [best]), "is not supported by the profile", 1)
+        points[GRID.index(0.3)] = point(0.3, 0.1 * LEVEL)
+        failed = point(0.3, 0.1 * LEVEL)
+        failed["D"] = math.nan
+        self.refused(resolved(points, [failed]), "is not supported by the profile", 1)
+
+
 class ResultTests(unittest.TestCase):
     """A 300 x 200 mm plate with E = 42.1 GPa and nu = 0.31, estimated once with its shapes left out."""
 
@@ -257,6 +298,49 @@ class ResultTests(unittest.TestCase):
         self.assertEqual({t[2] for t in rm.isotropic_tiles(block)[:3]}, {"NOT RESOLVED, no supported range"})
         self.assertIn("no sampled nu is supported", rm.isotropic_summary_text(block))
         self.assertIn("FIT branch not followed", rm.isotropic_minima_rows(block)[0][7])
+
+    def one_minimum(self) -> dict:
+        """Two supported regions, only the lowest minimum listed."""
+        block = self.replaced(grid(two_basins, lambda nu: 1.0e4 + 1.0e3 * nu))
+        block["minima"] = block["minima"][:1]
+        return sip.complete(block)
+
+    def test_two_regions_with_one_minimum_withhold_the_unique_values(self):
+        block = self.one_minimum()
+        self.assertEqual((block["nu_resolution"]["verdict"], len(block["minima"])), (sip.NU_NOT_RESOLVED, 1))
+        self.assertEqual(block["nu_resolution"]["competing"], [])
+        values = {row["quantity"]: row for row in block["quantities"]}
+        self.assertNotIn("G", values)
+        for key in ("nu", "E", "D"):
+            self.assertEqual((values[key]["value"], len(values[key]["regions"])), (None, 2))
+        self.assertEqual(block["presentation"]["verdict"], sip.DIAGNOSTIC_ONLY)
+        self.assertIn("2 separate regions of nu", block["statements"][1][2])
+        self.assertIsNotNone(block["identifiability"]["statistical_sd"])  # the calculated value stays in the record
+        self.assertIn("Statistical SD: not given, nu is not resolved.", rm.isotropic_notes_text(block))
+        self.assertIn("Statistical SD (conditional on the model", rm.isotropic_notes_text(self.block))
+        self.assertNotIn("nu ±", rm.isotropic_summary_text(block))
+
+    def test_holdout_values_do_not_change_the_refusal(self):
+        block = self.one_minimum()
+        moved = copy.deepcopy(block)
+        for k, p in enumerate(moved["profile"]):
+            p["holdout_rms_ln"] = 0.001 * k
+        self.assertEqual(sip.complete(moved)["nu_resolution"], block["nu_resolution"])
+
+    def test_a_file_saved_as_resolved_opens_as_not_resolved_without_a_calculation(self):
+        block = self.one_minimum()
+        document = json.loads(json.dumps(sip.export_document(block)))
+        document[sip.EXPORT_KEY]["nu_resolution"].update(verdict=sip.NU_RESOLVED, reasons=[])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "earlier.json"
+            path.write_text(json.dumps(document), encoding="utf-8")
+            before = path.read_bytes()
+            stop = AssertionError("a saved result is not calculated again")
+            with mock.patch.object(sip, "point", side_effect=stop), mock.patch.object(rre, "_solve", side_effect=stop):
+                opened = rm.open_isotropic(path)
+            self.assertEqual(path.read_bytes(), before)
+        for key in ("profile", "minima", "best", "identifiability", "nu_resolution", "quantities", "presentation"):
+            self.assertEqual(json.loads(json.dumps(opened[key])), json.loads(json.dumps(block[key])), key)
 
     def earlier(self, block) -> dict:
         """The document as an earlier version saved it: one span, no regions."""

@@ -841,6 +841,14 @@ def regions_text(regions: Sequence[Mapping]) -> str:
                      f"{words[r['ends']['upper']]})" for r in regions)
 
 
+def _supports(points: Sequence[Mapping], regions: Sequence[Mapping], best: Mapping) -> bool:
+    """Whether the profile supports the reported point, the first minimum: it stands in a region (so it is admissible,
+    finite and within the level) and no inadmissible or failed profile point stands at the same nu12
+    (``CROSSING_XTOL``)."""
+    return any(1 in r["minima"] for r in regions) and not any(
+        abs(p["nu"] - best["nu"]) <= CROSSING_XTOL and not _usable(p) for p in points)
+
+
 def diagnostic_range(points: Sequence[Mapping], level: float, minima: Sequence[Mapping] = ()) -> dict:
     """The admissible nu12 of the profile (with its refined admissible minima) whose refitted FIT RMS stays within
     ``level``, as separate ``regions``. ``nu12`` and the other quantities at the top are the outer extrema over all
@@ -916,6 +924,15 @@ def resolution(minima: Sequence[Mapping], rejected: Sequence[Mapping], points: S
         reasons.append(f"At the diagnostic level ({level:.1%} FIT RMS) the FIT records fit " + (
             "over the WHOLE range of nu12: every searched node lies within it." if len(regions) == 1 else
             f"at both ends of the searched range of nu12, but only in {len(regions)} separate regions, not between them."))
+    if not regions:
+        reasons.append("No nu12 of the sampled profile is supported at the diagnostic level: there is no evidence for a "
+                       "unique nu12.")
+    elif len(regions) > 1:
+        reasons.append(f"The profile supports {len(regions)} separate regions of nu12 at the diagnostic level: no unique nu12, "
+                       "however many minima are listed.")
+    if regions and best["admissible"] and not _supports(points, regions, best):
+        reasons.append(f"The reported lowest point (nu12 = {best['nu']:g}) is not supported by the profile: it, or the profile "
+                       "at the same nu12, is inadmissible or has no finite result.")
     if best["lost_fit_records"]:
         reasons.append("FIT record(s) " + ", ".join(map(str, best["lost_fit_records"])) + " are compared with a branch that "
                        "was not followed from the reference point.")

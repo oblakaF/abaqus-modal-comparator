@@ -137,6 +137,43 @@ class EmptyTests(unittest.TestCase):
             self.assertIsNone(onp._interval(points, 1.0, None, best)["nu12"])
 
 
+class VerdictTests(unittest.TestCase):
+    """PMI-01C2-ISO-F1: a unique nu12 only where the profile supports one region and the reported point in it."""
+
+    @staticmethod
+    def near(nu) -> float:
+        return 0.1 * LEVEL + 0.1 * abs(nu - 0.3)
+
+    def refused(self, found, text, regions) -> None:
+        self.assertEqual(found["verdict"], onp.NU_NOT_RESOLVED)
+        self.assertEqual(len(found["diagnostic_range"]["regions"]), regions)
+        self.assertEqual(len(found["reasons"]), 1, found["reasons"])  # nothing else refuses it
+        self.assertIn(text, found["reasons"][0])
+
+    def test_one_supported_region_with_its_minimum_stays_resolved(self):
+        for minima in (None, [point(0.3041, 0.05 * LEVEL)]):
+            found = resolved(grid(self.near), minima)
+            self.assertEqual((found["verdict"], found["reasons"]), (onp.NU_RESOLVED, []))
+            self.assertEqual(len(found["diagnostic_range"]["regions"]), 1)
+
+    def test_two_regions_with_one_listed_minimum_are_not_resolved(self):
+        self.refused(resolved(grid(two_basins)), "2 separate regions of nu12", 2)
+        self.refused(resolved(grid(self.near, bad=((0.35, 0.35),))), "2 separate regions of nu12", 2)
+
+    def test_no_supported_region_is_not_resolved(self):
+        self.refused(resolved([], [point(0.3, 0.1 * LEVEL)]), "No nu12 of the sampled profile is supported", 0)
+        failed = point(0.3, 0.1 * LEVEL, cost=math.nan)
+        self.refused(resolved(grid(lambda nu: 2.0 * LEVEL), [failed]), "No nu12 of the sampled profile is supported", 0)
+
+    def test_an_unsupported_best_point_is_not_resolved(self):
+        failed = point(0.31, 0.05 * LEVEL, cost=math.nan)
+        self.refused(resolved(grid(self.near), [failed]), "is not supported by the profile", 1)
+        points = grid(lambda nu: 2.0 * LEVEL)
+        for bad in (point(0.3, 0.05 * LEVEL, False), point(0.3, math.nan)):
+            points[GRID.index(0.3)] = bad  # the profile at the nu12 of the best point is no evidence
+            self.refused(resolved(points, [point(0.3, 0.1 * LEVEL)]), "is not supported by the profile", 1)
+
+
 class RefinedMinimumTests(unittest.TestCase):
     def test_a_minimum_between_two_nodes_is_a_region_of_its_own(self):
         off = point(0.3123, 0.1 * LEVEL)
@@ -421,6 +458,51 @@ class SavedTests(unittest.TestCase):
         for change, text in ((across, "it crosses the profile point"), (through, "a refit that is no evidence")):
             with self.assertRaisesRegex(rft.TuningRefused, text):
                 self.reopened(change)
+
+    @staticmethod
+    def second_region(saved) -> None:
+        """The profile point next to nu12 = -0.25 fits within the level too, with no minimum listed there."""
+        p = min(saved["profile"], key=lambda p: abs(p["nu"] + 0.25))
+        p["residual"] = {record: 0.5 * value for record, value in p["residual"].items()}
+        p.update(cost=0.25 * p["cost"], fit_rms_ln=0.5 * p["fit_rms_ln"], holdout_rms_ln=0.5 * p["holdout_rms_ln"])
+        saved["minima"] = saved["minima"][:1]
+
+    def test_two_regions_with_one_minimum_withhold_constants_and_intervals_also_in_a_saved_file(self):
+        document = json.loads(json.dumps(rm.nu_export_document(self.block, self.source)))
+        self.assertEqual(document["profile"][onp.EXPORT_KEY]["nu_resolution"]["verdict"], onp.NU_RESOLVED)
+        self.second_region(document["profile"][onp.EXPORT_KEY])  # the saved verdict still says resolved
+        with tempfile.TemporaryDirectory() as folder:
+            path, again = Path(folder) / "earlier.json", Path(folder) / "again.json"
+            path.write_text(json.dumps(document), encoding="utf-8")
+            before = path.read_bytes()
+            stop = AssertionError("a saved result is not calculated again")
+            with mock.patch.object(onp, "run_profile", side_effect=stop), mock.patch.object(rre, "_solve", side_effect=stop), \
+                    mock.patch.object(onp, "_interval", side_effect=stop):
+                block, source = rm.open_nu(path)
+                rm.write_nu(block, source, again)
+                self.assertEqual(rm.open_nu(again)[0], block)
+            self.assertEqual(path.read_bytes(), before)
+        found = block["nu_resolution"]
+        self.assertEqual((found["verdict"], len(found["diagnostic_range"]["regions"]), len(block["minima"])),
+                         (onp.NU_NOT_RESOLVED, 2, 1))
+        self.assertEqual(len(found["reasons"]), 1, found["reasons"])
+        self.assertIsNone(block["engineering_constants"]["best"])
+        declared = block["statistics"]["declared_sd"]
+        self.assertEqual((declared["justified"], declared["not_justified_because"]), (False, ["nu12 is not resolved"]))
+        self.assertEqual(block["interval_evidence"], self.block["interval_evidence"])  # the calculated evidence stays
+        rows = {row[0]: row for row in rm.nu_quantity_rows(block)}
+        for name in ("E1 = E2 (MPa)", "G12 (MPa)", "nu12"):
+            self.assertEqual(rows[name][1], "NOT RESOLVED")
+            self.assertIn(" or ", rows[name][3])
+        self.assertEqual(rows["nu12"][4], "not given: not statistically justified")
+        self.assertEqual(self.row(block)[2], "not given")
+
+    def test_without_a_region_the_tiles_name_no_range(self):
+        block = copy.deepcopy(self.block)
+        block["nu_resolution"] = resolved([], [point(0.3, 0.1 * LEVEL)])
+        block["engineering_constants"]["best"] = None
+        self.assertEqual({t[0]: t for t in rm.nu_tiles(block)}["nu12"][1:3],
+                         ("no supported range", "NOT RESOLVED, no supported range"))
 
     def test_the_page_and_the_report_show_the_regions_apart(self):
         block = copy.deepcopy(self.block)
