@@ -14,9 +14,17 @@ name: Python tests
 # CI-FAST-01. When which jobs run:
 #   ordinary branch push ........ linux focused checks (Python 3.14, NOT the full regression) + windows-supervisor.
 #   pull request, push to main,
-#   manual run, tag full-ci-* ... the full Linux matrix (3.11 and 3.14) + windows-supervisor, unchanged.
+#   manual run, tag full-ci-* ... the full Linux matrix (3.11 and 3.14) + windows-supervisor, unchanged, and the
+#                                 parallel full suite (below).
 # A full run on any feature-branch SHA without a PR or a merge: git tag full-ci-<name> <sha> && git push origin full-ci-<name>.
 # workflow_dispatch appears in the Actions tab only once this file is on the default branch.
+
+# CI-FAST-FULL-02. The full suite a second time, in 8 parallel shards for each Python version, for an answer in minutes:
+#   full-shard ................ one shard: whole test files, balanced by tests/ci_timings.json. New files are included by
+#                               themselves (every shard discovers the whole suite; see tests/ci_shards.py).
+#   full-parallel ............. every discovered test occurrence has one accepted result, in one shard. THE result.
+#   full-equivalence .......... the same commit, serial against parallel: tests, outcomes, skips, run time.
+# The serial job "test" stays the validation before a merge; the shards do not replace it.
 
 on:
   push:
@@ -94,8 +102,10 @@ jobs:
             done ) &
           progress=$!
           set +e
-          python -X faulthandler tests/ci_run_suite.py --trace refcount-trace.jsonl --memory memory-trace.jsonl 2>&1 | tee test-results.txt
+          python -X faulthandler tests/ci_run_suite.py --trace refcount-trace.jsonl --memory memory-trace.jsonl \
+            --occurrences occurrences.jsonl 2>&1 | tee test-results.txt
           code=${PIPESTATUS[0]}
+          printf '\n{"event": "exit", "code": %d}\n' "$code" >> occurrences.jsonl
           echo "{\"event\": \"shell_saw_the_process_end\", \"time\": $(date +%s.%3N), \"exit_code\": $code}" >> memory-trace.jsonl
           kill "$watch" "$progress" 2>/dev/null
           set -e
@@ -141,12 +151,184 @@ jobs:
             test-results.txt
             refcount-trace.jsonl
             memory-trace.jsonl
+            occurrences.jsonl
             qt-test-results.txt
             research-test-results.txt
             installed-packages.txt
             machine-before.json
             machine-after.json
             machine-watch.txt
+
+  full-shard:
+    # CI-FAST-FULL-02: one part of the full suite. A green shard alone proves nothing about the others: see full-parallel.
+    name: linux full suite, parallel (Python ${{ matrix.python }}, shard ${{ matrix.shard }}/8)
+    if: >-
+      github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/full-ci-')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.14"]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    env:  # as in the serial job
+      QT_QPA_PLATFORM: offscreen
+      NEW_GUI_REQUIRE_QT: "1"
+      PYTHONFAULTHANDLER: "1"
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: python -m pip install -r requirements.txt
+      - name: Install the new interface dependency (PySide6, offscreen Qt)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
+          python -m pip install -r requirements-new-gui.txt
+          python -m pip freeze | tee installed-packages.txt
+      - name: Guard - Signal.emit() keeps the reference counts of True and False
+        shell: bash
+        timeout-minutes: 5
+        env:
+          PROBE_QUICK: "1"
+        run: python -X faulthandler tests/ci_bool_refcount_probe.py
+      - name: Record the machine before the full suite (CI-LINUX-PERF-ROOT-CAUSE-1)
+        continue-on-error: true
+        shell: bash
+        run: python tests/ci_blas_threading_probe.py --rounds 0 --out machine-before.json --title "machine before the suite"
+      - name: Run this shard of the full suite (one process)
+        shell: bash
+        timeout-minutes: 40
+        run: |
+          ( while true; do
+              echo "$(date +%s) $(cut -d' ' -f1 /proc/loadavg) $(awk '/^MemAvailable/{a=$2} /^SwapFree/{s=$2} END{print a, s}' /proc/meminfo) $(head -1 /proc/stat)"
+              sleep 60
+            done > machine-watch.txt ) &
+          watch=$!
+          set +e
+          python -X faulthandler tests/ci_run_suite.py --trace refcount-trace.jsonl --memory memory-trace.jsonl \
+            --occurrences occurrences.jsonl --shard "${{ matrix.shard }}/8" --timings tests/ci_timings.json 2>&1 | tee test-results.txt
+          code=${PIPESTATUS[0]}
+          echo "{\"event\": \"shell_saw_the_process_end\", \"time\": $(date +%s.%3N), \"exit_code\": $code}" >> memory-trace.jsonl
+          printf '\n{"event": "exit", "code": %d}\n' "$code" >> occurrences.jsonl
+          kill "$watch" 2>/dev/null
+          set -e
+          python tests/ci_summary.py test-results.txt --group "Linux full suite (shard ${{ matrix.shard }}/8)" --exit-code "$code" \
+            --refcounts refcount-trace.jsonl
+      - name: Record the machine after the full suite (CI-LINUX-PERF-ROOT-CAUSE-1)
+        continue-on-error: true
+        if: always()
+        shell: bash
+        run: python tests/ci_blas_threading_probe.py --rounds 0 --out machine-after.json --title "machine after the suite" --watched machine-watch.txt
+      - name: What the memory trace of the full suite shows (CI-LINUX-MEMORY-ROOT-CAUSE-1)
+        continue-on-error: true
+        if: always()
+        shell: bash
+        run: python tests/ci_run_suite.py --summarise-memory memory-trace.jsonl
+      - name: Check that the new interface Qt tests run offscreen (none skipped)
+        if: always() && matrix.shard == 1
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          set +e
+          python -X faulthandler -m unittest discover -s tests -p "test_new_gui1_qt.py" -v 2>&1 | tee qt-test-results.txt
+          code=${PIPESTATUS[0]}
+          set -e
+          python tests/ci_summary.py qt-test-results.txt --group "NEW-GUI.1 Qt tests" --exit-code "$code" \
+            --min-tests 18 --no-skips
+      - name: Run M11 R6.5 research synthetic tests (no real data)
+        if: always() && matrix.shard == 1
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          set +e
+          python -X faulthandler -m unittest discover -s research/m11_r65 -v 2>&1 | tee research-test-results.txt
+          code=${PIPESTATUS[0]}
+          set -e
+          python tests/ci_summary.py research-test-results.txt --group "M11 R6.5 research tests" --exit-code "$code"
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-shard-results-${{ matrix.python }}-${{ matrix.shard }}
+          overwrite: true
+          path: |
+            test-results.txt
+            refcount-trace.jsonl
+            memory-trace.jsonl
+            occurrences.jsonl
+            qt-test-results.txt
+            research-test-results.txt
+            installed-packages.txt
+            machine-before.json
+            machine-after.json
+            machine-watch.txt
+
+  full-parallel:
+    # Fails on a missing shard, a missing or repeated test, a failure, a crash, a timeout or an incomplete record.
+    name: linux full suite, parallel (all shards, every discovered test accounted for)
+    needs: full-shard
+    if: >-
+      always() && (
+      github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/full-ci-'))) )
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: python-shard-results-*
+          path: shard-results
+      - name: Every discovered test occurrence has one accepted result
+        shell: bash
+        run: |
+          python tests/ci_shards.py verify shard-results --shards 8 --python 3.11 --python 3.14 --min-tests 4000 \
+            --jobs "${{ needs.full-shard.result }}" --timings-out measured-timings.json
+      - name: Upload the measured durations (to refresh tests/ci_timings.json)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: measured-timings
+          overwrite: true
+          path: measured-timings.json
+
+  full-equivalence:
+    # The same commit in one workflow run: the serial suite against the shards.
+    name: linux full suite, serial against parallel
+    needs: [test, full-shard]
+    if: >-
+      always() && (
+      github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/full-ci-'))) )
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: python-shard-results-*
+          path: shard-results
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: python-test-results-*
+          path: serial-results
+      - name: Compare tests, outcomes, skips and run time
+        shell: bash
+        run: python tests/ci_shards.py compare serial-results shard-results --shards 8 --python 3.11 --python 3.14
 
   focused:
     # CI-FAST-01: fast feedback on an ordinary branch push. FOCUSED CHECKS ONLY, NOT THE FULL REGRESSION: a green run

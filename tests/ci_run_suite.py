@@ -22,6 +22,9 @@ runs. ``--summarise-memory FILE`` reads such a trace (complete or cut short) and
 GUI-QT-DEFERRED-DELETE-FIX-1: after every test (its cleanups done) the Qt deletions that tests schedule with
 ``deleteLater()`` are delivered. Without a running event loop Qt never delivers them, and every window of every test
 stayed alive to the end of the process. Nothing of Qt is imported here: a suite that has not loaded Qt is run as before.
+
+CI-FAST-FULL-02: ``--occurrences FILE`` also records the discovered tests and the result of each one, and ``--shard K/N``
+runs one of N parts of the discovered suite (see tests/ci_shards.py). Without them nothing changes.
 """
 
 from __future__ import annotations
@@ -226,17 +229,38 @@ def main(argv=None) -> int:
     parser.add_argument("--collect", action="store_true")
     parser.add_argument("--memory", help="also write a per-test trace of this process's memory to this file")
     parser.add_argument("--summarise-memory", help="read a memory trace and print what it shows; runs no test")
+    parser.add_argument("--occurrences", help="also write the discovered tests and the result of each one to this file")
+    parser.add_argument("--shard", help="K/N: run only this part of the suite; needs --occurrences")
+    parser.add_argument("--timings", help="saved durations of the test files, for the balance of the shards")
     parser.add_argument("--title", default="", help="a prefix for the titles of the memory notices")
     args = parser.parse_args(argv)
     if args.summarise_memory:
         return summarise_memory(args.summarise_memory, args.title)
     if not args.trace:
         parser.error("--trace is required")
+    if args.shard and not args.occurrences:
+        parser.error("--shard needs --occurrences: a part of the suite has to say what it ran")
+    shard = (1, 1)
+    if args.occurrences:
+        import ci_shards
+        try:
+            shard = ci_shards.parse_shard(args.shard or "1/1")
+        except ValueError as error:
+            parser.error(str(error))
     faulthandler.enable()
     memory = MemoryTrace(open(args.memory, "w", encoding="utf-8")) if args.memory else None
     with open(args.trace, "w", encoding="utf-8") as trace:
         first = counts()
-        suite = unittest.TestLoader().discover(args.start)
+        loader = ci_shards.NamingLoader() if args.occurrences else unittest.TestLoader()
+        suite = loader.discover(args.start)
+        recorder = None
+        if args.occurrences:
+            units = ci_shards.units_of(suite, loader.names)
+            manifest = ci_shards.number(units)
+            chosen = ci_shards.plan(manifest, shard[1], ci_shards.read_timings(args.timings))[shard[0] - 1]
+            recorder = ci_shards.Recorder(open(args.occurrences, "w", encoding="utf-8"), manifest, shard, chosen)
+            if shard[1] > 1:
+                suite = unittest.TestSuite([units[k][1] for k in chosen])
         loaded = counts()
         trace.write(json.dumps({"python": sys.version.split()[0], "platform": sys.platform, "collect": args.collect,
                                 "at_start": list(first), "true": loaded[0], "false": loaded[1]}) + "\n")
@@ -244,7 +268,14 @@ def main(argv=None) -> int:
         if memory is not None:
             memory.marker("start", tests_loaded=suite.countTestCases())
             atexit.register(memory.marker, "process_exit")  # the last thing this process can say; the file stays open
-        result = unittest.TextTestRunner(verbosity=2, resultclass=tracing_result(trace, args.collect, memory)).run(suite)
+        resultclass = tracing_result(trace, args.collect, memory)
+        if recorder is not None:
+            resultclass = ci_shards.recording(resultclass, recorder)
+            recorder.begin()
+        result = unittest.TextTestRunner(verbosity=2, resultclass=resultclass).run(suite)
+        if recorder is not None:
+            recorder.end(result)
+            recorder.stream.close()
         if memory is not None:
             memory.marker("runner_returned", threads=", ".join(sorted(
                 f"{t.name}{'' if t.daemon else ' (not daemon)'}" for t in threading.enumerate() if t is not threading.main_thread())))
