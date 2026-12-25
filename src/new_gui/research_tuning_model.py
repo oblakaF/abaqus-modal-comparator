@@ -4027,8 +4027,28 @@ def _region_spans(rng: dict, key: str, form: str) -> str:
 
 NU_REGION_END_TEXT = {onp.END_OF_RANGE: "end of the searched range", onp.ABOVE_LEVEL: "above the level",
                       onp.INADMISSIBLE_POINT: "inadmissible (not evidence)", onp.FAILED_POINT: "failed (not evidence)"}
-NU_EARLIER_CROSSINGS = ("saved before the admissibility of the refits at the interval ends was checked: it is not known for "
-                        "this interval")
+NU_HISTORICAL = "HISTORICAL, UNVERIFIED"  # saved interval ends without a record of the admissibility of their refits
+NU_HISTORICAL_TEXT = ("the ends are shown as they were saved by an earlier version, which did not record whether the refits at "
+                      "them were admissible; not a currently justified confidence interval")
+
+
+def _historical_ends(item: Optional[dict]) -> Optional[list]:
+    """The saved ends of an interval of an earlier version (no admissibility record): values to show, never justified."""
+    interval = (item or {}).get("interval") or {}
+    return interval["nu12"] if interval.get("nu12") and "crossing_admissibility" not in interval else None
+
+
+def _nu_statistical_text(block: dict) -> str:
+    """The statistical cell of nu12: the justified interval, else the historical ends named so, else nothing given."""
+    interval = _justified_interval(block)
+    if interval and block["engineering_constants"]["best"] is not None:
+        return f"{interval[0]:.4f} to {interval[1]:.4f}"
+    stats = block.get("statistics") or {}
+    for key, caption in (("declared_sd", "declared SD"), ("residual_sd", "SD of the FIT residuals")):
+        ends = _historical_ends(stats.get(key))
+        if ends:
+            return f"not justified; {NU_HISTORICAL} ({caption}): {_span(ends, '{:.4f}')}"
+    return "not given: not statistically justified"
 
 
 def _justified_interval(block: dict) -> Optional[tuple]:
@@ -4053,18 +4073,13 @@ def nu_quantity_rows(block: dict) -> tuple:
     rows = []
     for name, key in (("D11 = D22", "D11"), ("D12", "D12"), ("D66", "D66"), ("H = D12 + 2 D66", "H")):
         rows.append((f"{name} (N m)", f"{stiffness[key]:.5g}", bending_kind, _region_spans(rng, key, "{:.5g}"), "—"))
-    interval = _justified_interval(block)
     for name, key, form in (("E1 = E2 (MPa)", "E", "{:.0f}"), ("G12 (MPa)", "G12", "{:.0f}"), ("nu12", "nu12", "{:.4f}")):
         value = None if constants is None else constants["E1 = E2" if key == "E" else key]
         if value is None:
             shown, kind = "NOT RESOLVED", "NOT REPORTED: no unique value"
         else:
             shown, kind = form.format(value), "CONDITIONAL RESEARCH ESTIMATE" if released else "DIAGNOSTIC ONLY"
-        stat = "—"
-        if key == "nu12":
-            stat = (f"{interval[0]:.4f} to {interval[1]:.4f}" if interval and value is not None
-                    else "not given: not statistically justified")
-        rows.append((name, shown, kind, _region_spans(rng, key, form), stat))
+        rows.append((name, shown, kind, _region_spans(rng, key, form), _nu_statistical_text(block) if key == "nu12" else "—"))
     return tuple(rows)
 
 
@@ -4137,7 +4152,7 @@ def nu_rejected_rows(block: dict) -> tuple:
 
 def nu_interval_rows(block: dict) -> tuple:
     """The diagnostic range and the statistical intervals, each on its own row and never merged. A statistical
-    interval that is not justified gives no numbers."""
+    interval that is not justified gives no numbers, except the saved ends of an earlier version, named as historical."""
     rows = []
     rng = block["nu_resolution"].get("diagnostic_range")
     if rng:
@@ -4167,8 +4182,10 @@ def nu_interval_rows(block: dict) -> tuple:
         nu12 = (item.get("interval") or {}).get("nu12")
         if item.get("justified") and nu12:
             rows.append((title, item["method"], _span(nu12, "{:.4f}"),
-                         f"justified; {stats.get('confidence', 0.95):.0%}, conditional on the model and the correspondence"
-                         + ("" if "crossing_admissibility" in item["interval"] else "; " + NU_EARLIER_CROSSINGS)))
+                         f"justified; {stats.get('confidence', 0.95):.0%}, conditional on the model and the correspondence"))
+        elif _historical_ends(item):
+            rows.append((title, item["method"], f"{NU_HISTORICAL}: {_span(nu12, '{:.4f}')}",
+                         f"NOT JUSTIFIED: {NU_HISTORICAL_TEXT}. Reasons: " + "; ".join(item["not_justified_because"])))
         else:
             rows.append((title, item["method"], "not given",
                          "NOT JUSTIFIED: " + "; ".join(item.get("not_justified_because") or ["no interval"])))

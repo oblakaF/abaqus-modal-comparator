@@ -1081,11 +1081,42 @@ def interval_evidence(points: Sequence[Mapping], best: Mapping, fit_count: int, 
     return out
 
 
+def crossing_problems(interval: Mapping, best_nu: float) -> list:
+    """Why the crossing evidence of an interval with two crossed ends does not justify it (PMI-01C2-F1). A justified end
+    is a complete record that agrees with itself: one crossing per side, its bracket around the end with the last point
+    inside on the side of the minimum, the refit there within the level and the outer one above it, every interior check
+    within the level, no refit that is no evidence, and all these refits checked for admissibility. An interval saved
+    without the admissibility record, or made from refits that gave a cost only, does not show the last part."""
+    problems = []
+    recorded = interval.get("crossing_admissibility")
+    if recorded is None:
+        problems.append("the admissibility of the refits at the interval ends was not recorded (saved by an earlier version)")
+    elif recorded != ADMISSIBILITY_CHECKED:
+        problems.append("the refits at the interval ends did not report their admissibility")
+    low, high = interval["nu12"]
+    crossings = interval["crossings"]
+    if (sorted(str(c.get("side")) for c in crossings) != ["lower", "upper"] or interval.get("verified") is not True
+            or not low <= best_nu <= high):
+        return problems + ["the record of the interval ends is incomplete or contradicts itself"]
+    for c in crossings:
+        inner, outer = c.get("bracket") or (None, None)
+        interior = c.get("interior")
+        numbers = [inner, outer, c.get("g_inside"), c.get("g_outside"), c.get("g_end"), *(interior or [None])]
+        end = low if c["side"] == "lower" else high
+        sound = (all(_number(v) for v in numbers) and len(interior) == CROSSING_CHECKS and "not_evidence" not in c
+                 and c["g_inside"] <= 0.0 < c["g_outside"] and all(v <= 0.0 for v in interior)
+                 and (outer <= end <= inner <= best_nu if c["side"] == "lower" else best_nu <= inner <= end <= outer))
+        if not sound:
+            problems.append(f"the record of the {c['side']} interval end is incomplete or contradicts itself")
+    return problems
+
+
 def judge_statistics(evidence: Mapping, best: Mapping, ident: Mapping, verdict: str, fit_count: int,
                      frequency_sd_ln: Optional[float], discretization: Optional[float] = None,
                      points: Sequence[Mapping] = (), minima: Sequence[Mapping] = ()) -> dict:
     """Statistical statements from the saved intervals, kept apart from the diagnostic range. Every interval is marked
-    justified only when nu12 is resolved, the minimum is interior, both ends are verified crossings inside the range
+    justified only when nu12 is resolved, the minimum is interior, both ends are verified crossings inside the range with
+    refits checked for admissibility (``crossing_problems``)
     and inside the admissible region, no other region lies within the level, and (declared SD) the residuals agree
     with the declared SD (``points`` and ``minima``: the other regions are looked for again, with the refined minima, also
     for a saved interval); (residual SD) there are 3 or more degrees of freedom and the residuals are larger than the
@@ -1127,6 +1158,8 @@ def judge_statistics(evidence: Mapping, best: Mapping, ident: Mapping, verdict: 
         unverified = [c["side"] for c in interval["crossings"] if not c["verified"]]
         if unverified:
             why.append("an interval end is not a verified crossing of the refitted profile (" + ", ".join(unverified) + ")")
+        if not (interval["open"] or interval["stopped_at_inadmissible"] or unverified):
+            why += crossing_problems(interval, best["nu"])
         regions = profile_regions(points, minima, interval["limit_cost"], "cost")
         if interval.get("other_regions_within") or len(regions) > 1:
             why.append("other regions of nu12 lie within the same level"

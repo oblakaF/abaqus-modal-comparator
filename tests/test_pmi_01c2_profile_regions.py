@@ -14,6 +14,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -231,6 +232,52 @@ class CrossingTests(unittest.TestCase):
         interval = self.interval(lambda nu, _h: FIT * self.rms(nu) ** 2)
         self.assertTrue(interval["verified"])
         self.assertEqual(interval["crossing_admissibility"], onp.ADMISSIBILITY_NOT_REPORTED)
+        judged = self.judge(interval)
+        self.assertEqual((judged["justified"], judged["not_justified_because"]),
+                         (False, ["the refits at the interval ends did not report their admissibility"]))
+
+    def test_an_interval_without_the_admissibility_record_keeps_its_ends_and_is_not_justified(self):
+        interval = self.interval(lambda nu, _h: point(nu, self.rms(nu)))
+        interval.pop("crossing_admissibility")
+        judged = self.judge(interval)
+        self.assertFalse(judged["justified"])
+        self.assertEqual(judged["interval"], interval)
+        self.assertTrue(all("was not recorded" in why for why in judged["not_justified_because"]))
+
+    def test_incomplete_or_contradictory_crossing_evidence_is_not_justified(self):
+        good = self.interval(lambda nu, _h: point(nu, self.rms(nu)))
+
+        def crossing(k, **change):
+            return lambda i: i["crossings"][k].update(change)
+
+        changes = {
+            "one end only": lambda i: i["crossings"].pop(),
+            "no crossing": lambda i: i["crossings"].clear(),
+            "one side twice": lambda i: i["crossings"].__setitem__(1, copy.deepcopy(i["crossings"][0])),
+            "three crossings": lambda i: i["crossings"].append(copy.deepcopy(i["crossings"][0])),
+            "interval not verified": lambda i: i.update(verified=False),
+            "no evidence": crossing(0, not_evidence={"kind": onp.FAILED_POINT, "nu12": 0.26}),
+            "inner refit above": crossing(0, g_inside=1.0),
+            "outer refit within": crossing(0, g_outside=-1.0),
+            "interior above": crossing(1, interior=[-1.0, 1.0, -1.0]),
+            "interior too short": crossing(1, interior=[-1.0]),
+            "no interior": lambda i: i["crossings"][1].pop("interior"),
+            "no value": lambda i: i["crossings"][1].pop("g_outside"),
+            "not finite": crossing(1, g_end=math.nan),
+            "no bracket": lambda i: i["crossings"][1].pop("bracket"),
+            "bracket the wrong way": lambda i: i["crossings"][1]["bracket"].reverse(),
+            "end outside its bracket": lambda i: i.update(nu12=[0.2, i["nu12"][1]]),
+            "without the minimum": lambda i: i.update(nu12=[0.31, i["nu12"][1]]),
+        }
+        self.assertTrue(self.judge(good)["justified"])
+        for name, change in changes.items():
+            with self.subTest(name):
+                interval = copy.deepcopy(good)
+                change(interval)
+                judged = self.judge(interval)
+                self.assertFalse(judged["justified"])
+                self.assertTrue(any("incomplete or contradicts itself" in why for why in judged["not_justified_because"]),
+                                judged["not_justified_because"])
 
     def test_another_minimum_between_nodes_within_the_level_is_another_region(self):
         other = point(-0.4567, math.sqrt(0.9 * self.LIMIT / FIT))
@@ -293,17 +340,70 @@ class SavedTests(unittest.TestCase):
             self.assertEqual(block, self.block)
         text = rm.nu_summary_text(self.block, self.source)
         self.assertIn("not a proof of what is identifiable", text)
-        self.assertNotIn(rm.NU_EARLIER_CROSSINGS, text)
+        self.assertNotIn(rm.NU_HISTORICAL, text)
+        declared = self.block["statistics"]["declared_sd"]
+        self.assertTrue(declared["justified"], declared["not_justified_because"])
+        shown = "{:.4f} to {:.4f}".format(*declared["interval"]["nu12"])
+        self.assertEqual({row[0]: row for row in rm.nu_quantity_rows(self.block)}["nu12"][4], shown)
+        self.assertEqual(self.row(self.block)[2], shown)
 
-    def test_an_earlier_file_opens_with_its_numbers_and_a_remark(self):
+    @staticmethod
+    def row(block) -> tuple:
+        return {row[0]: row for row in rm.nu_interval_rows(block)}["CONDITIONAL STATISTICAL INTERVAL with the declared SD"]
+
+    def test_an_earlier_file_opens_with_its_interval_as_historical_and_not_justified(self):
         block = self.reopened(self.earlier)
         self.assertEqual(block["nu_resolution"], self.block["nu_resolution"])  # the regions follow from the saved profile
         for name in ("declared_sd", "residual_sd"):
             self.assertEqual(block["interval_evidence"][name]["nu12"], self.block["interval_evidence"][name]["nu12"])
-        self.assertTrue(block["statistics"]["declared_sd"]["justified"],
-                        block["statistics"]["declared_sd"]["not_justified_because"])
-        rows = {row[0]: row for row in rm.nu_interval_rows(block)}
-        self.assertIn(rm.NU_EARLIER_CROSSINGS, rows["CONDITIONAL STATISTICAL INTERVAL with the declared SD"][3])
+        declared = block["statistics"]["declared_sd"]
+        self.assertFalse(declared["justified"])
+        self.assertEqual(declared["not_justified_because"],  # nothing else is wrong with it
+                         ["the admissibility of the refits at the interval ends was not recorded (saved by an earlier version)"])
+
+    def test_historical_ends_read_the_same_in_every_table_and_in_the_report(self):
+        block = self.reopened(self.earlier)
+        ends = "{:.4f} to {:.4f}".format(*block["interval_evidence"]["declared_sd"]["nu12"])
+        primary = {row[0]: row for row in rm.nu_quantity_rows(block)}["nu12"][4]
+        detail = self.row(block)
+        self.assertEqual(primary, f"not justified; {rm.NU_HISTORICAL} (declared SD): {ends}")
+        self.assertEqual(detail[2], f"{rm.NU_HISTORICAL}: {ends}")
+        self.assertTrue(detail[3].startswith("NOT JUSTIFIED: " + rm.NU_HISTORICAL_TEXT))
+        text = rm.nu_summary_text(block, self.source)
+        for shown in (primary, detail[2], "not a currently justified confidence interval"):
+            self.assertIn(shown, " ".join(text.split()))
+        self.assertNotIn("justified; 95%", " ".join(text.split()))
+
+    def test_a_historical_file_is_opened_without_a_calculation_and_stays_historical_when_saved_again(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path, again = Path(folder) / "earlier.json", Path(folder) / "again.json"
+            document = json.loads(json.dumps(rm.nu_export_document(self.block, self.source)))
+            self.earlier(document["profile"][onp.EXPORT_KEY])
+            path.write_text(json.dumps(document), encoding="utf-8")
+            before = path.read_bytes()
+            stop = AssertionError("a saved result is not calculated again")
+            with mock.patch.object(onp, "run_profile", side_effect=stop), mock.patch.object(rre, "_solve", side_effect=stop), \
+                    mock.patch.object(onp, "_interval", side_effect=stop):
+                block, source = rm.open_nu(path)
+                rm.write_nu(block, source, again)
+                second, _source = rm.open_nu(again)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(second, block)
+            self.assertEqual(second["interval_evidence"], json.loads(before)["profile"][onp.EXPORT_KEY]["interval_evidence"])
+            saved = json.loads(again.read_text(encoding="utf-8"))["profile"][onp.EXPORT_KEY]
+            self.assertFalse(saved["statistics"]["declared_sd"]["justified"])
+            self.assertIn(rm.NU_HISTORICAL, again.with_suffix(".txt").read_text(encoding="utf-8"))
+
+    def test_an_interval_whose_refits_gave_no_admissibility_shows_no_numbers(self):
+        def cost_only(saved):
+            for interval in saved["interval_evidence"].values():
+                interval["crossing_admissibility"] = onp.ADMISSIBILITY_NOT_REPORTED
+
+        block = self.reopened(cost_only)
+        self.assertFalse(block["statistics"]["declared_sd"]["justified"])
+        self.assertEqual(self.row(block)[2], "not given")
+        self.assertEqual({row[0]: row for row in rm.nu_quantity_rows(block)}["nu12"][4],
+                         "not given: not statistically justified")
 
     def test_a_forged_region_is_not_read_and_a_forged_interval_is_refused(self):
         def one_region(saved):
