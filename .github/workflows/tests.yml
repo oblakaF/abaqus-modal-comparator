@@ -13,10 +13,12 @@ name: Python tests
 
 # CI-FAST-01. When which jobs run:
 #   ordinary branch push ........ linux focused checks (Python 3.14, NOT the full regression) + windows-supervisor.
-#   pull request, push to main,
-#   manual run, tag full-ci-* ... the full Linux matrix (3.11 and 3.14) + windows-supervisor, unchanged, and the
-#                                 parallel full suite (below).
-# A full run on any feature-branch SHA without a PR or a merge: git tag full-ci-<name> <sha> && git push origin full-ci-<name>.
+#   pull request ................ the parallel full suite (below, 3.11 and 3.14) + windows-supervisor.
+#   push to main, manual run,
+#   tag full-ci-* ............... the same, and the serial full Linux matrix (3.11 and 3.14) with the comparison of both.
+# CI-FAST-FULL-03. The serial suite is the final checkpoint before a merge, on the exact SHA chosen for it, and runs again
+# on main after the merge; an update of a pull request does not run it. The checkpoint is started by a tag:
+#   git tag full-ci-<name> <sha> && git push origin full-ci-<name>.
 # workflow_dispatch appears in the Actions tab only once this file is on the default branch.
 
 # CI-FAST-FULL-02. The full suite a second time, in 8 parallel shards for each Python version, for an answer in minutes:
@@ -24,7 +26,7 @@ name: Python tests
 #                               themselves (every shard discovers the whole suite; see tests/ci_shards.py).
 #   full-parallel ............. every discovered test occurrence has one accepted result, in one shard. THE result.
 #   full-equivalence .......... the same commit, serial against parallel: tests, outcomes, skips, run time.
-# The serial job "test" stays the validation before a merge; the shards do not replace it.
+# The serial job "test" stays the validation before a merge; the shards do not replace it. full-equivalence runs with it.
 
 on:
   push:
@@ -37,7 +39,7 @@ jobs:
   test:
     name: linux (Python ${{ matrix.python }}, offscreen Qt)
     if: >-
-      github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/full-ci-')))
     runs-on: ubuntu-latest
     timeout-minutes: 160
@@ -309,7 +311,7 @@ jobs:
     needs: [test, full-shard]
     if: >-
       always() && (
-      github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/full-ci-'))) )
     runs-on: ubuntu-latest
     timeout-minutes: 15

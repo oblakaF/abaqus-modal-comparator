@@ -12,6 +12,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -442,6 +443,43 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn("--shards 8 --python 3.11 --python 3.14", self.jobs[name])
             self.assertIn("always() && (", self.jobs[name])
         self.assertIn('--jobs "${{ needs.full-shard.result }}"', self.jobs["full-parallel"])
+
+    def runs(self, job: str, event: str, ref: str) -> bool:
+        """Whether the ``if`` of the job is true for the event, by its own words (no ``if``: always)."""
+        found = re.search(r"^    if: >-\n((?:      .*\n)+)", self.jobs[job], re.M)
+        if not found:
+            self.assertNotRegex(self.jobs[job], r"(?m)^    if:")
+            return True
+        text = " ".join(found[1].split())
+        for old, new in (("github.event_name", "event"), ("github.ref", "ref"), ("always()", "True"), ("&&", " and "),
+                         ("||", " or ")):
+            text = text.replace(old, new)
+        text = re.sub(r"!(?!=)", " not ", text)
+        names = {"event": event, "ref": ref, "startsWith": lambda value, start: value.startswith(start), "__builtins__": {}}
+        return bool(eval(text, names))  # the text is this repository's own workflow file
+
+    def test_which_jobs_run_for_which_event(self):
+        shards, serial = {"full-shard", "full-parallel"}, {"test", "full-equivalence"}
+        windows, focused = {"windows-supervisor"}, {"focused"}
+        for event, ref, expected in (
+                ("pull_request", "refs/pull/124/merge", shards | windows),
+                ("push", "refs/heads/feature/materials-offline-v1", focused | windows),
+                ("push", "refs/heads/full-ci-is-no-tag", focused | windows),
+                ("push", "refs/heads/main", shards | serial | windows),
+                ("push", "refs/tags/full-ci-final", shards | serial | windows),
+                ("workflow_dispatch", "refs/heads/feature/materials-offline-v1", shards | serial | windows)):
+            with self.subTest(event=event, ref=ref):
+                self.assertEqual({job for job in self.jobs if self.runs(job, event, ref)}, expected)
+
+    def test_the_serial_jobs_do_not_name_the_pull_request(self):
+        for job in ("test", "full-equivalence"):
+            self.assertNotIn("pull_request", self.jobs[job])
+        self.assertIn("needs: [test, full-shard]", self.jobs["full-equivalence"])
+        self.assertIn("needs: full-shard\n", self.jobs["full-parallel"])  # does not wait for the serial job
+
+    def test_the_workflow_starts_for_all_these_events(self):
+        text = (TESTS.parent / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+        self.assertIn('\non:\n  push:\n    branches: ["**"]\n    tags: ["full-ci-*"]\n  pull_request:\n  workflow_dispatch:\n', text)
 
     def test_nothing_cancels_another_run(self):
         text = (TESTS.parent / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
