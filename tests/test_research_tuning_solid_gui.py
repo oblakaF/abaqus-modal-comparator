@@ -52,8 +52,9 @@ class SolidPage(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         from PySide6.QtWidgets import QApplication
+        from new_gui.theme import create_application
 
-        cls.app = QApplication.instance() or QApplication([])
+        cls.app = QApplication.instance() or create_application([])
         folder = Path(tempfile.mkdtemp())
         cls.inp = folder / "BOX.inp"
         cls.inp.write_text(box_inp(**DIMENSIONS), encoding="latin-1")

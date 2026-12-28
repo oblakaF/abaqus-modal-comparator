@@ -487,8 +487,9 @@ class PageTests(AbaqusForbiddenMixin, unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         from PySide6.QtWidgets import QApplication
+        from new_gui.theme import create_application
 
-        cls.app = QApplication.instance() or QApplication([])
+        cls.app = QApplication.instance() or create_application([])
         cls.folder = Path(tempfile.mkdtemp())
         cls.unv = write_beam_file(cls.folder / "beam.unv", [hz for _n, hz in records()], measured_shapes())
 

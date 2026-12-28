@@ -591,8 +591,9 @@ class PageTests(AbaqusForbiddenMixin, unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         from PySide6.QtWidgets import QApplication
+        from new_gui.theme import create_application
 
-        cls.app = QApplication.instance() or QApplication([])
+        cls.app = QApplication.instance() or create_application([])
         cls.folder = Path(tempfile.mkdtemp())
         cls.truth, cls.reference = (30000.0, 20000.0, 9000.0), (36000.0, 17000.0, 11000.0)
         cls.plate = plate_of(400.0, 250.0, cls.reference)

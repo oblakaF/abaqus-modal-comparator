@@ -29,6 +29,7 @@ from new_gui import review_model as rv
 from new_gui import review_panel as rp
 from new_gui import shape_model as sm
 from new_gui.shape_panel import ImageActions, ImageView
+from new_gui.theme import create_application
 from new_gui.workspace_state import EXPERIMENTAL, FE
 from services import analysis_project as ap
 from services import modal_data_viewer as viewer
@@ -516,7 +517,7 @@ class OrientationTests(unittest.TestCase):
 class ImageViewTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.app = QApplication.instance() or QApplication([])
+        cls.app = QApplication.instance() or create_application([])
 
     def picture(self):
         return rv.frequency_plot(rv.ReviewState(_Stub(NEAREST, FE_ROWS)))

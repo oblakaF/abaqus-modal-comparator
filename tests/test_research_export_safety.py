@@ -269,6 +269,7 @@ class AbaqusFilesTests(_Case):
 try:
     from PySide6.QtWidgets import QApplication, QWidget
     from new_gui import research_tuning_panel as rtp
+    from new_gui.theme import create_application
 except ImportError:
     rtp = None
 
@@ -279,7 +280,7 @@ class PanelTests(_Case):
 
     @classmethod
     def setUpClass(cls):
-        cls.app = QApplication.instance() or QApplication([])
+        cls.app = QApplication.instance() or create_application([])
 
     def setUp(self):
         super().setUp()
