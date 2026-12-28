@@ -7,26 +7,29 @@ name: Python tests
 #   linux / Qt stage .......... the NEW-GUI.1 Qt tests offscreen, none skipped.
 #   linux / M11 R6.5 .......... the research synthetic tests (no real data).
 #   windows-supervisor ........ the Win32 Job Object supervision natively: no skip is accepted there.
-# The Linux job runs on Python 3.11 (as before) and on Python 3.14 (the interpreter the Windows program is used with).
+# The full suite runs on Python 3.14 (the interpreter the Windows program is used with) for a pull request, and on
+# Python 3.11 for the final checkpoint; see below.
 # Every group is summarised by tests/ci_summary.py from its own log: a log without the closing lines (a native crash, a
 # kill, a timeout) is DID_NOT_FINISH, a failure. Logs are uploaded even when a group fails.
 
-# CI-FAST-01. When which jobs run:
-#   ordinary branch push ........ linux focused checks (Python 3.14, NOT the full regression) + windows-supervisor.
-#   pull request ................ the parallel full suite (below, 3.11 and 3.14) + windows-supervisor.
-#   push to main, manual run,
-#   tag full-ci-* ............... the same, and the serial full Linux matrix (3.11 and 3.14) with the comparison of both.
-# CI-FAST-FULL-03. The serial suite is the final checkpoint before a merge, on the exact SHA chosen for it, and runs again
-# on main after the merge; an update of a pull request does not run it. The checkpoint is started by a tag:
+# CI-FAST-FULL-04. When which jobs run. One event runs the full suite at most once per Python version:
+#   pull request ................ the parallel full suite (Python 3.14, 8 shards, verified) + windows-supervisor.
+#   tag full-ci-* ............... the serial full suite (Python 3.11), the final checkpoint before a merge.
+#   feature branch push ......... linux focused checks only (Python 3.14, NOT the full regression).
+#   push to main ................ linux focused checks + windows-supervisor. The full suite is not repeated: the merged
+#                                 tree is the one the pull request and its checkpoint tested (if it is not, start a
+#                                 manual run).
+#   manual run .................. the parallel suite (3.14), the serial suite (3.11) and windows-supervisor.
+# Before a merge both are needed for the head of the pull request: its own run (3.14) and the checkpoint (3.11):
 #   git tag full-ci-<name> <sha> && git push origin full-ci-<name>.
 # workflow_dispatch appears in the Actions tab only once this file is on the default branch.
 
-# CI-FAST-FULL-02. The full suite a second time, in 8 parallel shards for each Python version, for an answer in minutes:
-#   full-shard ................ one shard: whole test files, balanced by tests/ci_timings.json. New files are included by
-#                               themselves (every shard discovers the whole suite; see tests/ci_shards.py).
+# CI-FAST-FULL-02. The parallel full suite, whole test files in 8 shards, for an answer in minutes:
+#   full-shard ................ one shard, balanced by tests/ci_timings.json. New files are included by themselves
+#                               (every shard discovers the whole suite; see tests/ci_shards.py).
 #   full-parallel ............. every discovered test occurrence has one accepted result, in one shard. THE result.
-#   full-equivalence .......... the same commit, serial against parallel: tests, outcomes, skips, run time.
-# The serial job "test" stays the validation before a merge; the shards do not replace it. full-equivalence runs with it.
+# "python tests/ci_shards.py compare" (serial against parallel, on one Python version) stays available as a tool; no job
+# runs it, because it needs the same suite twice on the same interpreter.
 
 on:
   push:
@@ -40,13 +43,13 @@ jobs:
     name: linux (Python ${{ matrix.python }}, offscreen Qt)
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/full-ci-')))
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/full-ci-'))
     runs-on: ubuntu-latest
     timeout-minutes: 160
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.11", "3.14"]
+        python: ["3.11"]
     env:
       QT_QPA_PLATFORM: offscreen
       NEW_GUI_REQUIRE_QT: "1"
@@ -61,6 +64,26 @@ jobs:
       MKL_NUM_THREADS: "1"
     steps:
       - uses: actions/checkout@v4
+      - name: Guard - the tag is the head of a pull request, with the present main as its base and the same source tree
+        # CI-FAST-FULL-04: the pull request run tests the merge of head and base, this job the head. They are the same
+        # source only while main has not moved past the head; otherwise the two runs do not add up to one validation.
+        if: github.event_name == 'push'
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          head=$(git rev-parse HEAD)
+          main=$(git ls-remote origin refs/heads/main | cut -f1)
+          for number in $(git ls-remote origin 'refs/pull/*/head' | awk -v head="$head" '$1 == head {split($2, part, "/"); print part[3]}'); do
+            git fetch --quiet --no-tags --depth=1 origin "refs/pull/$number/merge" || continue
+            parents=$(git cat-file -p FETCH_HEAD | sed -n 's/^parent //p' | tr '\n' ' ')
+            if [ "$parents" = "$main $head " ] && [ "$(git rev-parse 'FETCH_HEAD^{tree}')" = "$(git rev-parse 'HEAD^{tree}')" ]; then
+              echo "::notice title=final checkpoint::$head is the head of pull request $number; base $main; same source tree"
+              exit 0
+            fi
+            echo "pull request $number: its merge has the parents $parents(expected $main $head) or another source tree"
+          done
+          echo "::error title=final checkpoint::$head is not the head of a pull request on the present main ($main) with the same source tree"
+          exit 1
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
@@ -165,14 +188,13 @@ jobs:
     # CI-FAST-FULL-02: one part of the full suite. A green shard alone proves nothing about the others: see full-parallel.
     name: linux full suite, parallel (Python ${{ matrix.python }}, shard ${{ matrix.shard }}/8)
     if: >-
-      github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/full-ci-')))
+      github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.11", "3.14"]
+        python: ["3.14"]
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
     env:  # as in the serial job
       QT_QPA_PLATFORM: offscreen
@@ -279,8 +301,7 @@ jobs:
     needs: full-shard
     if: >-
       always() && (
-      github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/full-ci-'))) )
+      github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' )
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -295,7 +316,7 @@ jobs:
       - name: Every discovered test occurrence has one accepted result
         shell: bash
         run: |
-          python tests/ci_shards.py verify shard-results --shards 8 --python 3.11 --python 3.14 --min-tests 4000 \
+          python tests/ci_shards.py verify shard-results --shards 8 --python 3.14 --min-tests 4000 \
             --jobs "${{ needs.full-shard.result }}" --timings-out measured-timings.json
       - name: Upload the measured durations (to refresh tests/ci_timings.json)
         if: always()
@@ -305,40 +326,13 @@ jobs:
           overwrite: true
           path: measured-timings.json
 
-  full-equivalence:
-    # The same commit in one workflow run: the serial suite against the shards.
-    name: linux full suite, serial against parallel
-    needs: [test, full-shard]
-    if: >-
-      always() && (
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/full-ci-'))) )
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.14"
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: python-shard-results-*
-          path: shard-results
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: python-test-results-*
-          path: serial-results
-      - name: Compare tests, outcomes, skips and run time
-        shell: bash
-        run: python tests/ci_shards.py compare serial-results shard-results --shards 8 --python 3.11 --python 3.14
-
   focused:
-    # CI-FAST-01: fast feedback on an ordinary branch push. FOCUSED CHECKS ONLY, NOT THE FULL REGRESSION: a green run
+    # CI-FAST-01: fast feedback on a branch push, main included. FOCUSED CHECKS ONLY, NOT THE FULL REGRESSION: a green run
     # here says nothing about the rest of the suite. The modules are split over parallel shards of about equal length;
     # every module is its own ci_summary group (a log without the closing lines is DID_NOT_FINISH, a failure).
     name: "linux focused checks, NOT full regression (Python 3.14, ${{ matrix.shard.name }})"
     if: >-
-      github.event_name == 'push' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/full-ci-')
+      github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/full-ci-')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -409,6 +403,9 @@ jobs:
 
   windows-supervisor:
     name: windows (Win32 Job Object supervision, native)
+    if: >-
+      github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: windows-latest
     timeout-minutes: 45
     env:

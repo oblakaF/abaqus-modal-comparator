@@ -421,14 +421,14 @@ class WorkflowTests(unittest.TestCase):
                 cls.jobs[name] += line + "\n"
 
     def test_the_serial_validation_and_the_other_checks_are_still_there(self):
-        self.assertEqual(list(self.jobs), ["test", "full-shard", "full-parallel", "full-equivalence", "focused", "windows-supervisor"])
+        self.assertEqual(list(self.jobs), ["test", "full-shard", "full-parallel", "focused", "windows-supervisor"])
         self.assertIn("--min-tests 4000", self.jobs["test"])
         self.assertNotIn("--shard", self.jobs["test"])
         self.assertIn("test_solid_forward_runner.py", self.jobs["windows-supervisor"])
 
     def test_the_shards_run_as_the_serial_job(self):
         serial, shard = self.jobs["test"], self.jobs["full-shard"]
-        for words in ('python: ["3.11", "3.14"]', "fail-fast: false", "QT_QPA_PLATFORM: offscreen", 'NEW_GUI_REQUIRE_QT: "1"',
+        for words in ("fail-fast: false", "QT_QPA_PLATFORM: offscreen", 'NEW_GUI_REQUIRE_QT: "1"',
                       'PYTHONFAULTHANDLER: "1"', 'OMP_NUM_THREADS: "1"', 'OPENBLAS_NUM_THREADS: "1"', 'MKL_NUM_THREADS: "1"',
                       "ci_bool_refcount_probe.py", "--memory memory-trace.jsonl", "--trace refcount-trace.jsonl",
                       "--occurrences occurrences.jsonl", "--refcounts refcount-trace.jsonl", "--summarise-memory",
@@ -436,12 +436,18 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn(words, serial)
             self.assertIn(words, shard)
 
+    def test_each_full_suite_has_one_python_version(self):
+        for job, version in (("test", "3.11"), ("full-shard", "3.14")):
+            self.assertEqual(re.findall(r"(?m)^        python: (.*)$", self.jobs[job]), [f'["{version}"]'])
+            self.assertIn("python-version: ${{ matrix.python }}", self.jobs[job])
+            self.assertNotRegex(self.jobs[job], r"(?m)^        (include|exclude):")
+
     def test_the_number_of_shards_is_the_same_everywhere(self):
         self.assertIn("shard: [1, 2, 3, 4, 5, 6, 7, 8]", self.jobs["full-shard"])
         self.assertIn('--shard "${{ matrix.shard }}/8"', self.jobs["full-shard"])
-        for name in ("full-parallel", "full-equivalence"):
-            self.assertIn("--shards 8 --python 3.11 --python 3.14", self.jobs[name])
-            self.assertIn("always() && (", self.jobs[name])
+        self.assertIn("ci_shards.py verify shard-results --shards 8 --python 3.14 --min-tests 4000", self.jobs["full-parallel"])
+        self.assertEqual(self.jobs["full-parallel"].count("--python "), 1)
+        self.assertIn("always() && (", self.jobs["full-parallel"])
         self.assertIn('--jobs "${{ needs.full-shard.result }}"', self.jobs["full-parallel"])
 
     def runs(self, job: str, event: str, ref: str) -> bool:
@@ -459,23 +465,29 @@ class WorkflowTests(unittest.TestCase):
         return bool(eval(text, names))  # the text is this repository's own workflow file
 
     def test_which_jobs_run_for_which_event(self):
-        shards, serial = {"full-shard", "full-parallel"}, {"test", "full-equivalence"}
+        shards, serial = {"full-shard", "full-parallel"}, {"test"}
         windows, focused = {"windows-supervisor"}, {"focused"}
         for event, ref, expected in (
                 ("pull_request", "refs/pull/124/merge", shards | windows),
-                ("push", "refs/heads/feature/materials-offline-v1", focused | windows),
-                ("push", "refs/heads/full-ci-is-no-tag", focused | windows),
-                ("push", "refs/heads/main", shards | serial | windows),
-                ("push", "refs/tags/full-ci-final", shards | serial | windows),
-                ("workflow_dispatch", "refs/heads/feature/materials-offline-v1", shards | serial | windows)):
+                ("push", "refs/heads/feature/materials-offline-v1", focused),
+                ("push", "refs/heads/full-ci-is-no-tag", focused),
+                ("push", "refs/heads/main", focused | windows),
+                ("push", "refs/tags/full-ci-final", serial),
+                ("workflow_dispatch", "refs/heads/feature/materials-offline-v1", serial | shards | windows),
+                ("workflow_dispatch", "refs/heads/main", serial | shards | windows)):
             with self.subTest(event=event, ref=ref):
                 self.assertEqual({job for job in self.jobs if self.runs(job, event, ref)}, expected)
 
-    def test_the_serial_jobs_do_not_name_the_pull_request(self):
-        for job in ("test", "full-equivalence"):
-            self.assertNotIn("pull_request", self.jobs[job])
-        self.assertIn("needs: [test, full-shard]", self.jobs["full-equivalence"])
-        self.assertIn("needs: full-shard\n", self.jobs["full-parallel"])  # does not wait for the serial job
+    def test_the_full_suites_do_not_wait_for_each_other(self):
+        self.assertNotIn("pull_request", self.jobs["test"])
+        self.assertNotRegex(self.jobs["test"], r"(?m)^    needs:")
+        self.assertIn("needs: full-shard\n", self.jobs["full-parallel"])
+
+    def test_the_checkpoint_is_refused_before_the_suite_when_it_is_not_the_pull_request(self):
+        job = self.jobs["test"]
+        self.assertLess(job.index("Guard - the tag is the head of a pull request"), job.index("pip install"))
+        for words in ("refs/pull/*/head", "refs/heads/main", "FETCH_HEAD^{tree}", "HEAD^{tree}", "exit 1"):
+            self.assertIn(words, job)
 
     def test_the_workflow_starts_for_all_these_events(self):
         text = (TESTS.parent / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
