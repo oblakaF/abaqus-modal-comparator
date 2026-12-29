@@ -274,6 +274,9 @@ def minima_from_export(document: Mapping[str, Any], inp_sha256: str) -> tuple:
         raise PreflightRefused("The export is not an orthotropic (E1, E2, G12) tuning.")
     if (document.get("inputs") or {}).get("inp_sha256") != inp_sha256:
         raise PreflightRefused("The export was made from a different INP (SHA-256 differs).")
+    if document.get("specimen"):  # MAT-5: absent or empty when the fit used the INP values
+        raise PreflightRefused("The export was made with specimen inputs in place of the INP values: its moduli do not belong "
+                               "to the thickness, density and plan of this INP, so no trial deck is written.")
     if document.get("status") != rft.MIRROR:
         raise PreflightRefused(f"The export status is {document.get('status')!r}, not the two-minimum {rft.MIRROR}.")
     minima = document.get("minima")

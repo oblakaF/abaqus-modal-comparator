@@ -172,6 +172,21 @@ class Refusals(unittest.TestCase):
         for document in (one, three, same, swapped, mismatch, missing, wrong_inp, unique, tied):
             self._refused(document)
 
+    def test_a_result_with_specimen_inputs_is_refused_before_any_deck_is_written(self):
+        """MAT-5-F1: its moduli belong to the specimen's thickness, density and plan, not to those of the INP."""
+        files = Files()
+        self.addCleanup(files.close)
+        document = export(pf.sha256_file(files.inp))
+        override = rft.SpecimenOverride("thickness", 0.93, rft.MEASURED, "synthetic sheet")
+        document["specimen"] = rft.specimen_record(rft.read_inp(files.inp), (override,))
+        files.export.write_text(json.dumps(document), encoding="utf-8")
+        with self.assertRaisesRegex(pf.PreflightRefused, "specimen inputs"):
+            pf.prepare(files.export, files.inp, files.out)
+        self.assertFalse(files.out.exists())
+        document["specimen"] = {}  # the INP values were used, as in an export of before MAT-5
+        files.export.write_text(json.dumps(document), encoding="utf-8")
+        self.assertEqual(pf.prepare(files.export, files.inp, files.out)["status"], "PREFLIGHT_PASSED")
+
     def test_unsupported_material_definitions_are_refused(self):
         variants = [
             deck(elastic="*Elastic, type=LAMINA\n56000., 56000., 0.05, 5000., 3000., 3000.\n"),
