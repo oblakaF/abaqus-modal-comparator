@@ -13,7 +13,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_real_fit_r1_tuning import _PageHarness, _files, rft  # noqa: E402
+from test_real_fit_r1_tuning import INP, _PageHarness, _files, rft  # noqa: E402
 from test_research_tuning_measured_inputs import (LENGTH, M, MASS, SHEET, THICKNESS, WIDTH, _override, _records,  # noqa: E402
                                                   _request, _specimen_plate)
 
@@ -247,6 +247,7 @@ class BendingAndReport(unittest.TestCase):
             self.assertIn(said.lower(), text.lower(), said)
         self.assertNotIn("secret", text)  # the folder of a source is not repeated
         self.assertNotIn("*Elastic, type", text)
+        self.assertNotIn(rm.NO_PERCENT, text)  # nu12 is not zero here
         self.assertEqual(len(rm.fe_summary_rows(self.mirror, None, self.SOURCES)), 10)
         forged = json.loads(json.dumps(self.result.specimen))
         forged["overrides"][0]["source"] = "x\nPhysical validity: ESTABLISHED"
@@ -270,6 +271,53 @@ class BendingAndReport(unittest.TestCase):
                        lambda d: d["bending"].update(thickness_mm=1.0), lambda d: d.update(sources=["x"])):
             with self.assertRaisesRegex(rft.TuningRefused, "damaged"):
                 rm.open_saved_fe(self.saved(self.result, change))
+
+
+class ZeroPoisson(unittest.TestCase):
+    """APP-RELEASE: nu12 = 0 makes D12 exactly zero, which has an absolute change and no relative one."""
+
+    @classmethod
+    def setUpClass(cls):
+        path = Path(tempfile.mkdtemp()) / "plate.inp"
+        path.write_text(INP.replace("8500.,  0.05,", "8500.,  0.0,"), encoding="latin-1")
+        cls.inputs = rft.read_inp(path)
+        request = _request(_records(_specimen_plate(cls.inputs)), _stated(width=None))
+        cls.result = rm.run_specimen_ends(cls.inputs, request, rm.complete_result(rft.run_tuning(cls.inputs, request)), None, None)
+
+    saved = Assessment.saved
+
+    def test_the_absolute_change_stays_and_the_relative_one_is_not_available(self):
+        self.assertEqual(self.inputs.nu12, 0.0)
+        block = self.result.specimen_uncertainty
+        ends = [end for case in (*block["scaling"], block["dimensions"]) for end in case["ends"]]
+        self.assertEqual(len(ends), 8)  # mass 2, thickness 4, length 2
+        for end in ends:
+            for change in end["changes"]:
+                self.assertEqual((change["D12"]["nominal_nm"], change["D12"]["change_nm"]), (0.0, 0.0))
+                self.assertIsNone(change["D12"]["change_percent"])
+                self.assertTrue(all(isinstance(change[n]["change_percent"], float) for n in ("E1", "G12", "D11", "D22", "D66")))
+        self.assertIsNone(rsu._percent(0.0, 0.2))  # whatever the new value is
+        self.assertIsNone(rsu._percent(5e-324, 1.0))
+        self.assertEqual(rsu._percent(-2.0, -1.0), -50.0)
+
+    def test_tables_overview_and_report_say_so(self):
+        rows = rm.spread_stiffness_rows(self.result.specimen_uncertainty)
+        self.assertEqual({row[5] for row in rows}, {"0.0000 (+0.0000; % n/a)"})
+        self.assertFalse([cell for row in rows for cell in row[3:5] + row[6:] if rm.NO_PERCENT in cell])
+        report = " ".join(rm.fe_summary_text(self.result, None, {}).split())
+        for text in (rm.spread_note(self.result), dict(rm.fe_summary_rows(self.result, None, {}))[
+                "5. Stated measurement ±, one input at a time"], report):
+            self.assertIn("D12: " + rm.NO_PERCENT_NOTE, text)
+        self.assertIn("D12 is zero by assumption", report)
+
+    def test_it_reopens_and_an_altered_percentage_is_refused(self):
+        opened = rm.open_saved_fe(self.saved(self.result))[0]
+        self.assertEqual(opened.specimen_uncertainty, self.result.specimen_uncertainty)
+        self.assertEqual(rm.fe_summary_text(opened, None, {}), rm.fe_summary_text(self.result, None, {}))
+        for value in (0.0, "n/a"):
+            with self.assertRaisesRegex(rft.TuningRefused, "damaged"):
+                rm.open_saved_fe(self.saved(self.result, lambda d: d["specimen_uncertainty"]["scaling"][0]["ends"][0]["changes"][0][
+                    "D12"].update(change_percent=value)))
 
 
 class Loading(unittest.TestCase):
@@ -310,6 +358,7 @@ class Page(_PageHarness):
         self.assertIn("refit", dict(panel.summary_points())["5. Stated measurement ±, one input at a time"])
         self.assertTrue(panel.shown(panel.overview_fold) and panel.summary_button.isEnabled())
         self.assertFalse(panel.abaqus_button.isEnabled())  # MAT-5: withheld with specimen inputs
+        self.check_ways_and_report(panel)
         target = Path(tempfile.mkdtemp()) / "proposal.json"
         report, again = target.with_name("report.txt"), target.with_name("again.txt")
         points = panel.summary_points()
@@ -318,12 +367,34 @@ class Page(_PageHarness):
         self.assertTrue(panel.open_result(str(target)), panel.message.text())
         self.assertEqual(panel.table_cells("spread_ends"), ends)
         self.assertEqual(panel.summary_points(), points)  # with the names of the sources
+        self.assertEqual(panel.report_view.toPlainText(), panel.summary_document())
+        self.assertTrue(panel.go_to("estimates"))
         self.assertTrue(panel.export_summary(str(again)), panel.message.text())
         texts = [p.read_text(encoding="utf-8") for p in (report, again)]
         self.assertIn("Rendered from the saved result proposal.json", texts[1])
         self.assertEqual(texts[0].split("1. Sources")[1], texts[1].split("1. Sources")[1])
         self.assertFalse(panel.export_summary(str(target)))  # the opened result itself is never replaced
         self.assertFalse(panel.run_specimen_ends())  # a saved result is not calculated again
+
+    def check_ways_and_report(self, panel):
+        """APP-RELEASE: the buttons reach every part, the report is the exported text, and no words are cut."""
+        self.assertEqual(panel.report_view.toPlainText(), "")  # made only when it is opened
+        panel.report_fold.expand()
+        self.assertEqual(panel.report_view.toPlainText(), panel.summary_document())
+        for key, tab in (("diagnostics", "Diagnostics"), ("report", "Results"), ("bending", "Results"), ("spread", "Results"),
+                         ("frequencies", "Results"), ("estimates", "Results")):
+            before = panel.result
+            prefix = "diagnostics" if key == "report" else "results"
+            panel.way_buttons[prefix][key].click()
+            self.app.processEvents()
+            self.assertEqual(panel.current_tab(), tab)
+            self.assertIs(panel.result, before)
+        for key in ("bending", "bending_kinds", "specimen", "spread", "spread_ends", "spread_stiffness", "spread_open", "frequencies"):
+            table = panel._tables[key]
+            for row in range(table.rowCount()):
+                self.assertGreaterEqual(table.rowHeight(row), table.sizeHintForRow(row), key)
+            shown = table.horizontalHeader().height() + sum(table.rowHeight(r) for r in range(table.rowCount()))
+            self.assertGreaterEqual(table.height(), shown, key)
 
     def test_a_changed_uncertainty_clears_the_result(self):
         inputs = rft.read_inp(_files() / "plate.inp")
@@ -339,6 +410,8 @@ class Page(_PageHarness):
         self.assertTrue(panel.spread_area.isHidden())
         self.assertTrue(panel.bending_area.isHidden() and panel.overview_fold.isHidden())
         self.assertFalse(panel.summary_button.isEnabled())
+        self.assertTrue(panel.report_area.isHidden() and panel.results_ways.isHidden() and panel.diagnostics_ways.isHidden())
+        self.assertFalse(panel.go_to("estimates"))
 
 
 if __name__ == "__main__":

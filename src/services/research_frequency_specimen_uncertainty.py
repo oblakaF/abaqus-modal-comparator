@@ -51,11 +51,17 @@ def _with_stiffness(item: Mapping, nu12: float, thickness: float) -> dict:
     return {**item, **{name: getattr(d, name) for name in STIFFNESSES}}
 
 
+def _percent(nominal: float, value: float) -> Optional[float]:
+    """The relative change; None where it is not defined: a nominal value of zero (D12 at nu12 = 0) has none."""
+    change = 100.0 * (value / nominal - 1.0) if nominal else math.nan
+    return change if math.isfinite(change) else None
+
+
 def _change(nominal: Mapping, found: Mapping) -> dict:
-    """Moduli in MPa and stiffnesses in N m: nominal value, value, change and change in per cent."""
+    """Moduli in MPa and stiffnesses in N m: nominal value, value, change and change in per cent (None: not defined)."""
     return {"alternative": nominal["alternative"], **{name: {
         f"nominal_{unit}": nominal[name], f"value_{unit}": found[name], f"change_{unit}": found[name] - nominal[name],
-        "change_percent": 100.0 * (found[name] / nominal[name] - 1.0)}
+        "change_percent": _percent(nominal[name], found[name])}
         for names, unit in ((MODULI, "mpa"), (STIFFNESSES, "nm")) for name in names}}
 
 

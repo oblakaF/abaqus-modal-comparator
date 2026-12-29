@@ -12,10 +12,10 @@ import threading
 import time
 from typing import Callable, Optional
 
-from PySide6.QtCore import QObject, QRect, QSize, Qt, Signal
-from PySide6.QtGui import QGuiApplication, QPixmap
+from PySide6.QtCore import QObject, QPoint, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QFontDatabase, QGuiApplication, QPixmap
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame,
-                               QGridLayout, QHBoxLayout, QLabel, QLayout, QLineEdit, QMessageBox, QPlainTextEdit,
+                               QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLayout, QLineEdit, QMessageBox, QPlainTextEdit,
                                QProgressBar, QPushButton, QSizePolicy, QVBoxLayout, QWidget)
 
 from new_gui import analyze_model as am
@@ -299,6 +299,59 @@ def _card():
     layout.setContentsMargins(16, 12, 16, 12)
     layout.setSpacing(8)
     return frame, layout
+
+
+class WrappedTable(DiagnosticTable):
+    """A table whose long words wrap in place of being cut: every row and the header are as tall as their text. Numbers
+    keep one line while there is room. Only when the longest words themselves do not fit does the table scroll sideways."""
+
+    WORDS, CAP = 180, 330  # the least width of the column that takes the free width, and the most of any other
+
+    def __init__(self, headers, rows, stretch: int, text_columns=()):
+        self._natural: list = []
+        headers = [text.replace("N m", "N\u00a0m") for text in headers]  # a unit is never split
+        super().__init__(headers, rows, stretch, text_columns=text_columns)
+        header, metrics = self.horizontalHeader(), self.fontMetrics()
+        header.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap)
+        cells = [self.sizeHintForColumn(column) for column in range(len(headers))]
+        self._natural = [min(self.CAP, max(cell, self._words(column) + 24)) for column, cell in enumerate(cells)]
+        self._least = min(self.WORDS, max(cells[stretch], self._words(stretch) + 24))
+        self._tight = [max([header.fontMetrics().horizontalAdvance(word) for word in headers[column].split(" ")]
+                           + [metrics.horizontalAdvance(word) for row in rows for word in str(row[column]).split(" ")]) + 24
+                       for column in range(len(headers))]
+        for column in range(len(headers)):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
+        self.setWordWrap(True)
+        self.fit()
+
+    def _words(self, column: int) -> int:
+        """The width at which the caption of a column takes two lines or so, and no word of it is cut."""
+        text, metrics = self.horizontalHeaderItem(column).text(), self.horizontalHeader().fontMetrics()
+        return max(metrics.horizontalAdvance(text) * 3 // 5, *(metrics.horizontalAdvance(word) for word in text.split()))
+
+    def fit(self) -> None:
+        if not self._natural:
+            return
+        header, room = self.horizontalHeader(), self.viewport().width()
+        widths = list(self._natural)
+        widths[self.stretch] = max(self._least, room - sum(widths) + widths[self.stretch])
+        if sum(widths) > room:  # every column gives way in proportion, down to its longest word
+            tight = [min(pair) for pair in zip(self._tight, widths)]
+            give, over = sum(widths) - sum(tight), sum(widths) - room
+            widths = [w - min((w - t) * over / give, w - t) if give else w for w, t in zip(widths, tight)]
+            widths = [int(w) for w in widths]
+        for column, width in enumerate(widths):
+            header.resizeSection(column, width)
+        lines = [header.fontMetrics().boundingRect(QRect(0, 0, width - 12, 1000), Qt.TextFlag.TextWordWrap,
+                                                   self.horizontalHeaderItem(column).text()).height()
+                 for column, width in enumerate(widths)]
+        header.setFixedHeight(max(lines) + 14)
+        self.resizeRowsToContents()
+        overflow = sum(widths) > room
+        height = (header.height() + self.verticalHeader().length() + 2 * self.frameWidth() + 2
+                  + (self.horizontalScrollBar().sizeHint().height() if overflow else 0))
+        if self.height() != height:
+            self.setFixedHeight(height)
 
 
 class _Bridge(QObject):
@@ -666,6 +719,9 @@ class ResearchTuningPanel(QWidget):
         inner.addWidget(self.bending_note)
         self.bending_boxes = {}
         for key in ("bending", "bending_kinds"):
+            if key == "bending_kinds":
+                self.bending_kinds_title = _label(rm.BENDING_KINDS_TITLE, "sectionTitle")
+                inner.addWidget(self.bending_kinds_title)
             self.bending_boxes[key] = QVBoxLayout()
             inner.addLayout(self.bending_boxes[key])
         self.bending_area.setVisible(False)
@@ -673,10 +729,12 @@ class ResearchTuningPanel(QWidget):
 
     def _show_bending(self, result: Optional[rft.TuningResult]) -> None:
         shown = result is not None and bool(result.bending) and self.block is None
-        self._table("bending", self.bending_boxes["bending"], rm.BENDING_HEADERS, rm.bending_rows(result) if shown else (), 5)
+        self._table("bending", self.bending_boxes["bending"], rm.BENDING_HEADERS, rm.bending_rows(result) if shown else (), 5, True)
         self._table("bending_kinds", self.bending_boxes["bending_kinds"], rm.BENDING_KIND_HEADERS,
-                    rm.bending_kind_rows(result) if shown else (), 2)
+                    rm.bending_kind_rows(result) if shown else (), 2, True)
+        self.bending_kinds_title.setVisible("bending_kinds" in self._tables)
         self.bending_note.setText(rm.bending_note(result) if shown else "")
+        self._mark_note(self.bending_note, shown and (result.bending["diagnostic_only"] or not result.bending["alternatives"]))
         self.bending_area.setVisible(shown)
 
     def _build_spread(self) -> QWidget:
@@ -689,8 +747,10 @@ class ResearchTuningPanel(QWidget):
         inner.addWidget(_label(rm.SPREAD_TITLE, "sectionTitle"))
         self.spread_note = _label("", "hint")
         inner.addWidget(self.spread_note)
-        self.spread_boxes = {}
-        for key in ("spread", "spread_ends", "spread_stiffness", "spread_open"):
+        self.spread_boxes, self.spread_captions = {}, {}
+        for key, caption in rm.SPREAD_CAPTIONS.items():
+            self.spread_captions[key] = _label(caption, "sectionTitle")
+            inner.addWidget(self.spread_captions[key])
             self.spread_boxes[key] = QVBoxLayout()
             inner.addLayout(self.spread_boxes[key])
         self.spread_button = Button(rm.SPREAD_BUTTON)
@@ -706,9 +766,72 @@ class ResearchTuningPanel(QWidget):
                                             ("spread_ends", rm.SPREAD_END_HEADERS, rm.spread_end_rows(block), 2),
                                             ("spread_stiffness", rm.SPREAD_STIFFNESS_HEADERS, rm.spread_stiffness_rows(block), 1),
                                             ("spread_open", rm.SPREAD_OPEN_HEADERS, rm.spread_open_rows(block), 2)):
-            self._table(key, self.spread_boxes[key], headers, rows, stretch)
+            self._table(key, self.spread_boxes[key], headers, rows, stretch, True)
+            self.spread_captions[key].setVisible(bool(rows))
         self.spread_note.setText("" if result is None else rm.spread_note(result))
+        self._mark_note(self.spread_note, bool(block) and block["diagnostic_only"])
         self.spread_area.setVisible(result is not None and bool(result.specimen))
+
+    def _mark_note(self, label: QLabel, warning: bool) -> None:
+        """A note that limits the use of the numbers beside it has the look of a warning, any other that of a hint."""
+        label.setObjectName("warnings" if warning else "hint")
+        label.style().unpolish(label)
+        label.style().polish(label)
+
+    # ------------------------------------------------------------------------- the ways through an INP-route result
+
+    def _build_ways(self, names, prefix: str, captions=None) -> QWidget:
+        """One row of buttons to the parts of the result. They move the view and change nothing."""
+        area = QWidget()
+        area.setObjectName(f"{prefix}Ways")
+        row = _WrapRow()
+        area.setLayout(row)
+        self.way_buttons[prefix] = {}
+        for key, caption, tip in rm.SECTIONS:
+            if key in names:
+                button = Button((captions or {}).get(key, caption))
+                button.setObjectName(f"{prefix}Way_{key}")
+                button.setToolTip(tip)
+                button.clicked.connect(lambda _c=False, k=key: self.go_to(k))
+                row.addWidget(button)
+                self.way_buttons[prefix][key] = button
+        area.setVisible(False)
+        return area
+
+    def _sections(self) -> dict:
+        return {"estimates": self.estimate_title, "bending": self.bending_area, "spread": self.spread_area,
+                "report": self.report_area, "frequencies": self.plot, "diagnostics": self.diagnostics_ways}
+
+    def go_to(self, key: str) -> bool:
+        """Bring a part of the shown INP-route result to the top of the view, on its own tab."""
+        widget = self._sections()[key]
+        if not self._fe_result() or widget.isHidden():
+            return False
+        self.reveal(widget)
+        self._way = widget
+        self._way_timer.start(0)  # after the tab has its layout
+        return True
+
+    def _show_way(self) -> None:
+        widget = self._way
+        area = widget.parentWidget()
+        while area is not None and not hasattr(area, "ensureWidgetVisible"):
+            area = area.parentWidget()
+        if area is not None and area.widget() is not None:
+            area.verticalScrollBar().setValue(max(0, widget.mapTo(area.widget(), QPoint(0, 0)).y() - 12))
+
+    def _show_ways(self) -> None:
+        shown = self._fe_result()
+        self.results_ways.setVisible(shown)
+        self.diagnostics_ways.setVisible(shown)
+        self.report_ways.setVisible(shown)
+        self.way_buttons["results"]["spread"].setVisible(shown and not self.spread_area.isHidden())
+
+    def _show_report(self) -> None:
+        """The report text in its part, when that part is open; it is made from what is on the page, never calculated."""
+        text = self.summary_document() if self._fe_result() and self.report_fold.toggle.isChecked() else ""
+        if text != self.report_view.toPlainText():
+            self.report_view.setPlainText(text)
 
     def run_specimen_ends(self) -> bool:
         """The length and width scenarios of the shown result, in the background: at most four fits, on this action only."""
@@ -1646,12 +1769,20 @@ class ResearchTuningPanel(QWidget):
         diag = QVBoxLayout(self.results_diag)
         diag.setContentsMargins(0, 0, 0, 0)
         diag.setSpacing(8)
+        self.way_buttons: dict = {}
+        self._way_timer = QTimer(self)
+        self._way_timer.setSingleShot(True)
+        self._way_timer.timeout.connect(self._show_way)
+        self.diagnostics_ways = self._build_ways(("estimates", "report"), "diagnostics", {"estimates": "Back to the estimates"})
+        diag.addWidget(self.diagnostics_ways)
         self._part("results", DIAGNOSTICS_TAB).addWidget(self.results_diag)
         self.results_card.linked.append(self.results_diag)
         inner.addWidget(_label("3. Result", "cardTitle"))
         self.saved_note = _label("", "warnings")
         self.saved_note.setVisible(False)
         inner.addWidget(self.saved_note)
+        self.results_ways = self._build_ways([key for key, _caption, _tip in rm.SECTIONS], "results")
+        inner.addWidget(self.results_ways)
         # MANUAL-USER-UX-01: the statements a verdict rests on are one part. For an INP result it is open at the top, as
         # before; for a plate result it is closed under the overview (see _place_verdict).
         self.verdict_fold = Fold(VERDICT_FOLD, name="Result: why this verdict")
@@ -1675,10 +1806,6 @@ class ResearchTuningPanel(QWidget):
         self.result_warnings.setObjectName("tuningResultWarnings")
         self.result_warnings.setVisible(False)
         inner.addWidget(self.result_warnings)
-        self.overview_fold = Fold(rm.OVERVIEW_FOLD, True, "Result overview")  # MAT-6: an INP-route result
-        self.overview_fold.setVisible(False)
-        self.overview_frame: Optional[QFrame] = None
-        inner.addWidget(self.overview_fold)
         self.mirror_note = _label(MIRROR_TEXT, "hint")
         self.mirror_note.setVisible(False)
         inner.addWidget(self.mirror_note)
@@ -1687,11 +1814,6 @@ class ResearchTuningPanel(QWidget):
             inner.addWidget(note)
         self.accuracy = _label("", "warnings")
         inner.addWidget(self.accuracy)
-        self.specimen_title = _label(rm.SPECIMEN_TITLE, "sectionTitle")  # MAT-5: with specimen inputs only
-        self.specimen_title.setVisible(False)
-        inner.addWidget(self.specimen_title)
-        self.specimen_result_box = QVBoxLayout()
-        inner.addLayout(self.specimen_result_box)
         self.estimate_box, self.axis_box = QVBoxLayout(), QVBoxLayout()
         self.estimate_title = _label("Numerical research estimates", "sectionTitle")
         inner.addWidget(self.estimate_title)
@@ -1701,6 +1823,11 @@ class ResearchTuningPanel(QWidget):
         inner.addLayout(self.estimate_box)
         inner.addLayout(self.axis_box)
         inner.addWidget(self._build_bending())
+        self.specimen_title = _label(rm.SPECIMEN_TITLE, "sectionTitle")  # MAT-5: with specimen inputs only
+        self.specimen_title.setVisible(False)
+        inner.addWidget(self.specimen_title)
+        self.specimen_result_box = QVBoxLayout()
+        inner.addLayout(self.specimen_result_box)
         inner.addWidget(self._build_spread())
         self.candidate_title = _label(rm.CANDIDATE_TITLE, "sectionTitle")
         inner.addWidget(self.candidate_title)
@@ -1718,6 +1845,29 @@ class ResearchTuningPanel(QWidget):
             widget.setVisible(False)
             inner.addWidget(widget)
         inner.addLayout(self.rejected_box)
+        self.report_area = QWidget()  # MAT-6: the overview and the report of an INP-route result
+        self.report_area.setObjectName("tuningReport")
+        report = QVBoxLayout(self.report_area)
+        report.setContentsMargins(0, 0, 0, 0)
+        report.setSpacing(8)
+        report.addWidget(_label(rm.REPORT_TITLE, "sectionTitle"))
+        self.overview_fold = Fold(rm.OVERVIEW_FOLD, True, "Result overview")
+        self.overview_fold.setVisible(False)
+        self.overview_frame: Optional[QFrame] = None
+        report.addWidget(self.overview_fold)
+        self.report_fold = Fold(rm.REPORT_FOLD, name="Scientific report: full text")
+        self.report_view = QPlainTextEdit()
+        self.report_view.setObjectName("tuningReportText")
+        self.report_view.setAccessibleName("Scientific report text")
+        self.report_view.setReadOnly(True)
+        self.report_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.report_view.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        self.report_view.setFixedHeight(460)
+        self.report_fold.inner.addWidget(self.report_view)
+        self.report_fold.toggle.toggled.connect(lambda _on: self._show_report())
+        report.addWidget(self.report_fold)
+        self.report_area.setVisible(False)
+        inner.addWidget(self.report_area)
         row = _WrapRow()  # three wide buttons; F1: beside the estimates, not at the end of the page
         self.export_button = Button("Export proposal (JSON)...")
         self.export_button.setObjectName("tuningExport")
@@ -1737,6 +1887,8 @@ class ResearchTuningPanel(QWidget):
         inner.addWidget(self.abaqus_note)
         self.export_note = _label("", "hint")
         inner.addWidget(self.export_note)
+        self.report_ways = self._build_ways(("estimates", "diagnostics"), "report", {"estimates": "Back to the estimates"})
+        inner.addWidget(self.report_ways)
         self.plot = Picture("tuningPlot")  # WINDOWS-PREVIEW-03: never cut in a narrower window
         inner.addWidget(self.plot)
         self.plot_reference = WrapCheck(rm.REFERENCE_SHOW)  # MANUAL-USER-UX-01: the fitted errors alone by default
@@ -4031,6 +4183,9 @@ class ResearchTuningPanel(QWidget):
         self.summary_labels = []
         fe = self._fe_result()
         self.overview_fold.setVisible(fe)
+        self.report_area.setVisible(fe)
+        self._show_ways()
+        self._show_report()
         if self.result is None or (self.block is None and not fe):
             return
         frame = QFrame()  # wrapped words, not a table: a table cell would cut every sentence
@@ -4101,7 +4256,7 @@ class ResearchTuningPanel(QWidget):
 
     # ---------------------------------------------------------------------------------------------- tables
 
-    def _table(self, key: str, box, headers, rows, stretch: int) -> DiagnosticTable:
+    def _table(self, key: str, box, headers, rows, stretch: int, wrapped: bool = False) -> DiagnosticTable:
         old = self._tables.pop(key, None)
         if old is not None:
             old.hide()  # hidden for good first: a table taken out of the page must never stay behind as a window
@@ -4109,7 +4264,7 @@ class ResearchTuningPanel(QWidget):
             old.deleteLater()
         if not rows:
             return None
-        table = DiagnosticTable(headers, rows, stretch, text_columns=tuple(range(len(headers))))
+        table = (WrappedTable if wrapped else DiagnosticTable)(headers, rows, stretch, text_columns=tuple(range(len(headers))))
         table.setObjectName(f"tuning_{key}")
         self._tables[key] = table
         box.addWidget(table)
@@ -4308,7 +4463,7 @@ class ResearchTuningPanel(QWidget):
         self._show_summary()  # with the stability part and the name of the saved file's snapshot
         self.saved_note.setText(rm.SAVED_NOTE.format(name=Path(path).name)
                                 + (rm.STANDALONE_SAVED_NOTE if rm.is_standalone(block) else
-                                   rm.REGISTERED_SAVED_NOTE if block is not None else ""))
+                                   rm.REGISTERED_SAVED_NOTE if block is not None else rm.FE_SAVED_NOTE))
         self.saved_note.setVisible(True)
         self.state.setText(f"Saved result opened: {Path(path).name}. No calculation was run.")
         self._refresh()
@@ -5003,7 +5158,7 @@ class ResearchTuningPanel(QWidget):
         for key, (headers, rows, stretch) in tables.items():
             caption, box = self.stability_boxes[key]
             caption.setVisible(True)
-            self._table(key, box, headers, rows, stretch)
+            self._table(key, box, headers, rows, stretch, key in ("stability_assessment", "stability_fixed"))
         influence = stability["influence"]
         self.influence_note.setText(f"{influence['rank_note']}. {influence['share_note']}.")
         self.influence_note.setVisible(True)
@@ -5104,7 +5259,7 @@ class ResearchTuningPanel(QWidget):
             label.style().polish(label)
         self.reasons.setText("\n".join([rm.STATUS_TEXT.get(result.status, result.status)] + list(result.reasons) + list(result.warnings)))
         self.accuracy.setText(rm.accuracy_text(result))
-        self._table("specimen", self.specimen_result_box, rm.SPECIMEN_HEADERS, rm.specimen_rows(result.specimen), 5)
+        self._table("specimen", self.specimen_result_box, rm.SPECIMEN_HEADERS, rm.specimen_rows(result.specimen), 5, True)
         self.specimen_title.setVisible(bool(result.specimen))
         self._show_spread(result)
         self._show_bending(result)
@@ -5113,8 +5268,8 @@ class ResearchTuningPanel(QWidget):
         self.mirror_note.setVisible(result.status == rft.MIRROR)
         self.estimate_note.setVisible(head["high_misfit"] and bool(result.estimates) and not registered)
         # a registered result shows its own stiffness and constants, under its own presentation rule
-        self._table("estimates", self.estimate_box, rm.estimate_headers(result), () if registered else rm.estimate_rows(result), 0)
-        self._table("axes", self.axis_box, rm.AXIS_HEADERS, rm.axis_rows(result), 0)
+        self._table("estimates", self.estimate_box, rm.estimate_headers(result), () if registered else rm.estimate_rows(result), 2, True)
+        self._table("axes", self.axis_box, rm.AXIS_HEADERS, rm.axis_rows(result), 0, not registered)
         self._table("candidate", self.candidate_box, rm.candidate_headers(result),
                     () if registered else rm.candidate_rows(result), 0)
         self.candidate_none.setText(rm.candidate_note(result))
@@ -5126,16 +5281,17 @@ class ResearchTuningPanel(QWidget):
         self._table("rejected", self.rejected_box, rm.REJECTED_CANDIDATE_HEADERS, rejected, 6)
         for widget in (self.rejected_title, self.rejected_note):
             widget.setVisible(bool(rejected))
-        self._table("fit_quality", self.result_boxes["fit_quality"], ("Item", "Value"), rm.fit_quality_rows(result), 1)
-        self._table("correspondence", self.result_boxes["correspondence"], ("Item", "Value"), rm.correspondence_rows(result), 1)
-        self._table("quantities", self.result_boxes["quantities"], rm.QUANTITY_HEADERS, rm.quantity_rows(result), 2)
-        self._table("first_mode", self.result_boxes["first_mode"], ("Check", "Value"), rm.first_mode_rows(result), 1)
+        self._table("fit_quality", self.result_boxes["fit_quality"], ("Item", "Value"), rm.fit_quality_rows(result), 1, True)
+        self._table("correspondence", self.result_boxes["correspondence"], ("Item", "Value"), rm.correspondence_rows(result), 1, True)
+        self._table("quantities", self.result_boxes["quantities"], rm.QUANTITY_HEADERS, rm.quantity_rows(result), 2, True)
+        self._table("first_mode", self.result_boxes["first_mode"], ("Check", "Value"), rm.first_mode_rows(result), 1, True)
         self._table("assumptions", self.result_boxes["assumptions"], ("Fixed input changed", "Moduli factor"),
                     rm.assumption_rows(result), 0)
         self._table("frequencies", self.result_boxes["frequencies"],
-                    rm.REGISTERED_FREQUENCY_HEADERS if registered else rm.frequency_headers(result), rm.frequency_rows(result), 1)
+                    rm.REGISTERED_FREQUENCY_HEADERS if registered else rm.frequency_headers(result), rm.frequency_rows(result),
+                    1 if registered else 0, not registered)
         self._table("minima", self.result_boxes["minima"], ("Minimum", "Fitted values (MPa)", "Cost"), rm.minima_rows(result), 1)
-        self._table("diagnostics", self.result_boxes["diagnostics"], ("Item", "Value"), rm.diagnostic_rows(result), 1)
+        self._table("diagnostics", self.result_boxes["diagnostics"], ("Item", "Value"), rm.diagnostic_rows(result), 1, True)
         self._table("sensitivity", self.result_boxes["sensitivity"], ("EXP record",) + tuple(result.parameter_names),
                     rm.sensitivity_rows(result), 0)
         if result.surrogate:

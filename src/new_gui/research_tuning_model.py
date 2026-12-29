@@ -417,11 +417,17 @@ def specimen_note(record: dict) -> str:
 
 SPREAD_TITLE = "What the stated ± of the specimen inputs changes in the moduli (one input at a time)"
 SPREAD_BUTTON = "Calculate length and width scenarios"
-SPREAD_HEADERS = ("Input changed", "Rule, and what is held", "Alternative (none chosen)", "E1 (MPa)", "E2 (MPa)", "G12 (MPa)")
-SPREAD_END_HEADERS = ("Refit at", "Optimizer status, FIT RMS (ln f)", "Alternative (none chosen)", "E1 (MPa)", "E2 (MPa)",
-                      "G12 (MPa)")
-SPREAD_STIFFNESS_HEADERS = ("Input changed", "Rule, and what is held", "Alternative", "D11 (N m)", "D22 (N m)", "D12 (N m)",
-                            "D66 (N m)")
+_MODULI_CHANGED = tuple(f"{name}, MPa (change, MPa; %)" for name in rsu.MODULI)
+SPREAD_HEADERS = ("Input changed", "Rule, and what is held", "Alternative (none chosen)", *_MODULI_CHANGED)
+SPREAD_END_HEADERS = ("Refit at", "Optimizer status, FIT RMS (ln f)", "Alternative (none chosen)", *_MODULI_CHANGED)
+SPREAD_STIFFNESS_HEADERS = ("Input changed", "Rule, and what is held", "Alternative (none chosen)",
+                            *(f"{name}, N m (change, N m; %)" for name in rsu.STIFFNESSES))
+SPREAD_CAPTIONS = {"spread": "Moduli: exact effect of the stated mass and thickness ±",
+                   "spread_ends": "Moduli: refits at the ends of the stated length and width",
+                   "spread_stiffness": "Bending stiffnesses: effect of the same changes",
+                   "spread_open": "Not included in any number above"}
+NO_PERCENT = "% n/a"
+NO_PERCENT_NOTE = "% n/a: the nominal value is zero, so only the absolute change is given."
 SPECIMEN_KINDS = ("Measured: the PolyMAX frequencies. Fixed: the specimen inputs listed below, and nu12 and the other constants of the "
                   "INP as assumptions. Fitted: the exploratory E and G values, research estimates only.")
 SPREAD_OPEN_HEADERS = ("Contribution not calculated", "Status", "Reason")
@@ -451,14 +457,24 @@ def _basis(case: dict) -> str:
     return "" if case["basis"] == rsu.AS_ENTERED else "Not this fit's assumption: "
 
 
+def _percent(change: dict) -> str:
+    return NO_PERCENT if change["change_percent"] is None else f"{_plus(change['change_percent'], 2)} %"
+
+
 def _spread_cells(change: dict) -> tuple:
-    return tuple(f"{change[n]['value_mpa']:.0f} ({_plus(change[n]['change_mpa'], 0)}; {_plus(change[n]['change_percent'], 2)} %)"
-                 for n in rsu.MODULI)
+    return tuple(f"{change[n]['value_mpa']:.0f} ({_plus(change[n]['change_mpa'], 0)}; {_percent(change[n])})" for n in rsu.MODULI)
 
 
 def _stiffness_cells(change: dict) -> tuple:
-    return tuple(f"{change[n]['value_nm']:.4f} ({_plus(change[n]['change_nm'], 4)}; {_plus(change[n]['change_percent'], 2)} %)"
+    return tuple(f"{change[n]['value_nm']:.4f} ({_plus(change[n]['change_nm'], 4)}; {_percent(change[n])})"
                  for n in rsu.STIFFNESSES)
+
+
+def _without_percent(block: dict) -> str:
+    """The note on relative changes that do not exist, naming the quantities; "" when every one is given."""
+    changes = [c for part in (*block["scaling"], block["dimensions"]) for end in part["ends"] for c in end["changes"]]
+    names = [n for n in (*rsu.MODULI, *rsu.STIFFNESSES) if any(c[n]["change_percent"] is None for c in changes)]
+    return f"{', '.join(names)}: {NO_PERCENT_NOTE}" if names else ""
 
 
 def spread_rows(block: dict) -> tuple:
@@ -520,7 +536,7 @@ def spread_note(result: rft.TuningResult) -> str:
         text += " Mode correspondence " + block["dimensions"]["mode_correspondence"]
         if len(block["nominal"]) > 1:
             text += " " + block["dimensions"]["axis_note"]
-    return text
+    return " ".join(filter(None, (text, _without_percent(block))))
 
 
 def spread_fits(result: Optional[rft.TuningResult]) -> int:
@@ -1787,7 +1803,18 @@ BENDING_TITLE = "Effective bending stiffness of the plate (every alternative; no
 BENDING_HEADERS = ("Alternative", "D11 (N m), along FE X", "D22 (N m), along FE Y", "D12 (N m), = nu12 × D22", "D66 (N m)",
                    "Category")
 BENDING_KIND_HEADERS = ("Quantity", "What it is", "What it rests on")
+BENDING_KINDS_TITLE = "What each number is: estimate, assumption or validated property"
 OVERVIEW_FOLD = "Result overview (the same facts as the tables)"
+REPORT_TITLE = "Scientific report"
+REPORT_FOLD = "Full report text, exactly as it is exported"
+FE_SAVED_NOTE = " The scientific report can be read and exported from a saved result as well."
+# the parts of an INP-route result, in the order of the page: (key, caption of its button, what the button shows)
+SECTIONS = (("estimates", "Estimates", "The exploratory E1, E2 and G12 of every alternative"),
+            ("bending", "Bending stiffness", "D11, D22, D12 and D66, and what each number is"),
+            ("spread", "Measurement ±", "What the stated ± of the specimen inputs changes"),
+            ("report", "Scientific report", "The overview, the full text and the exports"),
+            ("frequencies", "Frequency errors", "Fitted against measured frequencies, FIT and HOLDOUT"),
+            ("diagnostics", "Diagnostics", "Fit details, sensitivity and the stability check, on the Diagnostics tab"))
 
 
 def bending_rows(result: rft.TuningResult) -> tuple:
@@ -1824,7 +1851,8 @@ def bending_kind_rows(result: rft.TuningResult) -> tuple:
         ("E1, E2, G12", "EXPLORATORY ENGINEERING ESTIMATE", "The stiffnesses divided by thickness^3: equivalent constants of one "
          "homogeneous layer in bending, not ply or laminate in-plane properties"
          + (". E1 = E2 is a constraint of this fit, not a finding" if tied else "")),
-        ("D12, nu12", "ASSUMED CONSTANT", "nu12 is the INP value and is not identified; D12 = nu12 × D22 follows from it"),
+        ("D12, nu12", "ASSUMED CONSTANT", "nu12 is the INP value and is not identified; D12 = nu12 × D22 follows from it"
+         + ("" if result.bending["nu12"] else ". nu12 is 0 here, so D12 is zero by assumption, not a finding")),
         ("E3, nu13, nu23, G13, G23", "ASSUMED CONSTANT, NOT IN THE MODEL", "INP values; the fit does not see them"),
         ("Physically validated properties", "NONE", "Nothing in this result is a validated material property"))
 
@@ -1834,7 +1862,9 @@ def _file_name(path) -> str:
 
 
 def _largest_change(changes, names) -> float:
-    return max((abs(change[name]["change_percent"]) for change in changes for name in names), default=0.0)
+    """The largest relative change; a quantity whose nominal value is zero has none and is named apart."""
+    return max((abs(change[name]["change_percent"]) for change in changes for name in names
+                if change[name]["change_percent"] is not None), default=0.0)
 
 
 def _spread_text(result: rft.TuningResult) -> str:
@@ -1854,7 +1884,7 @@ def _spread_text(result: rft.TuningResult) -> str:
         parts.append(f"length and width scenarios: {rsu.NOT_CALCULATED}")
     missing = [f"{item['contribution']} ({item['status']})" for item in block["not_assessed"]]
     return (("; ".join(parts) + ". ") if parts else "No change was calculated. ") + "Without a number: " + ", ".join(missing) + (
-        ". " + block["meaning"])
+        ". " + " ".join(filter(None, (_without_percent(block), block["meaning"]))))
 
 
 def fe_summary_rows(result: rft.TuningResult, stability: Optional[dict], sources: dict) -> tuple:
@@ -1926,10 +1956,11 @@ def fe_summary_text(result: rft.TuningResult, stability: Optional[dict], sources
         lines += [f"Rendered from the saved result {_file_name(saved_from)}. A saved result is a historical snapshot: its sources "
                   "were not re-read and nothing was fitted again.", ""]
     for title, text in fe_summary_rows(result, stability, sources):
-        lines += [title, "    " + text, ""]
+        lines += [title, textwrap.fill(text, 110, initial_indent="    ", subsequent_indent="    ", break_long_words=False,
+                                       break_on_hyphens=False), ""]
     block, pair = result.specimen_uncertainty, ("Item", "Value")
     sections = [("Plate inputs: INP, entered and used", SPECIMEN_HEADERS, specimen_rows(result.specimen)),
-                ("What each number is", BENDING_KIND_HEADERS, bending_kind_rows(result)),
+                (BENDING_KINDS_TITLE, BENDING_KIND_HEADERS, bending_kind_rows(result)),
                 ("Engineering estimates and their statistical SD", estimate_headers(result), estimate_rows(result)),
                 ("Possible axis assignments", AXIS_HEADERS, axis_rows(result)),
                 (BENDING_TITLE, BENDING_HEADERS, bending_rows(result)),
