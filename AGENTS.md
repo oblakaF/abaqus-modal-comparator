@@ -18,6 +18,49 @@ Read, in this order:
 Precedence when documents disagree: SPEC > DECISIONS > ROADMAP > STATUS > accepted
 EVIDENCE > older roadmap/design/history documents (`docs/auto_id/README.md`).
 
+## Application development and research workflow — owner-approved policy
+
+The priority is a useful working Windows scientific application, not reports or CI
+maintenance. For ordinary application and research development outside governed
+Auto-ID, the following rules take precedence over the mini-step granularity below.
+The scientific contract, accepted evidence, registration, gates, and HUMAN
+authorisation requirements remain unchanged.
+
+- Assign one substantial, coherent functional block at a time: a complete user
+  workflow combining calculation logic, GUI, diagnostics, persistence and export
+  where relevant. Do not split connected work into micro-tasks or intermediate
+  approval checkpoints.
+- Reuse existing services and validated assets. Complete connected implementation
+  and fix directly related defects within the allowed scope without asking for
+  approval of routine technical decisions. No unrelated refactoring or scope creep.
+- One coding agent, one working branch/tree, one integrated deliverable. Report
+  and STOP after the block; do not self-ACCEPT or start an unrelated next block.
+- Run only directly affected local tests, with a total budget of 300 seconds per
+  assignment, one process and one BLAS thread. Report incomplete checks as
+  NOT_RUN/INTERRUPTED; never weaken assertions, invent passes or delete coverage.
+  A longer check requires a concrete reason and separate owner approval.
+- No additional full regressions, serial repeats, stress runs, control tags, or
+  CI-maintenance tasks without a demonstrated need and owner agreement. Do not
+  wait for GitHub Actions to finish before reporting implementation or continuing
+  authorised development. Existing automatic CI may run normally.
+- Use a bounded Windows smoke check when relevant to the changed launcher, GUI
+  or Windows-specific functionality and available. Do not repeat unchanged
+  scenarios merely to produce another report.
+- Preserve scientific limitations: M8 GATE NOT_MET, D-077
+  NO_GLOBAL_PARAMETER_VALUE, Production Auto-ID BLOCKED. No solver/Abaqus run,
+  real LM/Auto-ID identification, material release, PR creation, merge to main,
+  scientific decision changes, or destructive Git operations without the
+  required owner authorisation. Original experimental and FE data stay read-only.
+- Check Git state and the actual owning code before editing. Commit and push
+  normally to the authorised working branch. Deliver the implemented user
+  workflow, targeted test results, changed files, SHA and remaining limitations.
+  Do not change governed Auto-ID ROADMAP, STATUS, DECISIONS or frozen evidence
+  as part of ordinary application development.
+
+The completion criterion is a usable feature, not another verification stage.
+Governed Auto-ID work still follows its own SPEC/DECISIONS/ROADMAP and the
+supervised-stage-batch rules below.
+
 ## Work rules
 
 - **Default: one mini-step at a time**, the one named in STATUS/ROADMAP.
