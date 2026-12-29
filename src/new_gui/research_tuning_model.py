@@ -9,12 +9,13 @@ a material property: every result carries the service's label.
 from __future__ import annotations
 
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import io
 import json
 import math
 from pathlib import Path
+import re
 import textwrap
 import threading
 from typing import Optional
@@ -31,6 +32,7 @@ from services import orthotropic_nu_profile as onp
 from services import modal_data_viewer as viewer
 from services import registered_ritz_estimation as rre
 from services import registered_ritz_uncertainty as rru
+from services import research_frequency_specimen_uncertainty as rsu
 from services import research_frequency_tuning as rft
 from services import sandwich_trial_candidates as stc
 from services import standalone_isotropic_plate as sip
@@ -229,7 +231,10 @@ def correspondence_preview(records, roles, declared_text: str) -> tuple:
             problem = str(error)
     except (ValueError, KeyError) as error:  # TuningRefused is a ValueError
         problem = str(error)
-        observations = rft.observations_by_rank(records, holdout=holdout, excluded=excluded)
+        try:
+            observations = rft.observations_by_rank(records, holdout=holdout, excluded=excluded)
+        except rft.TuningRefused:  # the records themselves cannot be ranked, for example a repeated record number
+            return {}, problem
     default = rft.default_ranks(records)
     texts = {}
     for o in observations:
@@ -348,8 +353,8 @@ def input_rows(sources: Sources) -> tuple:
 SPECIMEN_FOLD = "Specimen inputs (optional): measured length, width, thickness and mass in place of the INP values"
 SPECIMEN_NOTE = ("Leave a value empty to keep the INP value. Every value you enter needs its kind and its source. Length runs "
                  "along FE X and width along FE Y. With a mass the density is derived as mass / (length × width × thickness); "
-                 "without a mass the INP density is held. The uncertainty is optional: it is recorded as you state it and is "
-                 "never assumed or propagated. nu12 and the other constants stay at the INP values, as assumptions.")
+                 "without a mass the INP density is held. The uncertainty (±) is optional and never assumed: the result lists "
+                 "what each stated ± alone changes in the moduli. nu12 and the other constants stay at the INP values, as assumptions.")
 SPECIMEN_FIELDS = tuple((name, f"{caption}, {unit}") for name, (_key, unit, caption) in rft.SPECIMEN_QUANTITIES.items())
 SPECIMEN_KIND_CHOICES = ((rft.MEASURED, "Measured"), (rft.DECLARED_ASSUMPTION, "Declared"))
 SPECIMEN_HEADERS = ("Quantity", "INP value", "Entered value", "Value used in the fit", "Origin of the value used",
@@ -406,6 +411,122 @@ def specimen_note(record: dict) -> str:
     return (f"Specimen inputs in use in place of the INP values: {entered}. Rule: {record['density_rule']}. "
             + " ".join(record["notes"]) + " nu12, E3, nu13, nu23, G13 and G23 stay at the INP values (assumed, not "
             "identified). The start comes from the measured frequencies alone.")
+
+
+# ---------------------------------------------------------------------------------------- MAT-6: stated uncertainties
+
+SPREAD_TITLE = "What the stated ± of the specimen inputs changes in the moduli (one input at a time)"
+SPREAD_BUTTON = "Calculate length and width scenarios"
+SPREAD_HEADERS = ("Input changed", "Rule, and what is held", "Alternative (none chosen)", "E1 (MPa)", "E2 (MPa)", "G12 (MPa)")
+SPREAD_END_HEADERS = ("Refit at", "Optimizer status, FIT RMS (ln f)", "Alternative (none chosen)", "E1 (MPa)", "E2 (MPa)",
+                      "G12 (MPa)")
+SPREAD_STIFFNESS_HEADERS = ("Input changed", "Rule, and what is held", "Alternative", "D11 (N m)", "D22 (N m)", "D12 (N m)",
+                            "D66 (N m)")
+SPECIMEN_KINDS = ("Measured: the PolyMAX frequencies. Fixed: the specimen inputs listed below, and nu12 and the other constants of the "
+                  "INP as assumptions. Fitted: the exploratory E and G values, research estimates only.")
+SPREAD_OPEN_HEADERS = ("Contribution not calculated", "Status", "Reason")
+SPREAD_EARLIER = ("NOT CALCULATED: this result was saved by a program version that did not calculate the effect of the stated ±. "
+                  "Nothing is recalculated for a saved result.")
+SPREAD_DIAGNOSTIC = ("DIAGNOSTIC ONLY: the nominal fit is a high misfit or has competing minima, so these changes describe its "
+                     "numbers and no usable estimate. ")
+
+
+def complete_result(result: rft.TuningResult) -> rft.TuningResult:
+    """An INP-route result with its bending stiffnesses and the exact effect of the stated mass and thickness ±. No solve."""
+    return result if result.status == rft.CANCELLED else replace(result, bending=rft.bending_estimates(result),
+                                                                specimen_uncertainty=rsu.assess(result))
+
+
+def run_specimen_ends(inputs, request, result, cancel, progress) -> Optional[rft.TuningResult]:
+    """The result with its length and width scenarios as well; None when cancelled."""
+    block = rsu.run_dimension_ends(inputs, request, result, cancel, progress)
+    return None if block is None else replace(result, specimen_uncertainty=block)
+
+
+def _plus(value: float, digits: int) -> str:
+    return f"{round(value, digits) + 0.0:+.{digits}f}"  # never "-0.00"
+
+
+def _basis(case: dict) -> str:
+    return "" if case["basis"] == rsu.AS_ENTERED else "Not this fit's assumption: "
+
+
+def _spread_cells(change: dict) -> tuple:
+    return tuple(f"{change[n]['value_mpa']:.0f} ({_plus(change[n]['change_mpa'], 0)}; {_plus(change[n]['change_percent'], 2)} %)"
+                 for n in rsu.MODULI)
+
+
+def _stiffness_cells(change: dict) -> tuple:
+    return tuple(f"{change[n]['value_nm']:.4f} ({_plus(change[n]['change_nm'], 4)}; {_plus(change[n]['change_percent'], 2)} %)"
+                 for n in rsu.STIFFNESSES)
+
+
+def spread_rows(block: dict) -> tuple:
+    """The nominal moduli of every alternative, then the exact changes at each end of the stated mass and thickness."""
+    if not block:
+        return ()
+    rows = [("Nominal: as entered", "", n["alternative"]) + tuple(f"{n[name]:.0f}" for name in rsu.MODULI) for n in block["nominal"]]
+    for case in block["scaling"]:
+        held = _basis(case) + f"moduli × {case['rule']}; {case['held']} held"
+        rows += [(f"{case['quantity'].capitalize()} {case['value']:g} → {end['input']:.6g} {case['unit']}", held,
+                  change["alternative"]) + _spread_cells(change) for end in case["ends"] for change in end["changes"]]
+    return tuple(rows)
+
+
+def spread_end_rows(block: dict) -> tuple:
+    """Every refit at an end of the stated length and width; without a comparison its values are listed with no change."""
+    rows = []
+    for end in (block or {}).get("dimensions", {}).get("ends", ()):
+        rms = "—" if end["fit_rms_ln"] is None else f"{end['fit_rms_ln']:.4f}"
+        head = (f"{end['quantity'].capitalize()} {end['input']:.6g} mm", f"{end['status']}; {rms}"
+                + (" HIGH MISFIT" if end["fit_quality"] == rft.HIGH_MISFIT else ""))
+        if end["comparison"] == rsu.COMPARED:
+            rows += [head + (change["alternative"],) + _spread_cells(change) for change in end["changes"]]
+        else:
+            said = f"{rsu.UNRESOLVED}: {end['reason']}"
+            rows += [head + (f"{a['alternative']} of this refit. {said}",) + tuple(f"{a[n]:.0f} (no change given)" for n in rsu.MODULI)
+                     for a in end["alternatives"]] or [head + (said, "—", "—", "—")]
+    return tuple(rows)
+
+
+def spread_stiffness_rows(block: dict) -> tuple:
+    """The same changes for the bending stiffnesses: the exact ones, then the refits that could be compared."""
+    if not block:
+        return ()
+    rows = [(f"{case['quantity'].capitalize()} {case['value']:g} → {end['input']:.6g} {case['unit']}",
+             _basis(case) + f"D × {case['stiffness_rule']}; {case['held']} held",
+             change["alternative"]) + _stiffness_cells(change)
+            for case in block["scaling"] for end in case["ends"] for change in end["changes"]]
+    rows += [(f"{end['quantity'].capitalize()} → {end['input']:.6g} mm", "refit; thickness held", change["alternative"])
+             + _stiffness_cells(change) for end in block["dimensions"]["ends"] for change in end["changes"]]
+    return tuple(rows)
+
+
+def spread_open_rows(block: dict) -> tuple:
+    if not block:
+        return ()
+    rows = [(item["contribution"], item["status"], item["reason"]) for item in block["not_assessed"]]
+    if block["dimensions"]["status"] == rsu.NOT_CALCULATED:
+        rows.insert(0, ("Length and width (stated ±)", rsu.NOT_CALCULATED, "needs refits: press the button below"))
+    return tuple(rows)
+
+
+def spread_note(result: rft.TuningResult) -> str:
+    block = result.specimen_uncertainty
+    if not block:
+        return SPREAD_EARLIER if result.specimen else ""
+    text = (SPREAD_DIAGNOSTIC if block["diagnostic_only"] else "") + block["meaning"]
+    if block["dimensions"]["ends"]:
+        text += " Mode correspondence " + block["dimensions"]["mode_correspondence"]
+        if len(block["nominal"]) > 1:
+            text += " " + block["dimensions"]["axis_note"]
+    return text
+
+
+def spread_fits(result: Optional[rft.TuningResult]) -> int:
+    """How many refits the length and width scenarios of this result need and have not had: 0 to 4."""
+    block = {} if result is None else result.specimen_uncertainty
+    return len(rsu.planned_ends(result)) if block and block["dimensions"]["status"] == rsu.NOT_CALCULATED else 0
 
 
 def frequency_headers(result: rft.TuningResult) -> tuple:
@@ -813,6 +934,10 @@ def open_saved(path) -> tuple:
                      candidate_note, candidate_headers, estimate_headers, frequency_headers):
             rows(result)
         specimen_rows(result.specimen)
+        rsu.check_saved(result)
+        for rows in (spread_rows, spread_end_rows, spread_stiffness_rows, spread_open_rows):
+            rows(result.specimen_uncertainty)
+        spread_note(result)
         if result.surrogate:
             surrogate_rows(result)
         if stability:
@@ -821,6 +946,8 @@ def open_saved(path) -> tuple:
             stability_headers(stability), influence_headers(stability)
             stability["assessment"]["statement"], stability["influence"]["rank_note"], stability["solves"]
     except (KeyError, IndexError, TypeError, ValueError, AttributeError) as error:
+        if isinstance(error, rft.TuningRefused):
+            raise
         raise rft.TuningRefused(f"The export is damaged and cannot be shown ({type(error).__name__}: {error}).") from None
     return result, stability
 
@@ -1219,6 +1346,33 @@ def sources_unchanged(source: dict) -> str:
     except (am.StepFailed, am.StepCancelled) as error:
         return str(error) or "the source files could not be confirmed"
     return ""
+
+
+def _saved_sources(document: dict) -> dict:
+    """The names and hashes an export of the INP route gives for its sources, as text; no file of them is looked at."""
+    saved = document.get("sources") or {}
+    if not isinstance(saved, dict):
+        raise rft.TuningRefused("The export is damaged: unexpected content in sources.")
+    return {key: str(saved.get(key) or "") for key in SOURCE_KEYS}
+
+
+def open_saved_fe(path) -> tuple:
+    """(result, stability, block, sources) of any export this page opens; ``sources`` for the INP route only. A result saved
+    before MAT-6 gets its bending stiffnesses by the closed-form conversion of its own saved numbers; nothing is fitted."""
+    result, stability, block = open_saved_registered(path)
+    if block is not None:
+        return result, stability, block, {}
+    sources = _saved_sources(rft.read_export(path))
+    try:
+        if not result.bending:
+            result = replace(result, bending=dict(rft.bending_estimates(result), derived_when_opened=True))
+        bending_rows(result), bending_kind_rows(result), bending_note(result)
+        fe_summary_text(result, stability, sources)
+    except rft.TuningRefused:
+        raise
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError, ZeroDivisionError) as error:
+        raise rft.TuningRefused(f"The export is damaged and cannot be shown ({type(error).__name__}: {error}).") from None
+    return result, stability, None, sources
 
 
 def open_saved_registered(path) -> tuple:
@@ -1623,6 +1777,187 @@ def summary_text(result: rft.TuningResult, block: dict, stability: Optional[dict
         lines += [title, "-" * len(title)] + (_text_table(headers, rows) if rows else ["(none)"]) + [""]
     lines += ["Not quantified", "--------------"] + [f"- {text}" for text in rru.NOT_QUANTIFIED]
     lines += ["", "This summary is a research record. It releases no material property and changes no production status."]
+    return "\n".join(lines) + "\n"
+
+
+# ================================================================================================ MAT-6: the FE-backed result
+
+SOURCE_KEYS = ("inp", "inp_sha256", "dat", "unv", "unv_sha256", "modal_set")
+BENDING_TITLE = "Effective bending stiffness of the plate (every alternative; none is chosen)"
+BENDING_HEADERS = ("Alternative", "D11 (N m), along FE X", "D22 (N m), along FE Y", "D12 (N m), = nu12 × D22", "D66 (N m)",
+                   "Category")
+BENDING_KIND_HEADERS = ("Quantity", "What it is", "What it rests on")
+OVERVIEW_FOLD = "Result overview (the same facts as the tables)"
+
+
+def bending_rows(result: rft.TuningResult) -> tuple:
+    b = result.bending
+    if not b:
+        return ()
+    category = "EFFECTIVE, DIAGNOSTIC ONLY" if b["diagnostic_only"] else "EFFECTIVE, EXPLORATORY"
+    return tuple((a["alternative"], *(f"{a[name]:.4f}" for name in rsu.STIFFNESSES),
+                  category + ("" if len(b["alternatives"]) == 1 else ", ALTERNATIVE")) for a in b["alternatives"])
+
+
+def bending_note(result: rft.TuningResult) -> str:
+    b = result.bending
+    if not b:
+        return ""
+    if not b["alternatives"]:
+        return b["reason"]
+    return (("DIAGNOSTIC ONLY: the fit is a high misfit or has competing minima. " if b["diagnostic_only"] else "") + b["frame"]
+            + f" Thickness {b['thickness_mm']:g} mm ({b['thickness_origin']}), nu12 {b['nu12']:g} (INP, assumed)."
+            + (" Converted from the saved moduli when this earlier export was opened; nothing was fitted."
+               if b.get("derived_when_opened") else ""))
+
+
+def bending_kind_rows(result: rft.TuningResult) -> tuple:
+    """What each kind of number of the result is; the four kinds are never mixed."""
+    if not result.bending or not result.bending["alternatives"]:
+        return ()
+    weighed = any(o["quantity"] == "mass" for o in result.specimen.get("overrides", ()))
+    tied = "E" in result.parameter_names
+    return (
+        ("D11, D22, D66", "EFFECTIVE BENDING STIFFNESS", "The measured frequencies under the rank hypothesis, the plan and the "
+         "surface mass, for a homogeneous Kirchhoff plate" + ("; with the entered mass they do not depend on the thickness"
+                                                              if weighed else "; the surface mass is not a measured one")),
+        ("E1, E2, G12", "EXPLORATORY ENGINEERING ESTIMATE", "The stiffnesses divided by thickness^3: equivalent constants of one "
+         "homogeneous layer in bending, not ply or laminate in-plane properties"
+         + (". E1 = E2 is a constraint of this fit, not a finding" if tied else "")),
+        ("D12, nu12", "ASSUMED CONSTANT", "nu12 is the INP value and is not identified; D12 = nu12 × D22 follows from it"),
+        ("E3, nu13, nu23, G13, G23", "ASSUMED CONSTANT, NOT IN THE MODEL", "INP values; the fit does not see them"),
+        ("Physically validated properties", "NONE", "Nothing in this result is a validated material property"))
+
+
+def _file_name(path) -> str:
+    return re.split(r"[\\/]", str(path or ""))[-1]
+
+
+def _largest_change(changes, names) -> float:
+    return max((abs(change[name]["change_percent"]) for change in changes for name in names), default=0.0)
+
+
+def _spread_text(result: rft.TuningResult) -> str:
+    if not result.specimen:
+        return f"{rft.NOT_AVAILABLE}: the fit used the INP values, and no measurement uncertainty was stated."
+    block = result.specimen_uncertainty
+    if not block:
+        return SPREAD_EARLIER
+    parts = [f"{case['quantity']} ± {case['uncertainty']:g} {case['unit']} ({case['held']} held): moduli change by up to "
+             f"{max(_largest_change(e['changes'], rsu.MODULI) for e in case['ends']):.2f} %, D by up to "
+             f"{max(_largest_change(e['changes'], rsu.STIFFNESSES) for e in case['ends']):.2f} %"
+             for case in block["scaling"] if case["basis"] == rsu.AS_ENTERED]
+    parts += [f"{end['quantity']} {end['input']:.6g} mm (refit): " + (
+        f"moduli change by up to {_largest_change(end['changes'], rsu.MODULI):.2f} %" if end["comparison"] == rsu.COMPARED
+        else f"{rsu.UNRESOLVED}, {end['reason']}") for end in block["dimensions"]["ends"]]
+    if block["dimensions"]["status"] == rsu.NOT_CALCULATED:
+        parts.append(f"length and width scenarios: {rsu.NOT_CALCULATED}")
+    missing = [f"{item['contribution']} ({item['status']})" for item in block["not_assessed"]]
+    return (("; ".join(parts) + ". ") if parts else "No change was calculated. ") + "Without a number: " + ", ".join(missing) + (
+        ". " + block["meaning"])
+
+
+def fe_summary_rows(result: rft.TuningResult, stability: Optional[dict], sources: dict) -> tuple:
+    """The overview of an INP-route result in ten points, words only: every number is taken from the result, its stability
+    check and the names of its sources. Nothing is calculated for it and no source is opened."""
+    quality, b = quality_of(result), result.bending
+    records = {role: [str(r["record"]) for r in result.rows if r["role"] == role] for role in (rft.FIT, rft.HOLDOUT, rft.EXCLUDED)}
+    found = b.get("alternatives", [])
+    only = " DIAGNOSTIC ONLY." if b.get("diagnostic_only") else ""
+    if result.specimen:
+        plate = "; ".join(f"{row[0]} {row[3]} ({row[4]}" + (f"; {row[5]}" if row[5] else "") + ")"
+                          for row in specimen_rows(result.specimen)) + ". Rule: " + result.specimen["density_rule"] + "."
+    else:
+        i = result.inputs
+        plate = (f"INP values, all assumed: plan {i['a_mm']:g} × {i['b_mm']:g} mm, thickness {i['thickness_mm']:g} mm, density "
+                 f"{i['density_t_mm3']:g} t/mm³. No specimen measurement was entered.")
+    if stability:
+        numerical = stability["assessment"]["numerical_stability"]
+        stable = f"Leave-one-out: {numerical['verdict']} (" + ", ".join(
+            f"{p['parameter']} {p['largest_change_including_the_lowest_cost_minimum']:.2%}" for p in numerical["parameters"]) + ")."
+    else:
+        stable = f"Leave-one-out stability: {rsu.NOT_ASSESSED} (the check was not run)."
+    first = result.first_mode_check or {}
+    lowest = (f" Without the lowest kept record the estimates change by up to {first['largest_change']:.1%}."
+              if first.get("done") else "")
+    if result.status == rft.MIRROR:
+        other = ("Two assignments with E1 and E2 exchanged fit the frequencies; which plate direction is the stiff one is not "
+                 "established and neither is chosen, whatever their costs.")
+    elif len(found) > 1:
+        other = f"{len(found)} competing minima; none is chosen."
+    elif not found:
+        other = f"No estimate: optimizer status {result.status}."
+    else:
+        other = "One minimum was reached within the search range; that does not identify a material axis."
+    named = lambda key, sha: (_file_name(sources.get(key)) or rft.NOT_AVAILABLE) + (  # noqa: E731
+        f", SHA-256 {sources[sha]}" if sources.get(sha) else "")
+    points = (
+        ("1. Sources", f"Model: {named('inp', 'inp_sha256')}. Measured frequencies: {named('unv', 'unv_sha256')}; modal set "
+                       f"{sources.get('modal_set') or rft.NOT_AVAILABLE}; FIT records {', '.join(records[rft.FIT]) or 'none'}; "
+                       f"HOLDOUT {', '.join(records[rft.HOLDOUT]) or 'none'}; EXCLUDED {', '.join(records[rft.EXCLUDED]) or 'none'}."),
+        ("2. Plate inputs of the fit and their origin", plate + f" nu12 {result.fitted['nu12']:g} (INP, assumed)."),
+        ("3. Exploratory engineering estimates", ("; ".join(
+            f"{a['alternative']}: E1 {a['E1']:.0f}, E2 {a['E2']:.0f}, G12 {a['G12']:.0f} MPa" for a in found) + "." + only
+            + " Equivalent constants of one homogeneous layer in bending.") if found else b.get("reason", "")),
+        ("4. Effective bending stiffness", ("; ".join(
+            f"{a['alternative']}: D11 {a['D11']:.4f}, D22 {a['D22']:.4f}, D12 {a['D12']:.4f}, D66 {a['D66']:.4f} N m"
+            for a in found) + "." + only + " " + b["frame"] + " D12 = nu12 × D22 is not an estimate.") if found
+         else b.get("reason", "")),
+        ("5. Stated measurement ±, one input at a time", _spread_text(result)),
+        ("6. Frequency residuals", f"FIT: {quality.get('verdict')}, RMS {_rms(quality.get('fit_rms_ln'))} (ln f). HOLDOUT (not "
+                                   f"fitted): {quality.get('holdout_verdict')}, RMS {_rms(quality.get('holdout_rms_ln'))}."),
+        ("7. Sensitivity and identifiability", f"Optimizer {result.status}; practical rank {result.practical_rank} of "
+                                              f"{len(result.parameter_names)}; condition number "
+                                              f"{_condition(result.condition_number, 3)}.{lowest} {stable}"),
+        ("8. Unresolved alternatives", other + " Mode identity: " + rft.NOT_ESTABLISHED + ", the correspondence is a rank "
+                                       "hypothesis."),
+        ("9. Assumptions and limitations", " ".join(result.assumptions)),
+        ("10. Scientific status", "Exploratory. Physical validity: NOT ESTABLISHED. Not a material property, not an Abaqus "
+                                  "validation and not a production identification. " + result.label))
+    return tuple((title, " ".join(text.split())) for title, text in points)
+
+
+def fe_summary_text(result: rft.TuningResult, stability: Optional[dict], sources: dict, saved_from: str = "") -> str:
+    """The readable research report of an INP-route result, as plain text: a rendering of the result and of what was saved
+    with it. It holds no Abaqus input."""
+    lines = ["RESEARCH REPORT - plate with an INP model: measured frequencies against a Kirchhoff-Ritz plate", "=" * 78,
+             result.label, ""]
+    if saved_from:
+        lines += [f"Rendered from the saved result {_file_name(saved_from)}. A saved result is a historical snapshot: its sources "
+                  "were not re-read and nothing was fitted again.", ""]
+    for title, text in fe_summary_rows(result, stability, sources):
+        lines += [title, "    " + text, ""]
+    block, pair = result.specimen_uncertainty, ("Item", "Value")
+    sections = [("Plate inputs: INP, entered and used", SPECIMEN_HEADERS, specimen_rows(result.specimen)),
+                ("What each number is", BENDING_KIND_HEADERS, bending_kind_rows(result)),
+                ("Engineering estimates and their statistical SD", estimate_headers(result), estimate_rows(result)),
+                ("Possible axis assignments", AXIS_HEADERS, axis_rows(result)),
+                (BENDING_TITLE, BENDING_HEADERS, bending_rows(result)),
+                ("Stated ±: moduli, exact scaling", SPREAD_HEADERS, spread_rows(block)),
+                ("Stated ±: length and width scenarios", SPREAD_END_HEADERS, spread_end_rows(block)),
+                ("Stated ±: bending stiffnesses", SPREAD_STIFFNESS_HEADERS, spread_stiffness_rows(block)),
+                ("Contributions without a number", SPREAD_OPEN_HEADERS, spread_open_rows(block)),
+                ("Frequencies: FIT and HOLDOUT", frequency_headers(result), frequency_rows(result)),
+                ("Spectral fit quality", pair, fit_quality_rows(result)),
+                ("Frequency correspondence (a hypothesis, not mode identity)", pair, correspondence_rows(result)),
+                ("Convergence, rank and coupling", pair, diagnostic_rows(result)),
+                ("Sensitivity d ln f / d ln p", ("EXP record",) + tuple(result.parameter_names), sensitivity_rows(result)),
+                ("Dependence on the lowest record", ("Check", "Value"), first_mode_rows(result)),
+                ("Minima reached from the starts", ("Minimum", "Fitted values (MPa)", "Cost"), minima_rows(result)),
+                ("What is measured, assumed, fitted and fixed", QUANTITY_HEADERS, quantity_rows(result))]
+    if stability:
+        sections += [("Leave one FIT record out", stability_headers(stability), stability_rows(stability)),
+                     ("The 10 % objective", ("Question", "Verdict", "Basis"), assessment_rows(stability))]
+    if result.surrogate:
+        sections.append(("Surrogate check against the stored Abaqus frequencies", SURROGATE_HEADERS, surrogate_rows(result)))
+    for title, headers, rows in sections:
+        if rows:
+            rows = [tuple(" ".join(str(cell).split()) for cell in row) for row in rows]  # a saved text cannot add a line
+            lines += [title, "-" * len(title)] + _text_table(headers, rows) + [""]
+    notes = [*result.reasons, *result.warnings]
+    if notes:
+        lines += ["Notes of the fit", "----------------"] + ["- " + " ".join(str(text).split()) for text in notes] + [""]
+    lines += ["This report is a research record. It releases no material property and changes no production status."]
     return "\n".join(lines) + "\n"
 
 

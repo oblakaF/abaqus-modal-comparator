@@ -359,6 +359,7 @@ class ResearchTuningPanel(QWidget):
         self.sources: Optional[rm.Sources] = None
         self.result: Optional[rft.TuningResult] = None
         self.request: Optional[rft.TuningRequest] = None
+        self.saved_sources: dict = {}  # MAT-6: the names a saved INP-route result gives for its sources
         self.stability: Optional[dict] = None  # REAL-FIT.R2: the stability check of the shown result, when it was run
         self.plot_data = b""
         self.saved_path: Optional[str] = None  # set while a saved (exported) result is shown
@@ -652,6 +653,73 @@ class ResearchTuningPanel(QWidget):
         inner.addLayout(self.specimen_box)
         self._specimen_quiet = False
         return self.specimen_fold
+
+    def _build_bending(self) -> QWidget:
+        """MAT-6: the bending stiffnesses of an INP-route result and what each number of it is."""
+        self.bending_area = QWidget()
+        self.bending_area.setObjectName("tuningBending")
+        inner = QVBoxLayout(self.bending_area)
+        inner.setContentsMargins(0, 0, 0, 0)
+        inner.setSpacing(8)
+        inner.addWidget(_label(rm.BENDING_TITLE, "sectionTitle"))
+        self.bending_note = _label("", "hint")
+        inner.addWidget(self.bending_note)
+        self.bending_boxes = {}
+        for key in ("bending", "bending_kinds"):
+            self.bending_boxes[key] = QVBoxLayout()
+            inner.addLayout(self.bending_boxes[key])
+        self.bending_area.setVisible(False)
+        return self.bending_area
+
+    def _show_bending(self, result: Optional[rft.TuningResult]) -> None:
+        shown = result is not None and bool(result.bending) and self.block is None
+        self._table("bending", self.bending_boxes["bending"], rm.BENDING_HEADERS, rm.bending_rows(result) if shown else (), 5)
+        self._table("bending_kinds", self.bending_boxes["bending_kinds"], rm.BENDING_KIND_HEADERS,
+                    rm.bending_kind_rows(result) if shown else (), 2)
+        self.bending_note.setText(rm.bending_note(result) if shown else "")
+        self.bending_area.setVisible(shown)
+
+    def _build_spread(self) -> QWidget:
+        """MAT-6: the effect of the stated ±, shown for a fit with specimen inputs only."""
+        self.spread_area = QWidget()
+        self.spread_area.setObjectName("tuningSpecimenSpread")
+        inner = QVBoxLayout(self.spread_area)
+        inner.setContentsMargins(0, 0, 0, 0)
+        inner.setSpacing(8)
+        inner.addWidget(_label(rm.SPREAD_TITLE, "sectionTitle"))
+        self.spread_note = _label("", "hint")
+        inner.addWidget(self.spread_note)
+        self.spread_boxes = {}
+        for key in ("spread", "spread_ends", "spread_stiffness", "spread_open"):
+            self.spread_boxes[key] = QVBoxLayout()
+            inner.addLayout(self.spread_boxes[key])
+        self.spread_button = Button(rm.SPREAD_BUTTON)
+        self.spread_button.setObjectName("tuningSpecimenEnds")
+        self.spread_button.clicked.connect(lambda: self.run_specimen_ends())
+        inner.addWidget(self.spread_button, 0, Qt.AlignmentFlag.AlignLeft)
+        self.spread_area.setVisible(False)
+        return self.spread_area
+
+    def _show_spread(self, result: Optional[rft.TuningResult]) -> None:
+        block = {} if result is None else result.specimen_uncertainty
+        for key, headers, rows, stretch in (("spread", rm.SPREAD_HEADERS, rm.spread_rows(block), 1),
+                                            ("spread_ends", rm.SPREAD_END_HEADERS, rm.spread_end_rows(block), 2),
+                                            ("spread_stiffness", rm.SPREAD_STIFFNESS_HEADERS, rm.spread_stiffness_rows(block), 1),
+                                            ("spread_open", rm.SPREAD_OPEN_HEADERS, rm.spread_open_rows(block), 2)):
+            self._table(key, self.spread_boxes[key], headers, rows, stretch)
+        self.spread_note.setText("" if result is None else rm.spread_note(result))
+        self.spread_area.setVisible(result is not None and bool(result.specimen))
+
+    def run_specimen_ends(self) -> bool:
+        """The length and width scenarios of the shown result, in the background: at most four fits, on this action only."""
+        result, request, sources = self.result, self.request, self.sources
+        if (self._active is not None or self.saved_path is not None or request is None or sources is None
+                or self.registered is not None or not rm.spread_fits(result)):
+            return False
+        self._say("")
+        self.state.setText("Length and width scenarios...")
+        return self._start("specimen_ends", lambda cancel, solved: rm.run_specimen_ends(sources.inputs, request, result, cancel,
+                                                                                       solved))
 
     def specimen_texts(self) -> dict:
         return {name: (cells["value"].text(), self.specimen_kinds[name].value(), cells["source"].text(),
@@ -1607,6 +1675,10 @@ class ResearchTuningPanel(QWidget):
         self.result_warnings.setObjectName("tuningResultWarnings")
         self.result_warnings.setVisible(False)
         inner.addWidget(self.result_warnings)
+        self.overview_fold = Fold(rm.OVERVIEW_FOLD, True, "Result overview")  # MAT-6: an INP-route result
+        self.overview_fold.setVisible(False)
+        self.overview_frame: Optional[QFrame] = None
+        inner.addWidget(self.overview_fold)
         self.mirror_note = _label(MIRROR_TEXT, "hint")
         self.mirror_note.setVisible(False)
         inner.addWidget(self.mirror_note)
@@ -1628,6 +1700,8 @@ class ResearchTuningPanel(QWidget):
         inner.addWidget(self.estimate_note)
         inner.addLayout(self.estimate_box)
         inner.addLayout(self.axis_box)
+        inner.addWidget(self._build_bending())
+        inner.addWidget(self._build_spread())
         self.candidate_title = _label(rm.CANDIDATE_TITLE, "sectionTitle")
         inner.addWidget(self.candidate_title)
         self.candidate_none = _label("", "hint")
@@ -1725,6 +1799,9 @@ class ResearchTuningPanel(QWidget):
             self.stability_boxes[key] = (caption, box)
         self.influence_note = _label("", "hint")
         self.influence_note.setVisible(False)
+        for label in (self.reasons, self.result_warnings, self.accuracy, self.spread_note, self.bending_note,
+                      self.stability_statement, self.influence_note):  # words of a saved file are never read as rich text
+            label.setTextFormat(Qt.TextFormat.PlainText)
         self.stability_boxes["stability_influence"][1].addWidget(self.influence_note)
         self.results_card.setVisible(False)
         return self.results_card
@@ -3943,42 +4020,72 @@ class ResearchTuningPanel(QWidget):
         self._show_summary()
 
     def _show_summary(self) -> None:
-        """The ten-point summary of the shown registered result, from what is on the page now."""
+        """The ten-point summary of the shown result, from what is on the page now: of a plate route in its own part, of the
+        INP route (MAT-6) in the overview."""
         self._table("reg_summary", None, (), (), 0)  # the blocks shown before, if any
+        if self.overview_frame is not None:
+            self.overview_frame.hide()
+            self.overview_frame.setParent(None)
+            self.overview_frame.deleteLater()
+            self.overview_frame = None
         self.summary_labels = []
-        if self.block is None or self.result is None:
+        fe = self._fe_result()
+        self.overview_fold.setVisible(fe)
+        if self.result is None or (self.block is None and not fe):
             return
         frame = QFrame()  # wrapped words, not a table: a table cell would cut every sentence
         frame.setObjectName("tuning_reg_summary")
         layout = QVBoxLayout(frame)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(2)
-        rows = rm.summary_rows(self.result, self.block, self.stability, self.uncertainty)
+        rows = (rm.fe_summary_rows(self.result, self.stability, self._source_identity()) if fe else
+                rm.summary_rows(self.result, self.block, self.stability, self.uncertainty))
         for index, (title, text) in enumerate(rows, start=1):
             head, body = _label(title, "sectionTitle"), _label(text)
             head.setObjectName(f"summaryTitle_{index}")
             body.setObjectName(f"summaryPoint_{index}")
+            body.setTextFormat(Qt.TextFormat.PlainText)
+            if fe:
+                head.setStyleSheet("font-weight: 600;")
             layout.addWidget(head)
             layout.addWidget(body)
             self.summary_labels.append((head, body))
-        self._tables["reg_summary"] = frame
-        self.registered_result_boxes["reg_summary"].addWidget(frame)
+        if fe:
+            self.overview_frame = frame
+            self.overview_fold.inner.addWidget(frame)
+        else:
+            self._tables["reg_summary"] = frame
+            self.registered_result_boxes["reg_summary"].addWidget(frame)
+
+    def _fe_result(self) -> bool:
+        """MAT-6: whether the shown result is a finished one of the INP route."""
+        return self.block is None and self.result is not None and self.result.status != rft.CANCELLED and bool(self.result.bending)
+
+    def _source_identity(self) -> dict:
+        """The sources of the shown INP-route result: those of this session, or the names a saved result gives."""
+        if self.saved_path is not None or self.sources is None:
+            return self.saved_sources
+        return {"inp": self.sources.inputs.inp_path, "inp_sha256": self.sources.inputs.inp_sha256,
+                "dat": self.sources.dat_path or "", "unv": self.sources.unv_path, "unv_sha256": self.sources.unv_sha256,
+                "modal_set": self.sources.set_title}
 
     def summary_points(self) -> list:
         """[(point, text)] of the summary as it is shown."""
         return [(head.text(), body.text()) for head, body in getattr(self, "summary_labels", [])]
 
     def summary_document(self) -> str:
+        if self._fe_result():
+            return rm.fe_summary_text(self.result, self.stability, self._source_identity(), self.saved_path or "")
         return rm.summary_text(self.result, self.block, self.stability, self.uncertainty,
                                Path(self.saved_path).name if self.saved_path else "")
 
     def export_summary(self, path: Optional[str] = None) -> bool:
-        """The readable summary of the shown registered result as a text file. Also for a saved result: it is a rendering
+        """The readable summary of the shown result as a text file. Also for a saved result: it is a rendering
         of the snapshot and says so; nothing is recalculated."""
-        if self.block is None or self.result is None or self._active not in QUIET_JOBS:
+        if (self.block is None and not self._fe_result()) or self.result is None or self._active not in QUIET_JOBS:
             return False
         path = path if path is not None else self._ask_save_summary(
-            "standalone_plate_summary.txt" if rm.is_standalone(self.block) else "registered_ritz_summary.txt")
+            "research_tuning_report.txt" if self.block is None else "standalone_plate_summary.txt" if rm.is_standalone(self.block) else "registered_ritz_summary.txt")
         if not path:
             return False
         written = self._write_safely(path, rft.TEXT_SUFFIX, False, self._say,
@@ -4177,7 +4284,7 @@ class ResearchTuningPanel(QWidget):
         if rm.is_nu_export(path):  # MATERIAL-ESTIMATION-NU-GUI-01: an estimated-nu12 result
             return self.open_nu_result(path)
         try:
-            result, stability, block = rm.open_saved_registered(path)
+            result, stability, block, saved_sources = rm.open_saved_fe(path)
         except rft.TuningRefused as error:
             self._say(f"Not opened: {error}")
             return False
@@ -4192,13 +4299,12 @@ class ResearchTuningPanel(QWidget):
         index = self.parameterization.findData(result.request.get("parameterization"))
         if index >= 0:  # the setting shown matches the saved result
             self.parameterization.setCurrentIndex(index)
-        self.block = block
+        self.block, self.saved_sources, self.saved_path = block, saved_sources, str(path)
         self.uncertainty = (block or {}).get("uncertainty")
         self._enter(rm.WORKFLOW_ORTHOTROPIC if rm.is_standalone(block) else rm.WORKFLOW_FE)
         self._show_result(result)
         if stability:
             self._show_stability(stability)
-        self.saved_path = str(path)
         self._show_summary()  # with the stability part and the name of the saved file's snapshot
         self.saved_note.setText(rm.SAVED_NOTE.format(name=Path(path).name)
                                 + (rm.STANDALONE_SAVED_NOTE if rm.is_standalone(block) else
@@ -4249,6 +4355,8 @@ class ResearchTuningPanel(QWidget):
         elif token == self._token and self._active == "isotropic":
             self.state.setText(f"Profile over nu: {count} Ritz solves...")
             self._mirror_state()
+        elif token == self._token and self._active == "specimen_ends":
+            self.state.setText(f"Length and width scenarios: {count} surrogate solves...")
         elif token == self._token and self._active == "stability":
             self.state.setText(f"Stability check: {count} surrogate solves...")
         elif token == self._token and self._active == "nu_profile":
@@ -4335,6 +4443,15 @@ class ResearchTuningPanel(QWidget):
                     getattr(self.sources, name) for name in ("dat_path", "dat_rows", "fe_elastic", "fe_classification",
                                                              "unv_path", "unv_sha256", "set_title", "records")))
             self._show_result(result)
+        elif kind == "specimen_ends":  # MAT-6
+            if value is None:
+                self.state.setText("Length and width scenarios cancelled. The result is unchanged.")
+            else:
+                self.result = value
+                self._show_spread(value)
+                self._show_summary()
+                self.export_note.setText("")  # what was exported before had no scenarios
+                self.state.setText(f"Length and width scenarios done: {len(value.specimen_uncertainty['dimensions']['ends'])} fits.")
         elif kind == "stability":
             if value.get("status") == rft.CANCELLED:
                 self.state.setText("Stability check cancelled. No stability result.")
@@ -4381,7 +4498,7 @@ class ResearchTuningPanel(QWidget):
             self._thread.join(timeout)
 
     def cancel(self) -> bool:
-        if (self._active not in ("fit", "registered_fit", "stability", "uncertainty", "isotropic", "nu_profile")
+        if (self._active not in ("fit", "registered_fit", "stability", "uncertainty", "isotropic", "nu_profile", "specimen_ends")
                 or self._cancel is None):
             return False
         self._cancel.set()
@@ -4836,8 +4953,8 @@ class ResearchTuningPanel(QWidget):
         self.request = request
         sources = self.sources
         self.state.setText("Fitting...")
-        return self._start("fit", lambda cancel, solved: rft.run_tuning(sources.inputs, request, sources.fe_elastic, cancel,
-                                                                         solved, sources.fe_classification))
+        return self._start("fit", lambda cancel, solved: rm.complete_result(rft.run_tuning(
+            sources.inputs, request, sources.fe_elastic, cancel, solved, sources.fe_classification)))
 
     def run_stability(self) -> bool:
         """REAL-FIT.R2: leave each FIT record out of the shown result's own request, in the background."""
@@ -4950,6 +5067,9 @@ class ResearchTuningPanel(QWidget):
         self.saved_note.setVisible(False)
         self._table("rejected", None, (), (), 0)
         self._table("specimen", None, (), (), 0)
+        self._show_spread(None)
+        self._show_bending(None)
+        self._show_summary()
         for widget in (self.rejected_title, self.rejected_note, self.specimen_title):
             widget.setVisible(False)
         self._clear_nu()  # MATERIAL-ESTIMATION-NU-GUI-01: one orthotropic result at a time
@@ -4969,6 +5089,7 @@ class ResearchTuningPanel(QWidget):
         self.validity.setText(head["validity"])
         for widget in (*self.inp_notes, self.estimate_title, self.candidate_title, self.candidate_none):
             widget.setVisible(not registered)
+        self.inp_notes[1].setText(rm.SPECIMEN_KINDS if result.specimen else KINDS_TEXT)
         self._place_verdict(registered)
         self.result_warnings.setText("\n".join(result.warnings))
         self.result_warnings.setVisible(registered and bool(result.warnings))
@@ -4985,6 +5106,10 @@ class ResearchTuningPanel(QWidget):
         self.accuracy.setText(rm.accuracy_text(result))
         self._table("specimen", self.specimen_result_box, rm.SPECIMEN_HEADERS, rm.specimen_rows(result.specimen), 5)
         self.specimen_title.setVisible(bool(result.specimen))
+        self._show_spread(result)
+        self._show_bending(result)
+        if not registered:
+            self._show_summary()
         self.mirror_note.setVisible(result.status == rft.MIRROR)
         self.estimate_note.setVisible(head["high_misfit"] and bool(result.estimates) and not registered)
         # a registered result shows its own stiffness and constants, under its own presentation rule
@@ -5130,9 +5255,7 @@ class ResearchTuningPanel(QWidget):
             self.export_note.setText(f"Exported: {written}")
             self._keep(UNSAVED_FIT)
             return True
-        sources = {"inp": self.sources.inputs.inp_path, "inp_sha256": self.sources.inputs.inp_sha256,
-                   "dat": self.sources.dat_path or "", "unv": self.sources.unv_path, "unv_sha256": self.sources.unv_sha256,
-                   "modal_set": self.sources.set_title}
+        sources = self._source_identity()
         written = self._write_safely(path, rft.JSON_SUFFIX, False, self._say, lambda *target: rft.write_export(
             rft.export_document(self.result, self.sources.inputs, sources, self.stability), *target))
         if written is None:
@@ -5180,7 +5303,7 @@ class ResearchTuningPanel(QWidget):
         self.specimen_fold.body.setEnabled(not running and self.sources is not None and self.registered is None)
         self.run_button.setEnabled(not running and self.sources is not None)
         self.cancel_button.setEnabled(self._active in ("fit", "registered_fit", "stability", "uncertainty", "isotropic",
-                                                       "nu_profile"))
+                                                       "nu_profile", "specimen_ends"))
         self.nu_export_button.setEnabled(not running and self.nu_block is not None and self.nu_saved_path is None)
         self.iso_open_button.setEnabled(not running)
         self.iso_view_choice.setEnabled(not running)  # THIN-PLATE-QUICK-ESTIMATION-01
@@ -5201,8 +5324,9 @@ class ResearchTuningPanel(QWidget):
                     and self.result.status in (rft.SUPPORTED, rft.MIRROR))
         self.uncertainty_button.setEnabled(not running and estimate and self.saved_path is None
                                            and self.registered is not None and self.request is not None)
-        self.summary_button.setEnabled(not running and self.block is not None and self.result is not None)
-        self.summary_button.setVisible(self.block is not None)
+        fe = self._fe_result()  # MAT-6: the readable report of an INP-route result as well
+        self.summary_button.setEnabled(not running and self.result is not None and (self.block is not None or fe))
+        self.summary_button.setVisible(self.block is not None or fe)
         self.use_registered_button.setEnabled(not running)
         self.plate_button.setEnabled(not running)
         self.beam_choose_button.setEnabled(not running)
@@ -5223,6 +5347,10 @@ class ResearchTuningPanel(QWidget):
                                 "Run research fit..." if self.registered is not None else "Run tuning")
         live = self.result is not None and self.result.status != rft.CANCELLED and self.saved_path is None
         self.stability_button.setEnabled(not running and live)
+        fits = rm.spread_fits(self.result) if live else 0  # MAT-6
+        self.spread_button.setText(rm.SPREAD_BUTTON + (f" ({fits} fits)" if fits else ""))
+        self.spread_button.setEnabled(not running and bool(fits))
+        self.spread_button.setVisible(bool(fits))
         self.progress.setVisible(running and not solid_running)
         self.export_button.setEnabled(not running and live)
         why = rm.abaqus_export_unavailable(self.result, self.sources, self.block is not None, self.saved_path is not None)

@@ -153,6 +153,12 @@ FROM_INP, DERIVED_MEASURED, DERIVED_MIXED = ("INP", "DERIVED FROM MEASURED VALUE
                                              "DERIVED, PARTLY FROM INP OR DECLARED VALUES")
 
 
+# MAT-6: the nominal estimates never include a stated uncertainty; the wording of MAT-5 is still read from its exports
+STATED_NOTE = ("A stated uncertainty is recorded as entered; it is not propagated into the nominal estimates. What it changes, "
+               "one input at a time, is listed apart.")
+_STATED_NOTE_MAT5 = "A stated uncertainty is recorded as entered; it is not propagated to the estimates."
+
+
 @dataclass(frozen=True)
 class SpecimenOverride:
     quantity: str  # a key of SPECIMEN_QUANTITIES
@@ -244,7 +250,7 @@ def specimen_record(inputs: AbaqusPlateInputs, overrides: Sequence[SpecimenOverr
     if without:
         notes.append(f"Measurement uncertainty {NOT_AVAILABLE} for: " + ", ".join(without) + ".")
     if len(without) < len(given):
-        notes.append("A stated uncertainty is recorded as entered; it is not propagated to the estimates.")
+        notes.append(STATED_NOTE)
     return {
         "overrides": [{"quantity": n, "value": float(given[n].value), "unit": SPECIMEN_QUANTITIES[n][1],
                        "category": given[n].category, "source": str(given[n].source).strip(),
@@ -262,7 +268,8 @@ def _check_saved_specimen(saved: Mapping, inputs: Mapping) -> None:
     overrides = [SpecimenOverride(o["quantity"], o["value"], o["category"], o["source"], o["uncertainty"])
                  for o in saved["overrides"]]
     expected = specimen_record(AbaqusPlateInputs(**inputs), overrides)
-    same = bool(expected) and all(saved[key] == expected[key] for key in ("overrides", "origin", "density_rule", "notes"))
+    same = bool(expected) and all(saved[key] == expected[key] for key in ("overrides", "origin", "density_rule"))
+    same = same and [STATED_NOTE if note == _STATED_NOTE_MAT5 else note for note in saved["notes"]] == expected["notes"]
     for key in ("inp_values", "used_values"):
         same = same and set(saved[key]) == set(expected[key]) and all(
             math.isclose(saved[key][name], value, rel_tol=1.0e-9) for name, value in expected[key].items())
@@ -604,6 +611,55 @@ def _moduli(names: Sequence[str], values: Sequence[float], base: AbaqusPlateInpu
     if "E" in found:
         return {"E1": found["E"], "E2": found["E"], "G12": found["G12"]}
     return {"E1": found["E1"], "E2": found["E2"], "G12": found["G12"]}
+
+
+def numerical_alternatives(status: str, minima: Sequence[Mapping]) -> list:
+    """Every numerical alternative of a fit with its E1, E2 and G12 along the FE axes, in the fit's own order; none is chosen.
+    [] for a status that gives no usable numbers."""
+    labels = {SUPPORTED: ["estimate"], MIRROR: ["assignment A", "assignment B"],
+              STARTS_DISAGREE: [f"competing minimum {k}" for k in range(1, len(minima) + 1)]}.get(status, [])
+    return [{"alternative": label, "E1": m["values"].get("E", m["values"].get("E1")),
+             "E2": m["values"].get("E", m["values"].get("E2")), "G12": m["values"]["G12"]} for label, m in zip(labels, minima)]
+
+
+BENDING_BASIS = ("D11 = E1 t^3 / (12 (1 - nu12 nu21)), D22 = E2 t^3 / (12 (1 - nu12 nu21)), D12 = nu12 D22, D66 = G12 t^3 / 12, "
+                 "nu21 = nu12 E2 / E1: the conversion the fit itself used, with the thickness and nu12 of that fit.")
+BENDING_FRAME = ("Direction 1 is FE X and direction 2 is FE Y of the plate. They are plate directions, not identified fibre or "
+                 "material axes.")
+
+
+def bending_estimates(result: "TuningResult") -> dict:
+    """The bending stiffnesses (N m) of every numerical alternative of a finished fit, by ``bending_stiffness`` from the numbers
+    of the result and the thickness and nu12 its forward model used. No solve; {} for a cancelled run."""
+    if result.status == CANCELLED:
+        return {}
+    thickness = result.specimen["used_values"]["thickness_mm"] if result.specimen else result.inputs["thickness_mm"]
+    nu12 = result.fitted["nu12"]
+    found = numerical_alternatives(result.status, result.minima)
+    for item in found:
+        stiffness = bending_stiffness(item["E1"], item["E2"], nu12, item["G12"], thickness)
+        item.update(D11=stiffness.D11, D22=stiffness.D22, D12=stiffness.D12, D66=stiffness.D66)
+    return {"basis": BENDING_BASIS, "frame": BENDING_FRAME, "thickness_mm": thickness,
+            "thickness_origin": result.specimen["origin"]["thickness_mm"] if result.specimen else FROM_INP, "nu12": nu12,
+            "diagnostic_only": result.status == STARTS_DISAGREE or result.fit_quality.get("verdict") != FIT_WITHIN,
+            "alternatives": found,
+            "reason": "" if found else f"The optimizer status {result.status} gives no estimate, so there is no stiffness to report."}
+
+
+def _check_saved_bending(result: "TuningResult") -> None:
+    """A saved stiffness part must follow from the saved result; it is not corrected. An earlier export has none."""
+    saved = result.bending
+    if not saved:
+        return
+    expected = bending_estimates(result)
+    same = set(saved) == set(expected) and len(saved["alternatives"]) == len(expected["alternatives"]) and all(
+        saved[key] == expected[key] for key in ("basis", "frame", "thickness_origin", "diagnostic_only", "reason"))
+    pairs = [(saved, expected, ("thickness_mm", "nu12"))] + [
+        (a, b, ("E1", "E2", "G12", "D11", "D22", "D12", "D66")) for a, b in zip(saved["alternatives"], expected["alternatives"])]
+    same = same and all(a["alternative"] == b["alternative"] and set(a) == set(b) for a, b, _keys in pairs[1:]) and all(
+        math.isclose(a[key], b[key], rel_tol=1.0e-9) for a, b, keys in pairs for key in keys)
+    if not same:
+        raise TuningRefused("The export is damaged: its bending stiffnesses do not follow from its own result.")
 
 
 # ---------------------------------------------------------------------------------------------- the surrogate
@@ -997,6 +1053,8 @@ class TuningResult:
     candidate_presentation: str = NO_CANDIDATE  # PROPOSAL, DIAGNOSTIC_ONLY or NO_CANDIDATE
     statistics: dict = field(default_factory=dict)  # PMI-01B: what ``log_sd`` and ``correlation`` mean, or why there are none
     specimen: dict = field(default_factory=dict)  # MAT-5: ``specimen_record``; {} when the INP values were used
+    specimen_uncertainty: dict = field(default_factory=dict)  # MAT-6: ``research_frequency_specimen_uncertainty``; or {}
+    bending: dict = field(default_factory=dict)  # MAT-6: ``bending_estimates`` of an INP-route result; or {}
 
     def to_dict(self) -> dict:
         return {"schema": SCHEMA, **asdict(self)}
@@ -1424,7 +1482,9 @@ def restore_record_keys(value):
 
 ADDED_FIELDS = {"fit_quality": dict, "correspondence": dict, "validity": dict, "candidate_presentation": str,  # ABM-AUD-1
                 "statistics": dict,  # PMI-01B; absent in an earlier export, and then empty
-                "specimen": dict}  # MAT-5; absent in an earlier export, which used the INP values
+                "specimen": dict,  # MAT-5; absent in an earlier export, which used the INP values
+                "specimen_uncertainty": dict,  # MAT-6; absent in an earlier export, and then not calculated
+                "bending": dict}  # MAT-6; absent in an earlier export and in those of the plate routes, which have their own
 
 
 def result_from_export(document: Mapping) -> TuningResult:
@@ -1470,6 +1530,7 @@ def result_from_export(document: Mapping) -> TuningResult:
         _check_saved_specimen(values.get("specimen", {}), values["inputs"])
         # never read from the file: a file cannot present the candidate of a HIGH_MISFIT fit as a proposal
         values["candidate_presentation"] = candidate_presentation_of(values.get("candidate"), recomputed)
+        _check_saved_bending(TuningResult(**values))
     except (KeyError, TypeError, ValueError, AttributeError) as error:
         if isinstance(error, TuningRefused):
             raise
@@ -1483,7 +1544,7 @@ __all__ = ["FIT_WITHIN", "HIGH_MISFIT", "FIT_NOT_ASSESSED", "HOLDOUT_WITHIN", "H
            "MAX_SURROGATE_RANK", "validate_correspondence", "ACCURACY_STATEMENT", "ASSUMPTIONS", "AbaqusPlateInputs", "DECLARED", "FIT", "FREE", "HOLDOUT", "EXCLUDED",
            "MIRROR", "Observation", "PARAMETERIZATIONS", "RANK_ORDER", "RESULT_LABEL", "SUPPORTED", "Surrogate", "TIED",
            "TuningRefused", "TuningRequest", "TuningResult", "abaqus_elastic_line", "assumption_sensitivity",
-           "bending_stiffness", "export_document", "observations_by_rank", "quantity_table", "read_dat_frequencies",
+           "bending_estimates", "bending_stiffness", "numerical_alternatives", "export_document", "observations_by_rank", "quantity_table", "read_dat_frequencies",
            "read_export", "read_inp", "restore_record_keys", "result_from_export", "run_tuning", "surrogate_discrepancy", "write_export",
            "COMPATIBLE", "SOLID_MODEL", "MIXED_ELEMENTS", "NO_SHELL_ELEMENTS", "IN_INCLUDE", "MISSING_DEFINITION",
            "UNSUPPORTED_MATERIAL", "COMPOSITE_LAYUP", "MORE_THAN_ONE", "SOLID_BACKEND_NOTE", "InpCompatibility",
