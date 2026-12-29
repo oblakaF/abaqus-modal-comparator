@@ -601,6 +601,7 @@ class ResearchTuningPanel(QWidget):
         self._clear_compatibility()
         self.inputs_box = QVBoxLayout()
         inner.addLayout(self.inputs_box)
+        inner.addWidget(self._build_specimen())
         row = QHBoxLayout()
         self.open_button = Button("Open result...")
         self.open_button.setObjectName("tuningOpenResult")
@@ -609,6 +610,96 @@ class ResearchTuningPanel(QWidget):
         row.addStretch(1)
         inner.addLayout(row)
         return card
+
+    # ---------------------------------------------------------------------------------------- MAT-5: specimen inputs
+
+    def _build_specimen(self) -> QWidget:
+        """The optional measured or declared values of the specimen, in place of the INP's. Nothing is filled in or chosen
+        by the program; the INP, entered and derived values are listed apart as soon as the entries are complete."""
+        self.specimen_fold = Fold(rm.SPECIMEN_FOLD, name="Specimen inputs")
+        self.specimen_fold.setObjectName("tuningSpecimen")
+        inner = self.specimen_fold.inner
+        inner.addWidget(_label(rm.SPECIMEN_NOTE, "hint"))
+        self.specimen_fields, self.specimen_kinds = {}, {}
+        for name, caption in rm.SPECIMEN_FIELDS:
+            inner.addWidget(_label(caption, "sectionTitle"))
+            row = _WrapRow()
+            cells = {}
+            for key, hint, width in (("value", "value", 90), ("uncertainty", "± (optional)", 100),
+                                     ("source", "source: instrument, date or document", 280)):
+                field = QLineEdit()
+                field.setObjectName(f"specimen_{name}_{key}")
+                field.setAccessibleName(f"{caption}: {key}")
+                field.setPlaceholderText(hint)
+                field.setFixedWidth(width)
+                field.textChanged.connect(lambda _t: self._specimen_changed())
+                cells[key] = field
+            kind = _Choice(f"specimen_{name}_kind", rm.SPECIMEN_KIND_CHOICES, caption)
+            kind.changed.connect(self._specimen_changed)
+            for widget in (cells["value"], cells["uncertainty"], kind, cells["source"]):
+                row.addWidget(widget)
+            inner.addLayout(row)
+            self.specimen_fields[name], self.specimen_kinds[name] = cells, kind
+        self.specimen_clear_button = Button("Use the INP values (clear the entries)")
+        self.specimen_clear_button.setObjectName("specimenClear")
+        self.specimen_clear_button.clicked.connect(lambda: self.clear_specimen())
+        inner.addWidget(self.specimen_clear_button, 0, Qt.AlignmentFlag.AlignLeft)
+        self.specimen_message = _label("", "warnings")
+        self.specimen_message.setObjectName("specimenMessage")
+        self.specimen_message.setVisible(False)
+        inner.addWidget(self.specimen_message)
+        self.specimen_box = QVBoxLayout()
+        inner.addLayout(self.specimen_box)
+        self._specimen_quiet = False
+        return self.specimen_fold
+
+    def specimen_texts(self) -> dict:
+        return {name: (cells["value"].text(), self.specimen_kinds[name].value(), cells["source"].text(),
+                       cells["uncertainty"].text()) for name, cells in self.specimen_fields.items()}
+
+    def set_specimen(self, **values) -> None:
+        """quantity=(value, kind, source[, uncertainty]) as the user would enter them."""
+        self._specimen_quiet = True
+        try:
+            for name, (value, kind, source, *rest) in values.items():
+                cells = self.specimen_fields[name]
+                cells["value"].setText(str(value))
+                cells["source"].setText(source)
+                cells["uncertainty"].setText(str(rest[0]) if rest else "")
+                self.specimen_kinds[name].set_value(kind) if kind else self.specimen_kinds[name].clear()
+        finally:
+            self._specimen_quiet = False
+        self._specimen_changed()
+
+    def clear_specimen(self, said: str = "") -> None:
+        self.set_specimen(**{name: ("", "", "") for name in self.specimen_fields})
+        self.specimen_message.setText(said)
+        self.specimen_message.setVisible(bool(said))
+
+    def _specimen_changed(self) -> None:
+        """An entry was edited: the values in use are listed again, and a result of other entries is cleared."""
+        if self._specimen_quiet:
+            return
+        record, problem = self._specimen_state()
+        self.specimen_message.setText(problem)
+        self.specimen_message.setVisible(bool(problem))
+        self._table("specimen_entered", self.specimen_box, rm.SPECIMEN_HEADERS, rm.specimen_rows(record), 5)
+        self._show_specimen_note()
+        self._settings_changed()
+
+    def _specimen_state(self) -> tuple:
+        """(record of the entries against the INP that was read, why the entries cannot be used)."""
+        if self.sources is None or self.registered is not None:  # no INP, or a route with its own plate form
+            return {}, ""
+        try:
+            return rft.specimen_record(self.sources.inputs, rm.parse_specimen(self.specimen_texts())), ""
+        except rft.TuningRefused as error:
+            return {}, str(error)
+
+    def _show_specimen_note(self) -> None:
+        record, problem = self._specimen_state()
+        self.inp_fixed_note.setText(f"The entered specimen inputs are not usable yet. {problem}" if problem else
+                                    rm.specimen_note(record))
 
     # ------------------------------------------------------------------ CANTILEVER-BEAM-ESTIMATION-01: the beam route
 
@@ -1446,8 +1537,7 @@ class ResearchTuningPanel(QWidget):
         self.nu_form_note.setObjectName("nuFormNote")
         inner.addWidget(self.nu_form_note)
         self._nu_setup.append(self.nu_form_note)
-        self.inp_fixed_note = _label("Held fixed at the INP values (assumed, not identified): thickness, density, nu12, E3, "
-                                     "nu13, nu23, G13, G23. The start comes from the measured frequencies alone.", "hint")
+        self.inp_fixed_note = _label(rm.SPECIMEN_INP_NOTE, "hint")
         inner.addWidget(self.inp_fixed_note)
         self._build_isotropic_controls(inner)
         row = QHBoxLayout()
@@ -1525,6 +1615,11 @@ class ResearchTuningPanel(QWidget):
             inner.addWidget(note)
         self.accuracy = _label("", "warnings")
         inner.addWidget(self.accuracy)
+        self.specimen_title = _label(rm.SPECIMEN_TITLE, "sectionTitle")  # MAT-5: with specimen inputs only
+        self.specimen_title.setVisible(False)
+        inner.addWidget(self.specimen_title)
+        self.specimen_result_box = QVBoxLayout()
+        inner.addLayout(self.specimen_result_box)
         self.estimate_box, self.axis_box = QVBoxLayout(), QVBoxLayout()
         self.estimate_title = _label("Numerical research estimates", "sectionTitle")
         inner.addWidget(self.estimate_title)
@@ -4039,6 +4134,9 @@ class ResearchTuningPanel(QWidget):
         if not path:
             return False
         self._enter(rm.WORKFLOW_FE)
+        if kind in ("inp", "unv") and self.paths[kind] and self.paths[kind] != str(path) and any(
+                any(texts) for texts in self.specimen_texts().values()):  # MAT-5: they were stated for another plate or test
+            self.clear_specimen(rm.SPECIMEN_CLEARED)
         self.paths[kind] = str(path)
         self.fields[kind].setText(Path(path).name)
         self.fields[kind].setToolTip(str(path))
@@ -4206,6 +4304,8 @@ class ResearchTuningPanel(QWidget):
                 self._show_compatibility(value.compatibility)
             self._table("inputs", self.inputs_box, ("Initial assumed Abaqus value", "Value"), rm.input_rows(value), 1)
             self._show_records()
+            if any(any(texts) for texts in self.specimen_texts().values()):
+                self._specimen_changed()  # MAT-5: listed against the INP that was read
             self.state.setText(f"Read: {len(value.records)} curve-fitted records of {value.set_title}.")
         elif kind == "fit":
             self._show_result(value)
@@ -4708,8 +4808,10 @@ class ResearchTuningPanel(QWidget):
             excluded=[r for r, role in roles.items() if role == rft.EXCLUDED], declared=declared)
         # MATERIAL-ESTIMATION-NU-GUI-01: the estimated-nu12 form takes only the observations of this request
         form = rft.TIED if self.nu_form() else self.parameterization.currentData()
+        # MAT-5: the specimen inputs belong to the INP route; the plate routes have their own form
+        specimen = rm.parse_specimen(self.specimen_texts()) if self.registered is None else ()
         return rft.TuningRequest(observations, form, rft.DECLARED if declared else rft.RANK_ORDER,
-                                 float(self.search.text()), degree=int(self.degree.text()))
+                                 float(self.search.text()), degree=int(self.degree.text()), specimen=specimen)
 
     def run(self) -> bool:
         if self.nu_form():  # MATERIAL-ESTIMATION-NU-GUI-01: its own service, never a fixed-nu12 fit in its place
@@ -4760,8 +4862,8 @@ class ResearchTuningPanel(QWidget):
             except rft.TuningRefused as error:
                 self._say(f"Not started: {error}")
                 return False
-        return self._start("stability", lambda cancel, solved: rfs.run_stability(sources.inputs, request, result, cancel,
-                                                                                 solved))
+        return self._start("stability", lambda cancel, solved: rm.specimen_stability(rfs.run_stability(
+            rft.specimen_inputs(sources.inputs, request.specimen), request, result, cancel, solved), result))
 
     def _clear_stability(self) -> None:
         self.stability = None
@@ -4847,7 +4949,8 @@ class ResearchTuningPanel(QWidget):
         self.saved_note.setText("")
         self.saved_note.setVisible(False)
         self._table("rejected", None, (), (), 0)
-        for widget in (self.rejected_title, self.rejected_note):
+        self._table("specimen", None, (), (), 0)
+        for widget in (self.rejected_title, self.rejected_note, self.specimen_title):
             widget.setVisible(False)
         self._clear_nu()  # MATERIAL-ESTIMATION-NU-GUI-01: one orthotropic result at a time
         self._show_no_result()
@@ -4880,6 +4983,8 @@ class ResearchTuningPanel(QWidget):
             label.style().polish(label)
         self.reasons.setText("\n".join([rm.STATUS_TEXT.get(result.status, result.status)] + list(result.reasons) + list(result.warnings)))
         self.accuracy.setText(rm.accuracy_text(result))
+        self._table("specimen", self.specimen_result_box, rm.SPECIMEN_HEADERS, rm.specimen_rows(result.specimen), 5)
+        self.specimen_title.setVisible(bool(result.specimen))
         self.mirror_note.setVisible(result.status == rft.MIRROR)
         self.estimate_note.setVisible(head["high_misfit"] and bool(result.estimates) and not registered)
         # a registered result shows its own stiffness and constants, under its own presentation rule
@@ -4903,7 +5008,7 @@ class ResearchTuningPanel(QWidget):
         self._table("assumptions", self.result_boxes["assumptions"], ("Fixed input changed", "Moduli factor"),
                     rm.assumption_rows(result), 0)
         self._table("frequencies", self.result_boxes["frequencies"],
-                    rm.REGISTERED_FREQUENCY_HEADERS if registered else rm.FREQUENCY_HEADERS, rm.frequency_rows(result), 1)
+                    rm.REGISTERED_FREQUENCY_HEADERS if registered else rm.frequency_headers(result), rm.frequency_rows(result), 1)
         self._table("minima", self.result_boxes["minima"], ("Minimum", "Fitted values (MPa)", "Cost"), rm.minima_rows(result), 1)
         self._table("diagnostics", self.result_boxes["diagnostics"], ("Item", "Value"), rm.diagnostic_rows(result), 1)
         self._table("sensitivity", self.result_boxes["sensitivity"], ("EXP record",) + tuple(result.parameter_names),
@@ -4934,7 +5039,7 @@ class ResearchTuningPanel(QWidget):
                     min(self.width(), 1200) - 60)
         ratio = self.devicePixelRatioF()
         self.plot_data = rm.error_plot(result, width, 380, ratio, "Ritz at reference values" if self.block is not None
-                                       else "Ritz at INP values", reference=self.plot_reference.isChecked()) or b""
+                                       else rm.reference_name(result), reference=self.plot_reference.isChecked()) or b""
         pixmap = QPixmap()
         if self.plot_data and pixmap.loadFromData(self.plot_data, "PNG"):
             pixmap.setDevicePixelRatio(ratio)
@@ -5071,6 +5176,8 @@ class ResearchTuningPanel(QWidget):
         for widget in (self.parameterization, self.declared, self.search, self.degree, self.nu_reference, self.nu_ratio,
                        self.nu_sd, *getattr(self, "role_combos", {}).values()):  # ABM-AUD-1: no changes under a running fit
             widget.setEnabled(not running)
+        self._show_specimen_note()
+        self.specimen_fold.body.setEnabled(not running and self.sources is not None and self.registered is None)
         self.run_button.setEnabled(not running and self.sources is not None)
         self.cancel_button.setEnabled(self._active in ("fit", "registered_fit", "stability", "uncertainty", "isotropic",
                                                        "nu_profile"))

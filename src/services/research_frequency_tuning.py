@@ -37,11 +37,15 @@ ABM-AUD-1 keeps three statements apart, because none of them implies the next:
 
 The default correspondence takes every record's rank from the frequency order of the FULL measured set, so changing a
 record to HOLDOUT or EXCLUDED never renumbers another record; only a declared rank moves a record, and only that record.
+
+MAT-5: a request may carry specimen overrides (length, width, thickness, mass), each with its category and its source. The
+fit then uses them in place of the INP's values; ``result.inputs`` stays the INP as read, and ``result.specimen`` lists the
+INP values, the entered values and the derived values apart. Without an override everything is as before.
 """
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 import hashlib
 import json
 import math
@@ -135,6 +139,135 @@ class AbaqusPlateInputs:
     def geometry(self) -> PlateGeometry:
         return PlateGeometry.from_units(self.a_mm, self.b_mm, "mm", surface_mass_kg_m2=self.density_t_mm3 * 1.0e12 * self.thickness_mm * 1.0e-3,
                                         thickness=self.thickness_mm)
+
+
+# ---------------------------------------------------------------------------------------------- MAT-5: specimen overrides
+# Values of the specimen itself, stated by the user in place of the INP's own. Nothing is completed: a quantity without an
+# override keeps the INP value and is named so. The two categories are those of the registered and standalone plate routes.
+
+MEASURED, DECLARED_ASSUMPTION = "MEASURED", "DECLARED ASSUMPTION"
+SPECIMEN_CATEGORIES = (MEASURED, DECLARED_ASSUMPTION)
+SPECIMEN_QUANTITIES = {"length": ("a_mm", "mm", "Length (along FE X)"), "width": ("b_mm", "mm", "Width (along FE Y)"),
+                       "thickness": ("thickness_mm", "mm", "Thickness"), "mass": ("mass_g", "g", "Mass")}
+FROM_INP, DERIVED_MEASURED, DERIVED_MIXED = ("INP", "DERIVED FROM MEASURED VALUES",
+                                             "DERIVED, PARTLY FROM INP OR DECLARED VALUES")
+
+
+@dataclass(frozen=True)
+class SpecimenOverride:
+    quantity: str  # a key of SPECIMEN_QUANTITIES
+    value: float  # mm, or g for the mass
+    category: str  # MEASURED or DECLARED_ASSUMPTION
+    source: str  # where the value comes from, in the user's words
+    uncertainty: Optional[float] = None  # as stated by the user, in the unit of the value; never assumed, never propagated
+
+
+def specimen_problems(overrides: Sequence[SpecimenOverride]) -> list:
+    """Why the overrides cannot be used, every reason; empty when they can."""
+    def positive(value) -> bool:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0.0
+
+    problems, seen = [], set()
+    for item in overrides:
+        if item.quantity not in SPECIMEN_QUANTITIES:
+            problems.append(f"Unknown specimen quantity {item.quantity!r}.")
+            continue
+        _key, unit, caption = SPECIMEN_QUANTITIES[item.quantity]
+        if item.quantity in seen:
+            problems.append(f"{caption} is given more than once.")
+        seen.add(item.quantity)
+        if not positive(item.value):
+            problems.append(f"{caption} must be a positive number ({unit}).")
+        if item.category not in SPECIMEN_CATEGORIES:
+            problems.append(f"{caption}: state whether the value is measured or a declared assumption.")
+        if not str(item.source or "").strip():
+            problems.append(f"{caption}: state where the value comes from.")
+        if item.uncertainty is not None and not positive(item.uncertainty):
+            problems.append(f"{caption}: the uncertainty must be a positive number ({unit}), or be left empty.")
+    return problems
+
+
+def specimen_inputs(inputs: AbaqusPlateInputs, overrides: Sequence[SpecimenOverride]) -> AbaqusPlateInputs:
+    """The inputs of the forward model: the INP's, with the overrides in their place. With a mass the density follows from
+    it, rho = m / (a b t), with the dimensions in use; without one the INP density is held."""
+    if not overrides:
+        return inputs
+    problems = specimen_problems(overrides)
+    if problems:
+        raise TuningRefused("The specimen inputs cannot be used: " + " ".join(problems))
+    given = {item.quantity: float(item.value) for item in overrides}
+    used = replace(inputs, **{SPECIMEN_QUANTITIES[name][0]: value for name, value in given.items() if name != "mass"})
+    if "mass" in given:  # 1 t = 1e6 g
+        used = replace(used, density_t_mm3=given["mass"] * 1.0e-6 / (used.a_mm * used.b_mm * used.thickness_mm))
+    return used
+
+
+def _plate_values(inputs: AbaqusPlateInputs) -> dict:
+    return {"a_mm": inputs.a_mm, "b_mm": inputs.b_mm, "thickness_mm": inputs.thickness_mm, "mass_g": inputs.mass_g,
+            "density_t_mm3": inputs.density_t_mm3,
+            "surface_mass_kg_m2": inputs.density_t_mm3 * inputs.thickness_mm * 1.0e9}
+
+
+def specimen_record(inputs: AbaqusPlateInputs, overrides: Sequence[SpecimenOverride]) -> dict:
+    """What a result says about its specimen inputs: the INP values, the entered values with their sources, the values the
+    forward model used and where each of them comes from. Empty without an override."""
+    if not overrides:
+        return {}
+    used = specimen_inputs(inputs, overrides)
+    given = {item.quantity: item for item in overrides}
+    origin = {key: given[name].category if name in given else FROM_INP
+              for name, (key, _unit, _caption) in SPECIMEN_QUANTITIES.items()}
+
+    def derived(names) -> str:
+        return DERIVED_MEASURED if all(n in given and given[n].category == MEASURED for n in names) else DERIVED_MIXED
+
+    notes = []
+    if "mass" in given:
+        origin["density_t_mm3"] = derived(("length", "width", "thickness", "mass"))
+        origin["surface_mass_kg_m2"] = derived(("length", "width", "mass"))
+        rule = "density = mass / (length x width x thickness), with the values in use"
+        rest = [SPECIMEN_QUANTITIES[n][2] for n in ("length", "width", "thickness") if n not in given]
+        if rest:
+            notes.append("Incomplete specimen data: the density is derived from the entered mass and the INP value of "
+                         + ", ".join(rest) + ".")
+    else:
+        origin["density_t_mm3"], origin["surface_mass_kg_m2"], origin["mass_g"] = FROM_INP, DERIVED_MIXED, DERIVED_MIXED
+        rule = "density held at the INP value (no mass was entered)"
+        notes.append("No mass was entered: the density is the INP assumption, and the mass in use follows from it; it is not "
+                     "a measured mass.")
+        if "thickness" not in given:
+            origin["surface_mass_kg_m2"] = FROM_INP
+    if "thickness" not in given:
+        notes.append("The thickness is the INP assumption; the moduli depend on it as thickness^-3 with the surface mass held "
+                     "and as thickness^-2 with the density held.")
+    without = [SPECIMEN_QUANTITIES[n][2] for n in SPECIMEN_QUANTITIES if n in given and given[n].uncertainty is None]
+    if without:
+        notes.append(f"Measurement uncertainty {NOT_AVAILABLE} for: " + ", ".join(without) + ".")
+    if len(without) < len(given):
+        notes.append("A stated uncertainty is recorded as entered; it is not propagated to the estimates.")
+    return {
+        "overrides": [{"quantity": n, "value": float(given[n].value), "unit": SPECIMEN_QUANTITIES[n][1],
+                       "category": given[n].category, "source": str(given[n].source).strip(),
+                       "uncertainty": None if given[n].uncertainty is None else float(given[n].uncertainty),
+                       "uncertainty_status": NOT_AVAILABLE if given[n].uncertainty is None else "STATED_BY_THE_USER"}
+                      for n in SPECIMEN_QUANTITIES if n in given],
+        "inp_values": _plate_values(inputs), "used_values": _plate_values(used), "origin": origin, "density_rule": rule,
+        "notes": notes}
+
+
+def _check_saved_specimen(saved: Mapping, inputs: Mapping) -> None:
+    """A saved specimen part must follow from its own overrides and the saved INP values; it is not corrected."""
+    if not saved:
+        return
+    overrides = [SpecimenOverride(o["quantity"], o["value"], o["category"], o["source"], o["uncertainty"])
+                 for o in saved["overrides"]]
+    expected = specimen_record(AbaqusPlateInputs(**inputs), overrides)
+    same = bool(expected) and all(saved[key] == expected[key] for key in ("overrides", "origin", "density_rule", "notes"))
+    for key in ("inp_values", "used_values"):
+        same = same and set(saved[key]) == set(expected[key]) and all(
+            math.isclose(saved[key][name], value, rel_tol=1.0e-9) for name, value in expected[key].items())
+    if not same:
+        raise TuningRefused("The export is damaged: its specimen inputs do not follow from its own entries.")
 
 
 def _numbers(lines: Sequence[str]) -> list:
@@ -522,6 +655,7 @@ class TuningRequest:
     # BRANCH that was fixed as that rank (followed by Ritz shape), not of whatever mode has that rank now. Without it
     # the spectrum is the ascending one, as before. It is no part of the request's identity or of its saved form.
     tracked_spectrum: Optional[Callable] = field(default=None, compare=False, repr=False)
+    specimen: tuple = ()  # MAT-5: SpecimenOverride items used in place of the INP values; () keeps the INP
 
     def fit_rows(self) -> tuple:
         return tuple(o for o in self.observations if o.role == FIT)
@@ -862,6 +996,7 @@ class TuningResult:
     validity: dict = field(default_factory=dict)  # physical validity: never established by this tool
     candidate_presentation: str = NO_CANDIDATE  # PROPOSAL, DIAGNOSTIC_ONLY or NO_CANDIDATE
     statistics: dict = field(default_factory=dict)  # PMI-01B: what ``log_sd`` and ``correlation`` mean, or why there are none
+    specimen: dict = field(default_factory=dict)  # MAT-5: ``specimen_record``; {} when the INP values were used
 
     def to_dict(self) -> dict:
         return {"schema": SCHEMA, **asdict(self)}
@@ -883,8 +1018,29 @@ def _estimates(names, values: Mapping[str, float]) -> dict:
     return {"E_stiff": max(values["E1"], values["E2"]), "E_soft": min(values["E1"], values["E2"]), "G12": values["G12"]}
 
 
-def quantity_table(inputs: AbaqusPlateInputs, names, fe_classification: str) -> list:
+def _specimen_quantities(specimen: Mapping) -> list:
+    """The plate values of a fit with specimen overrides: each value in use with its origin, and the INP value apart."""
+    given = {SPECIMEN_QUANTITIES[o["quantity"]][0]: o for o in specimen["overrides"]}
+    used, inp, origin = specimen["used_values"], specimen["inp_values"], specimen["origin"]
+    rows = []
+    for key, unit, caption in (*SPECIMEN_QUANTITIES.values(), ("density_t_mm3", "t/mm³", "Density"),
+                               ("surface_mass_kg_m2", "kg/m²", "Surface mass")):
+        category = "ASSUMED (INP), FIXED" if origin[key] == FROM_INP else origin[key] + ", FIXED"
+        source = (given[key]["source"] if key in given else specimen["density_rule"] if key == "density_t_mm3" else
+                  "the INP" if origin[key] == FROM_INP else "from the values in use")
+        rows.append({"quantity": f"{caption} {used[key]:.6g} {unit}", "category": category,
+                     "source": f"{source} (INP: {inp[key]:.6g} {unit})"})
+    return rows
+
+
+def quantity_table(inputs: AbaqusPlateInputs, names, fe_classification: str, specimen: Optional[Mapping] = None) -> list:
+    """``inputs``: the INP as read. ``specimen``: the record of the overrides, when the fit used any."""
     fitted = ", ".join("E1 = E2" if n == "E" else n for n in names)
+    if specimen:
+        table = quantity_table(inputs, names, fe_classification)
+        assumed = [dict(row, category="ASSUMED (INP), " + row["category"]) if row["category"] in (
+            "FIXED, NOT IDENTIFIED", "NOT IN THE SURROGATE, KEPT") else row for row in table[6:]]
+        return table[:2] + _specimen_quantities(specimen) + assumed
     return [
         {"quantity": "Natural frequencies", "category": "MEASURED", "source": "PolyMAX curve-fitted records (the experimental file)"},
         {"quantity": fitted, "category": "FITTED", "source": "this tuning (Kirchhoff-Ritz surrogate)"},
@@ -972,6 +1128,8 @@ def run_tuning(inputs: AbaqusPlateInputs, request: TuningRequest, fe_elastic=(),
         raise TuningRefused("E1 = E2 tying needs equal E1 and E2 in the INP; choose the three-parameter form.")
     if not request.search_factor > 1.0:
         raise TuningRefused("The search range factor must exceed 1.")
+    inp, inputs = inputs, specimen_inputs(inputs, request.specimen)  # MAT-5: ``inputs`` is what the forward model uses
+    specimen = specimen_record(inp, request.specimen)
     kept = tuple(o for o in request.observations if o.role != EXCLUDED)
     problem = _Problem(inputs, names, fit_rows, request.degree, cancel, progress, request.tracked_spectrum)
     all_rows = _Problem(inputs, names, kept, request.degree, cancel, None, request.tracked_spectrum)
@@ -986,7 +1144,7 @@ def run_tuning(inputs: AbaqusPlateInputs, request: TuningRequest, fe_elastic=(),
         J = problem.jacobian(x)
         first_mode = _first_mode_check(inputs, request, names, x, (fit["lower"], fit["upper"]), cancel)
     except _Cancelled:
-        return _cancelled(inputs, request, names)
+        return _cancelled(inp, request, names)
     singular = np.linalg.svd(J, compute_uv=False)
     rank = int(np.sum(singular > PRACTICAL_RANK_RATIO * singular[0])) if singular.size else 0
     condition = float(singular[0] / singular[-1]) if singular.size and singular[-1] > 0 else math.inf
@@ -1081,6 +1239,7 @@ def run_tuning(inputs: AbaqusPlateInputs, request: TuningRequest, fe_elastic=(),
     if not fe_elastic:
         warnings.append("FE classification unavailable: no extracted FE mode shapes, so the surrogate is not compared with "
                         "the Abaqus spectrum by rank.")
+    warnings += specimen.get("notes", [])
     statistical = {n: _percent(v) for n, v in (log_sd or {}).items()}
     candidate = {**fitted, "nu12": inputs.nu12} if status == SUPPORTED else None
     return TuningResult(
@@ -1088,7 +1247,7 @@ def run_tuning(inputs: AbaqusPlateInputs, request: TuningRequest, fe_elastic=(),
         request={"parameterization": request.parameterization, "correspondence": request.correspondence,
                  "search_factor": request.search_factor, "ritz_degree": request.degree,
                  "observations": [asdict(o) for o in request.observations]},
-        inputs=asdict(inputs), parameter_names=names,
+        inputs=asdict(inp), specimen=specimen, assumptions=_assumptions(specimen), parameter_names=names,
         baseline={"E1": inputs.E1, "E2": inputs.E2, "G12": inputs.G12, "nu12": inputs.nu12},
         fitted={**fitted, "nu12": inputs.nu12},
         candidate=candidate, fit_quality=quality, correspondence=correspondence, validity=dict(VALIDITY),
@@ -1101,7 +1260,7 @@ def run_tuning(inputs: AbaqusPlateInputs, request: TuningRequest, fe_elastic=(),
         rms_fit_before=rms(FIT, "ln_before"), rms_fit_after=rms(FIT, "ln_after"),
         rms_holdout_before=rms(HOLDOUT, "ln_before"), rms_holdout_after=rms(HOLDOUT, "ln_after"),
         surrogate=[{"rank": r[0], "fe_mode": r[1], "fe_hz": r[2], "ritz_hz": r[3], "ritz_over_fe_minus_1": r[4]}
-                   for r in surrogate_discrepancy(Surrogate(inputs, request.degree, max(len(fe_elastic) + 2, 12)),
+                   for r in surrogate_discrepancy(Surrogate(inp, request.degree, max(len(fe_elastic) + 2, 12)),
                                                   fe_elastic)] if fe_elastic else [],
         initialization={"method": note, "reference_mpa": REFERENCE_MPA, "common_factor": common,
                         "start": dict(zip(names, np.exp(x0).tolist())),
@@ -1109,11 +1268,22 @@ def run_tuning(inputs: AbaqusPlateInputs, request: TuningRequest, fe_elastic=(),
                         "inp_values_used": "no (shown for comparison only)"},
         first_mode_check=first_mode,
         assumption_sensitivity=assumption_sensitivity(),
-        quantities=quantity_table(inputs, names, fe_classification or "unavailable"),
+        quantities=quantity_table(inp, names, fe_classification or "unavailable", specimen),
         accuracy_statement=ACCURACY_STATEMENT + (" Statistical SD: " + ", ".join(f"{n} ±{v:.1%}" for n, v in statistical.items())
                                                  if statistical else ""),
         fe_classification=fe_classification or "unavailable",
         minima=[{"values": dict(m["values"]), "cost": m["cost"]} for m in minima], evaluations=problem.count + all_rows.count)
+
+
+def _assumptions(specimen: Mapping) -> tuple:
+    if not specimen:
+        return ASSUMPTIONS
+    held = ("The plan, thickness and density are held at the values of the specimen part of this result (measured, declared, "
+            "derived or INP, as listed there); nu12 is held at the INP value. E3, nu13, nu23, G13 and G23 are not part of "
+            "the fit.")
+    return ASSUMPTIONS[:2] + (held,) + ASSUMPTIONS[3:] + (
+        "That the entered specimen values and the measured frequencies belong to the same plate, with its length along FE X, "
+        "is the user's statement; it is not verified.",)
 
 
 def _first_mode_check(inputs, request, names, x, bounds, cancel) -> dict:
@@ -1177,6 +1347,10 @@ def abaqus_elastic_line(inputs: AbaqusPlateInputs, candidate: Mapping[str, float
             f"{inputs.G13:.6g}, {inputs.G23:.6g}")
 
 
+SPECIMEN_BLOCK_WITHHELD = ("Withheld: the moduli were estimated with the specimen values, and the INP holds its own thickness, "
+                           "density and plan. An *Elastic block alone would combine the two.")
+
+
 def export_document(result: TuningResult, inputs: AbaqusPlateInputs, sources: Mapping[str, str],
                     stability: Optional[Mapping] = None) -> dict:
     """Everything needed to reproduce and review the result. A ready Abaqus *Elastic block is written only for an oriented
@@ -1190,11 +1364,13 @@ def export_document(result: TuningResult, inputs: AbaqusPlateInputs, sources: Ma
     document["validity"] = dict(result.validity or VALIDITY)
     document["sources"] = dict(sources)
     document["stability"] = dict(stability) if stability else None
+    specimen = bool(result.specimen)  # MAT-5: the moduli belong to the specimen values, not to the INP's section and density
     declared = not inputs.inp_path  # ABM-AUD-5: a plate declared by the user has no INP whose *Elastic could be rewritten
     document["abaqus_elastic_candidate"] = (abaqus_elastic_line(inputs, result.candidate)
-                                            if presentation == PROPOSAL and not declared else None)
+                                            if presentation == PROPOSAL and not declared and not specimen else None)
     document["abaqus_elastic_candidate_withheld"] = (
         "No INP: the model inputs were declared by the user, so there is no *Elastic block to rewrite." if declared else
+        SPECIMEN_BLOCK_WITHHELD if specimen and presentation == PROPOSAL else
         None if presentation == PROPOSAL else
         f"No oriented candidate: the optimizer status is {result.status}." if presentation == NO_CANDIDATE else
         "Withheld: " + quality["statement"] + " The numbers under 'candidate' are DIAGNOSTIC_ONLY.")
@@ -1247,7 +1423,8 @@ def restore_record_keys(value):
 
 
 ADDED_FIELDS = {"fit_quality": dict, "correspondence": dict, "validity": dict, "candidate_presentation": str,  # ABM-AUD-1
-                "statistics": dict}  # PMI-01B; absent in an earlier export, and then empty
+                "statistics": dict,  # PMI-01B; absent in an earlier export, and then empty
+                "specimen": dict}  # MAT-5; absent in an earlier export, which used the INP values
 
 
 def result_from_export(document: Mapping) -> TuningResult:
@@ -1290,6 +1467,7 @@ def result_from_export(document: Mapping) -> TuningResult:
             values["correspondence"] = correspondence_summary(saved, values["request"].get("correspondence", RANK_ORDER),
                                                               legacy=True)
         values.setdefault("validity", dict(VALIDITY))
+        _check_saved_specimen(values.get("specimen", {}), values["inputs"])
         # never read from the file: a file cannot present the candidate of a HIGH_MISFIT fit as a proposal
         values["candidate_presentation"] = candidate_presentation_of(values.get("candidate"), recomputed)
     except (KeyError, TypeError, ValueError, AttributeError) as error:
@@ -1311,4 +1489,6 @@ __all__ = ["FIT_WITHIN", "HIGH_MISFIT", "FIT_NOT_ASSESSED", "HOLDOUT_WITHIN", "H
            "UNSUPPORTED_MATERIAL", "COMPOSITE_LAYUP", "MORE_THAN_ONE", "SOLID_BACKEND_NOTE", "InpCompatibility",
            "InpNotSupported", "element_family", "inspect_inp", "ExportRefused", "JSON_SUFFIX", "TEXT_SUFFIX",
            "existing_files", "named_sources", "pair_of", "write_files", "write_pair", "write_text", "holdout_limit_text", "SD_NOTE",
-           "AVAILABLE", "NOT_AVAILABLE"]
+           "AVAILABLE", "NOT_AVAILABLE", "MEASURED", "DECLARED_ASSUMPTION", "SPECIMEN_CATEGORIES", "SPECIMEN_QUANTITIES",
+           "FROM_INP", "DERIVED_MEASURED", "DERIVED_MIXED", "SPECIMEN_BLOCK_WITHHELD", "SpecimenOverride", "specimen_inputs",
+           "specimen_problems", "specimen_record"]

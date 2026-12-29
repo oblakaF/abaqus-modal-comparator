@@ -343,6 +343,102 @@ def input_rows(sources: Sources) -> tuple:
     return tuple(rows)
 
 
+# ---------------------------------------------------------------------------------------------- MAT-5: specimen inputs
+
+SPECIMEN_FOLD = "Specimen inputs (optional): measured length, width, thickness and mass in place of the INP values"
+SPECIMEN_NOTE = ("Leave a value empty to keep the INP value. Every value you enter needs its kind and its source. Length runs "
+                 "along FE X and width along FE Y. With a mass the density is derived as mass / (length × width × thickness); "
+                 "without a mass the INP density is held. The uncertainty is optional: it is recorded as you state it and is "
+                 "never assumed or propagated. nu12 and the other constants stay at the INP values, as assumptions.")
+SPECIMEN_FIELDS = tuple((name, f"{caption}, {unit}") for name, (_key, unit, caption) in rft.SPECIMEN_QUANTITIES.items())
+SPECIMEN_KIND_CHOICES = ((rft.MEASURED, "Measured"), (rft.DECLARED_ASSUMPTION, "Declared"))
+SPECIMEN_HEADERS = ("Quantity", "INP value", "Entered value", "Value used in the fit", "Origin of the value used",
+                    "Source and uncertainty of the entered value")
+SPECIMEN_TITLE = "Specimen inputs of this fit: INP, entered and derived values"
+SPECIMEN_CLEARED = "The specimen inputs were cleared: they were entered for the files chosen before."
+SPECIMEN_INP_NOTE = ("Held fixed at the INP values (assumed, not identified): thickness, density, nu12, E3, nu13, nu23, G13, "
+                     "G23. The start comes from the measured frequencies alone.")
+SPECIMEN_CANDIDATE_NOTE = (" It was estimated with the specimen inputs, not with the thickness, density and plan of the INP, so "
+                           "no *Elastic block is written for that INP.")
+SPECIMEN_FREQUENCY_HEADER = "Ritz at INP moduli and specimen inputs (Hz)"
+
+
+def parse_specimen(texts: dict) -> tuple:
+    """The overrides of the form, {quantity: (value, kind, source, uncertainty)} as entered; () when nothing is entered.
+    A line that is only partly filled is refused, with every reason: nothing is completed and nothing is dropped."""
+    overrides, problems = [], []
+    for name, (_key, _unit, caption) in rft.SPECIMEN_QUANTITIES.items():
+        value, kind, source, uncertainty = (str(item).strip() for item in texts.get(name, ("", "", "", "")))
+        if not any((value, kind, source, uncertainty)):
+            continue
+        found = []
+        number = _number(value, caption, found)
+        spread = _number(uncertainty, f"{caption}, uncertainty", found) if uncertainty else None
+        problems += found or rft.specimen_problems([rft.SpecimenOverride(name, number, kind, source, spread)])
+        overrides.append(rft.SpecimenOverride(name, number, kind, source, spread))
+    if problems:
+        raise rft.TuningRefused("Specimen inputs: " + " ".join(problems))
+    return tuple(overrides)
+
+
+def specimen_rows(record: dict) -> tuple:
+    """INP, entered and derived values of a specimen record, one line for each quantity, never merged."""
+    if not record:
+        return ()
+    given = {rft.SPECIMEN_QUANTITIES[o["quantity"]][0]: o for o in record["overrides"]}
+    rows = []
+    for key, unit, caption in (*rft.SPECIMEN_QUANTITIES.values(), ("density_t_mm3", "t/mm³", "Density"),
+                               ("surface_mass_kg_m2", "kg/m²", "Surface mass")):
+        item = given.get(key)
+        rows.append((caption, f"{record['inp_values'][key]:.6g} {unit}",
+                     "not entered" if item is None else f"{item['value']:.6g} {unit}",
+                     f"{record['used_values'][key]:.6g} {unit}", record["origin"][key],
+                     "" if item is None else f"{item['source']}; uncertainty " + (
+                         rft.NOT_AVAILABLE if item["uncertainty"] is None else f"± {item['uncertainty']:.6g} {unit} (as stated)")))
+    return tuple(rows)
+
+
+def specimen_note(record: dict) -> str:
+    """What is held fixed in the fit, for the settings: the INP values, or the specimen inputs in their place."""
+    if not record:
+        return SPECIMEN_INP_NOTE
+    entered = ", ".join(f"{o['quantity']} {o['value']:g} {o['unit']} ({o['category']})" for o in record["overrides"])
+    return (f"Specimen inputs in use in place of the INP values: {entered}. Rule: {record['density_rule']}. "
+            + " ".join(record["notes"]) + " nu12, E3, nu13, nu23, G13 and G23 stay at the INP values (assumed, not "
+            "identified). The start comes from the measured frequencies alone.")
+
+
+def frequency_headers(result: rft.TuningResult) -> tuple:
+    if not result.specimen:
+        return FREQUENCY_HEADERS
+    return FREQUENCY_HEADERS[:4] + (SPECIMEN_FREQUENCY_HEADER,) + FREQUENCY_HEADERS[5:]
+
+
+def reference_name(result: rft.TuningResult) -> str:
+    """What the errors before the fit belong to, for the drawing."""
+    return "Ritz at INP moduli, specimen inputs" if result.specimen else "Ritz at INP values"
+
+
+def specimen_stability(stability: dict, result: rft.TuningResult) -> dict:
+    """The stability check names its thickness and density as INP values. For a fit with specimen inputs they are the values
+    used in the fit: the same numbers, under their own names. Nothing is computed here."""
+    if not result.specimen or stability.get("status") == rft.CANCELLED:
+        return stability
+    names = ("thickness_mm", "density_t_mm3")
+    fixed = dict(stability["fixed_inputs"])
+    fixed["used_values"] = fixed["inp_values"]
+    fixed["inp_values"] = {name: result.specimen["inp_values"][name] for name in names}
+    fixed["origin"] = {name: result.specimen["origin"][name] for name in names}
+    fixed["estimates_at_used_values"] = fixed.pop("estimates_at_inp_values")
+    fixed["relation"] = fixed["relation"].replace("rho_INP", "rho_used").replace("t_INP", "t_used")
+    accuracy = dict(stability["assessment"]["parameter_accuracy"])
+    accuracy["reasons"] = [reason.replace(
+        "Thickness and density are fixed at the INP values and not measured here;",
+        f"Thickness is held at its value in use (origin: {fixed['origin']['thickness_mm']}) and density at its value in use "
+        f"(origin: {fixed['origin']['density_t_mm3']}); their uncertainty is not propagated;") for reason in accuracy["reasons"]]
+    return dict(stability, fixed_inputs=fixed, assessment=dict(stability["assessment"], parameter_accuracy=accuracy))
+
+
 def _pct(value) -> str:
     return "—" if value is None else f"{100.0 * (np.exp(value) - 1.0):+.2f} %"
 
@@ -386,7 +482,8 @@ def candidate_note(result: rft.TuningResult) -> str:
     """What stands above (or instead of) the candidate table."""
     if result.candidate:
         return DIAGNOSTIC_CANDIDATE_NOTE if result.candidate_presentation == rft.DIAGNOSTIC_ONLY else (
-            "A proposal for a new Abaqus solve only; not validated in Abaqus and not a material property.")
+            "A proposal for a new Abaqus solve only; not validated in Abaqus and not a material property."
+            + (SPECIMEN_CANDIDATE_NOTE if result.specimen else ""))
     return "None: " + ("the E1 / E2 axis assignment is unresolved, so no oriented *Elastic block is given."
                        if result.status == rft.MIRROR else "the optimizer status gives no candidate.")
 
@@ -713,8 +810,9 @@ def open_saved(path) -> tuple:
     try:
         for rows in (estimate_rows, axis_rows, candidate_rows, quantity_rows, first_mode_rows, assumption_rows, frequency_rows,
                      minima_rows, diagnostic_rows, sensitivity_rows, fit_quality_rows, correspondence_rows, headline,
-                     candidate_note, candidate_headers, estimate_headers):
+                     candidate_note, candidate_headers, estimate_headers, frequency_headers):
             rows(result)
+        specimen_rows(result.specimen)
         if result.surrogate:
             surrogate_rows(result)
         if stability:
@@ -3178,6 +3276,8 @@ def abaqus_export_unavailable(result: Optional[rft.TuningResult], sources: Optio
             return ("Export for Abaqus: withheld. The spectral fit is a HIGH MISFIT, so the numbers are diagnostic only "
                     "and no Abaqus block is written for them.")
         return f"Export for Abaqus: no numerical candidate (optimizer status {result.status})."
+    if result.specimen:  # MAT-5
+        return "Export for Abaqus: " + rft.SPECIMEN_BLOCK_WITHHELD[0].lower() + rft.SPECIMEN_BLOCK_WITHHELD[1:]
     return ""
 
 
