@@ -97,9 +97,9 @@ ASSUMPTIONS = (
     "The Kirchhoff-Ritz plate is a surrogate of the S4R shell model: no transverse shear, no rotary inertia.",
     "One homogeneous orthotropic layer on the global axes, as the INP defines it (no *Orientation, no layup).",
     "Thickness, density and nu12 are held at the INP values; E3, nu13, nu23, G13 and G23 are not part of the fit.",
-    "The plate is free-free, as in the model. The test hung the plate on two strings at about 45 degrees with a shaker "
-    "behind it; that suspension angle is not a fibre direction, and support stiffness is not in the model.",
-    "That the 27 October test plate is the M11 model's specimen is an ASSUMPTION; it is not verified.",
+    "The plate is modelled free-free: no support, suspension, exciter or sensor is in the model. How the tested plate was "
+    "held and excited is not known to the program and is not corrected for.",
+    "That the tested plate is the specimen described by the INP is an ASSUMPTION; its identity is not verified.",
     "Experimental frequencies are matched to the surrogate by a declared rank hypothesis, not by mode identity.",
 )
 
@@ -1344,6 +1344,15 @@ def _assumptions(specimen: Mapping) -> tuple:
         "is the user's statement; it is not verified.",)
 
 
+def historical_statements(result: TuningResult) -> tuple:
+    """APP-RELEASE-FINAL: ``(historical, current)``. ``historical``: the saved assumption statements the program does not
+    write for such a result today, as they stand in the file (an earlier version wrote fixed sentences about one particular
+    test into every result). ``current``: today's statements the file does not hold. Both are empty for a new result."""
+    today = _assumptions(result.specimen)
+    return (tuple(text for text in result.assumptions if text not in today),
+            tuple(text for text in today if text not in result.assumptions))
+
+
 def _first_mode_check(inputs, request, names, x, bounds, cancel) -> dict:
     """The same fit with the lowest kept experimental record left out (not removed from the result): how much the estimates
     lean on it. Only that record leaves: every other observation keeps its declared surrogate rank and its role, so the
@@ -1540,7 +1549,7 @@ def result_from_export(document: Mapping) -> TuningResult:
 
 __all__ = ["FIT_WITHIN", "HIGH_MISFIT", "FIT_NOT_ASSESSED", "HOLDOUT_WITHIN", "HOLDOUT_DISAGREES", "NO_HOLDOUT", "PROPOSAL",
            "DIAGNOSTIC_ONLY", "NO_CANDIDATE", "NOT_ESTABLISHED", "VALIDITY", "MISFIT_RMS", "HOLDOUT_WARNING",
-           "assess_fit_quality", "candidate_presentation_of", "correspondence_summary", "default_ranks", "fit_verdict",
+           "assess_fit_quality", "candidate_presentation_of", "historical_statements", "correspondence_summary", "default_ranks", "fit_verdict",
            "MAX_SURROGATE_RANK", "validate_correspondence", "ACCURACY_STATEMENT", "ASSUMPTIONS", "AbaqusPlateInputs", "DECLARED", "FIT", "FREE", "HOLDOUT", "EXCLUDED",
            "MIRROR", "Observation", "PARAMETERIZATIONS", "RANK_ORDER", "RESULT_LABEL", "SUPPORTED", "Surrogate", "TIED",
            "TuningRefused", "TuningRequest", "TuningResult", "abaqus_elastic_line", "assumption_sensitivity",

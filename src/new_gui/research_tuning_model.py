@@ -1887,6 +1887,19 @@ def _spread_text(result: rft.TuningResult) -> str:
         ". " + " ".join(filter(None, (_without_percent(block), block["meaning"]))))
 
 
+HISTORICAL_NOTE = ("HISTORICAL SAVED STATEMENTS, NOT VERIFIED: fixed text of the earlier program version that wrote this file. It "
+                   "was not derived from the loaded files and is no fact about this plate:")
+
+
+def _assumptions_text(result: rft.TuningResult) -> str:
+    """The assumptions of a result; what only an earlier program version stated is quoted apart, never as a fact."""
+    historical, current = rft.historical_statements(result)
+    if not historical:
+        return " ".join(result.assumptions)
+    kept = [text for text in result.assumptions if text not in historical]
+    return " ".join([*kept, *current, HISTORICAL_NOTE, *(f"\"{text}\"" for text in historical)])
+
+
 def fe_summary_rows(result: rft.TuningResult, stability: Optional[dict], sources: dict) -> tuple:
     """The overview of an INP-route result in ten points, words only: every number is taken from the result, its stability
     check and the names of its sources. Nothing is calculated for it and no source is opened."""
@@ -1941,7 +1954,7 @@ def fe_summary_rows(result: rft.TuningResult, stability: Optional[dict], sources
                                               f"{_condition(result.condition_number, 3)}.{lowest} {stable}"),
         ("8. Unresolved alternatives", other + " Mode identity: " + rft.NOT_ESTABLISHED + ", the correspondence is a rank "
                                        "hypothesis."),
-        ("9. Assumptions and limitations", " ".join(result.assumptions)),
+        ("9. Assumptions and limitations", _assumptions_text(result)),
         ("10. Scientific status", "Exploratory. Physical validity: NOT ESTABLISHED. Not a material property, not an Abaqus "
                                   "validation and not a production identification. " + result.label))
     return tuple((title, " ".join(text.split())) for title, text in points)

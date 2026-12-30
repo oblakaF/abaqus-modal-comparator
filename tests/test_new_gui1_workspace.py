@@ -388,6 +388,7 @@ class SeparationTests(unittest.TestCase):
                          # MODAL-AUTO-MATCH-01: the exploratory Trial MAC correspondence, read-only, on the Review page
                          "review_model.py": {"trial_modal_assignment"}, "review_panel.py": {"trial_modal_assignment"},
                          "research_tuning_model.py": {"modal_data_viewer", "registered_ritz_estimation", "registered_ritz_uncertainty",
+                                                      "research_frequency_specimen_uncertainty",  # MAT-6
                                                       "research_frequency_tuning", "sandwich_trial_candidates",
                                                       "solid_c3d8i_forward", "solid_c3d8i_model", "solid_forward_runner",
                                                       "standalone_plate_estimation",  # PLATE-DIRECT-ESTIMATION-01

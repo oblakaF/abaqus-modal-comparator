@@ -273,6 +273,56 @@ class BendingAndReport(unittest.TestCase):
                 rm.open_saved_fe(self.saved(self.result, change))
 
 
+class SpecimenStatements(unittest.TestCase):
+    """APP-RELEASE-FINAL: a new result says nothing about one particular test; an old file's sentences are quoted apart."""
+
+    OLD = ("The plate is free-free, as in the model. The test hung the plate on two strings at about 45 degrees with a shaker "
+           "behind it; that suspension angle is not a fibre direction, and support stiffness is not in the model.",
+           "That the 27 October test plate is the M11 model's specimen is an ASSUMPTION; it is not verified.")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.inputs = rft.read_inp(_files() / "plate.inp")
+        records = _records(_specimen_plate(cls.inputs))
+        cls.results = [rm.complete_result(rft.run_tuning(cls.inputs, _request(records, specimen)))
+                       for specimen in ((), _stated())]
+
+    saved = Assessment.saved
+
+    def limits(self, result):
+        return dict(rm.fe_summary_rows(result, None, {}))["9. Assumptions and limitations"]
+
+    def test_a_new_result_names_no_particular_test(self):
+        for result in self.results:
+            with self.subTest(specimen=bool(result.specimen)):
+                written = self.saved(result).read_text(encoding="utf-8") + rm.fe_summary_text(result, None, {})
+                for word in ("27 October", "M11", "strings", "45 degrees", "HISTORICAL"):
+                    self.assertNotIn(word, written)
+                self.assertIn("modelled free-free", self.limits(result))
+                self.assertIn("its identity is not verified", self.limits(result))
+                self.assertEqual(rft.historical_statements(result), ((), ()))
+
+    def test_an_old_file_stays_as_it_is_and_its_statements_are_marked(self):
+        for result in self.results:
+            with self.subTest(specimen=bool(result.specimen)):
+                today = rft.ASSUMPTIONS[3:5]
+
+                def earlier(document):
+                    document["assumptions"] = [self.OLD[today.index(t)] if t in today else t for t in document["assumptions"]]
+                path = self.saved(result, earlier)
+                before = path.read_bytes()
+                opened = rm.open_saved(path)[0]
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(opened.assumptions[3:5], self.OLD)  # as saved, not rewritten
+                self.assertEqual(rft.historical_statements(opened), (self.OLD, today))
+                facts, _note, quoted = self.limits(opened).partition(rm.HISTORICAL_NOTE)
+                for old, new in zip(self.OLD, today):
+                    self.assertNotIn(old, facts)
+                    self.assertIn(f'"{old}"', quoted)
+                    self.assertIn(new, facts)
+                self.assertIn(rm.HISTORICAL_NOTE, " ".join(rm.fe_summary_text(opened, None, {}, str(path)).split()))
+
+
 class ZeroPoisson(unittest.TestCase):
     """APP-RELEASE: nu12 = 0 makes D12 exactly zero, which has an absolute change and no relative one."""
 
