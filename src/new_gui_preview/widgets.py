@@ -440,3 +440,237 @@ class FrequencyChart(QWidget):
         self.over = -1
         self.update()
         super().leaveEvent(event)
+
+
+def shade(share: float, colour: str = style.ACCENT) -> QColor:
+    """White at 0, ``colour`` at 1, one hue between."""
+    share, end = min(max(share, 0.0), 1.0), QColor(colour)
+    return QColor(*(round(255 + share * (c - 255)) for c in (end.red(), end.green(), end.blue())))
+
+
+class HeatMap(QWidget):
+    """A table of numbers as coloured cells: ``rows`` and ``columns`` are the headings, ``values[row][column]`` numbers or
+    None. Outlined cells are pointed out (``marks``), the chosen one is drawn stronger; a press tells its place."""
+
+    pressed = Signal(int, int)
+
+    def __init__(self, rows, columns, values, *, name: str, title: str, form: str = "{:.2f}", top: float = 1.0, marks=(),
+                 tip=None, widest: int = 76):
+        super().__init__()
+        self.setObjectName(name)
+        self.rows, self.columns, self.values = tuple(rows), tuple(columns), values
+        self.form, self.top, self.marks, self.tip, self.widest = form, top or 1.0, set(marks), tip, widest
+        self.chosen = None
+        self.setMouseTracking(True)
+        self.small = QFont(self.font())
+        self.small.setPointSizeF(8.5)
+        metrics = QFontMetrics(self.small)
+        self.head = metrics.height() * max((str(c).count("\n") + 1 for c in self.columns), default=1) + 8
+        self.line = metrics.height() + 7
+        self.left = max((metrics.horizontalAdvance(str(r)) for r in self.rows), default=0) + 12
+        self.setFixedHeight(self.head + self.line * len(self.rows) + 2)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setAccessibleName(title)
+        self.setAccessibleDescription("; ".join(f"{str(r)}: " + ", ".join(
+            f"{str(c).splitlines()[0]} {'none' if v is None else form.format(v)}" for c, v in zip(self.columns, line))
+            for r, line in zip(self.rows, values)))
+
+    def choose(self, place) -> None:
+        self.chosen = place
+        self.update()
+
+    def cell(self, row: int, column: int) -> QRectF:
+        width = min((self.width() - self.left - 2) / max(len(self.columns), 1), self.widest)
+        return QRectF(self.left + column * width, self.head + row * self.line, width, self.line)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setFont(self.small)
+        metrics, muted = QFontMetrics(self.small), QColor(style.MUTED)
+        painter.setPen(muted)
+        for c, text in enumerate(self.columns):
+            place = self.cell(0, c)
+            painter.drawText(QRectF(place.left(), 0, place.width(), self.head - 4),
+                             Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom, str(text))
+        for r, text in enumerate(self.rows):
+            painter.setPen(muted)
+            painter.drawText(QRectF(0, self.head + r * self.line, self.left - 8, self.line),
+                             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, str(text))
+            for c, value in enumerate(self.values[r]):
+                box = self.cell(r, c).adjusted(1, 1, -1, -1)
+                if value is None:
+                    painter.setPen(QColor(style.FAINT))
+                    painter.drawText(box, Qt.AlignmentFlag.AlignCenter, "—")
+                    continue
+                share = abs(value) / self.top
+                painter.fillRect(box, shade(share, style.ACCENT if value >= 0 else "#c2703d"))
+                words = self.form.format(value)
+                if metrics.horizontalAdvance(words) <= box.width() - 2:
+                    painter.setPen(QColor("#ffffff" if share > 0.6 else style.FAINT if share < 0.05 else style.INK))
+                    painter.drawText(box, Qt.AlignmentFlag.AlignCenter, words)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for places, pen in ((self.marks, QPen(QColor(style.INK), 1.2)), ({self.chosen} - {None}, QPen(QColor("#d99a1c"), 2.4))):
+            painter.setPen(pen)
+            for r, c in places:
+                if r < len(self.rows) and c < len(self.columns):
+                    painter.drawRect(self.cell(r, c).adjusted(1, 1, -1, -1))
+
+    def place_at(self, point) -> tuple:
+        for r in range(len(self.rows)):
+            for c in range(len(self.columns)):
+                if self.cell(r, c).contains(point):
+                    return r, c
+        return None
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        place = self.place_at(event.position())
+        if place is not None and self.tip is not None:
+            QToolTip.showText(event.globalPosition().toPoint(), self.tip(*place), self)
+        else:
+            QToolTip.hideText()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        place = self.place_at(event.position())
+        if place is not None:
+            self.pressed.emit(*place)
+
+
+class SpanChart(QWidget):
+    """For every quantity its own small axis, on it the value of every solution and the span one input opens around it."""
+
+    COLOURS = (style.ACCENT, "#b45309", "#0f766e", "#7c3aed")
+
+    def __init__(self, strips, name: str):
+        """``strips``: ((quantity, ((solution, value, ((input, low, high), ...)), ...), text of a number), ...)."""
+        super().__init__()
+        self.setObjectName(name)
+        self.strips = tuple(strips)
+        self.lines = [(q, s, v, i, lo, hi, text) for q, rows, text in self.strips for s, v, spans in rows for i, lo, hi in spans]
+        self.names = list(dict.fromkeys(line[1] for line in self.lines))
+        self.setFixedHeight(18 * len(self.lines) + 16 * len(self.strips) + 6)
+        self.setAccessibleName("Values when one measured input is changed over its stated range")
+        self.setAccessibleDescription("; ".join(f"{q}, solution {s}, {i}: {text(lo)} to {text(hi)}"
+                                                for q, s, _v, i, lo, hi, text in self.lines))
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        font = QFont(self.font())
+        font.setPointSizeF(8.5)
+        painter.setFont(font)
+        ink, muted = QColor(style.INK), QColor(style.MUTED)
+        left, right, y = 190.0, max(self.width() - 170.0, 260.0), 4.0
+        middle = Qt.AlignmentFlag.AlignVCenter
+        for quantity, rows, text in self.strips:
+            ends = [v for _s, value, spans in rows for v in (value, *(e for _i, lo, hi in spans for e in (lo, hi)))]
+            low, high = min(ends), max(ends)
+            room = (high - low) or abs(high) or 1.0
+            first = True
+
+            def x(value: float) -> float:
+                return left + (value - low) / room * (right - left)
+
+            for solution, value, spans in rows:
+                colour = QColor(self.COLOURS[self.names.index(solution) % len(self.COLOURS)])
+                for name, lo, hi in spans:
+                    if first:
+                        painter.setPen(ink)
+                        painter.drawText(QRectF(0, y, 60, 18), middle, quantity)
+                        first = False
+                    painter.setPen(muted)
+                    painter.drawText(QRectF(60, y, left - 70, 18), middle, f"{solution} · {name}")
+                    painter.setPen(QPen(QColor(style.LINE), 1.0))
+                    painter.drawLine(QPointF(left, y + 9), QPointF(right, y + 9))
+                    painter.setPen(QPen(colour, 3.0 if name == "thickness" else 1.6))
+                    painter.drawLine(QPointF(x(lo), y + 9), QPointF(max(x(hi), x(lo) + 1), y + 9))
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(colour)
+                    painter.drawEllipse(QPointF(x(value), y + 9), 3.4, 3.4)
+                    painter.setPen(muted)
+                    painter.drawText(QRectF(right + 10, y, 160, 18), middle, f"{text(lo)} to {text(hi)}")
+                    y += 18
+            y += 16
+
+
+class GridMap(QWidget):
+    """The measurement points as the file or document gives them, with the plate as it is stated to lie there."""
+
+    def __init__(self, name: str):
+        super().__init__()
+        self.setObjectName(name)
+        self.setFixedHeight(300)
+        self.setMouseTracking(True)
+        self.points, self.ids, self.outline, self.outside, self.places = (), (), None, (), []
+        self.across, self.up = "x", "y"
+
+    def show_points(self, points, ids, outline=None, outside=(), axes=("scan x, mm", "scan y, mm"), text: str = "") -> None:
+        """``points`` [(x, y)] and ``outline`` (origin corner, end of the length, opposite corner, end of the width) in mm."""
+        self.points, self.ids = [(float(a), float(b)) for a, b in points], tuple(ids)
+        self.outline = None if outline is None else [(float(a), float(b)) for a, b in outline]
+        self.outside, (self.across, self.up) = set(outside), axes
+        self.setAccessibleName(f"Measurement grid: {len(self.points)} points. {text}")
+        self.update()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        font = QFont(self.font())
+        font.setPointSizeF(8.5)
+        painter.setFont(font)
+        self.places = []
+        if not self.points:
+            return
+        every = self.points + (self.outline or [])
+        x0, x1 = min(p[0] for p in every), max(p[0] for p in every)
+        y0, y1 = min(p[1] for p in every), max(p[1] for p in every)
+        area = QRectF(54, 12, self.width() - 66, self.height() - 52)
+        scale = min(area.width() / ((x1 - x0) or 1.0), area.height() / ((y1 - y0) or 1.0))
+        shift = area.left() + 0.5 * (area.width() - scale * (x1 - x0))
+
+        def at(point) -> QPointF:
+            return QPointF(shift + scale * (point[0] - x0), area.bottom() - scale * (point[1] - y0))
+
+        muted, accent = QColor(style.MUTED), QColor(style.ACCENT)
+        if self.outline:
+            corners = [at(p) for p in self.outline]
+            painter.setPen(QPen(QColor("#9aa4b2"), 1.4))
+            painter.setBrush(QColor(37, 99, 235, 12))
+            painter.drawPolygon(corners)
+        painter.setPen(Qt.PenStyle.NoPen)
+        for k, point in enumerate(self.points):
+            painter.setBrush(QColor("#d97706") if k in self.outside else QColor("#5f6b7a"))
+            place = at(point)
+            painter.drawEllipse(place, 2.2, 2.2)
+            self.places.append(place)
+        if self.outline:
+            for end, word in ((corners[1], "length"), (corners[3], "width")):
+                painter.setPen(QPen(accent, 2.0))
+                tip = corners[0] + (end - corners[0]) * 0.34
+                painter.drawLine(corners[0], tip)
+                along = (end - corners[0]) / (math.hypot((end - corners[0]).x(), (end - corners[0]).y()) or 1.0)
+                side = QPointF(-along.y(), along.x())
+                painter.drawLine(tip, tip - along * 7 + side * 4)
+                painter.drawLine(tip, tip - along * 7 - side * 4)
+                painter.fillRect(QRectF(tip.x() + 5, tip.y() - 9, painter.fontMetrics().horizontalAdvance(word) + 6, 17),
+                                 QColor(255, 255, 255, 215))
+                painter.drawText(QPointF(tip.x() + 8, tip.y() + 4), word)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(accent)
+            painter.drawEllipse(corners[0], 5.0, 5.0)
+        painter.setPen(muted)
+        bottom = QRectF(area.left(), area.bottom() + 8, area.width(), 18)
+        painter.drawText(bottom, Qt.AlignmentFlag.AlignCenter, f"{self.across}: {x0:.0f} to {x1:.0f}     {self.up}: "
+                                                               f"{y0:.0f} to {y1:.0f}")
+        painter.drawText(QRectF(0, area.top(), 50, 16), Qt.AlignmentFlag.AlignRight, "↑ " + self.up.split(",")[0].split()[-1])
+        painter.drawText(QRectF(area.right() - 60, area.bottom() + 8, 60, 18), Qt.AlignmentFlag.AlignRight,
+                         self.across.split(",")[0].split()[-1] + " →")
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        here = event.position()
+        near = min(range(len(self.places)), key=lambda k: (self.places[k] - here).manhattanLength(), default=None)
+        if near is not None and (self.places[near] - here).manhattanLength() < 9:
+            QToolTip.showText(event.globalPosition().toPoint(), f"Point {self.ids[near]}: {self.points[near][0]:.1f}, "
+                              f"{self.points[near][1]:.1f} mm", self)
+        else:
+            QToolTip.hideText()

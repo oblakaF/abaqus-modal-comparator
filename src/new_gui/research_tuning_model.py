@@ -174,8 +174,13 @@ def read_sources(inp_path, unv_path, cancel: threading.Event, odb_path=None) -> 
 
 
 def read_fitted_records(unv_path, cancel: threading.Event) -> tuple:
+    """``read_fitted_set`` without the importer's metadata."""
+    return read_fitted_set(unv_path, cancel)[:5]
+
+
+def read_fitted_set(unv_path, cancel: threading.Event) -> tuple:
     """(modal set title, ((record, Hz), ...), file identity, titles of the further fitted sets, the importer's modes of
-    that set) of the first curve-fitted modal set of an experimental file, by the program's own importer. FRF peak
+    that set, the importer's metadata of the file) of the first curve-fitted modal set of an experimental file, by the program's own importer. FRF peak
     records are refused."""
     outcome = pm.run_read(EXPERIMENTAL, unv_path, 0, cancel)
     if outcome.cancelled:
@@ -187,8 +192,10 @@ def read_fitted_records(unv_path, cancel: threading.Event) -> tuple:
         raise ReadFailed("The experimental file holds no curve-fitted modal set; FRF peak records are never used as modes.")
     chosen = fitted[0]
     records = tuple((int(r.number), float(r.frequency_hz)) for r in chosen.records)
-    modes = tuple(getattr(getattr(chosen, "dataset", None), "modes", ()) or ())
-    return chosen.title, records, outcome.identity or {}, tuple(item.title for item in fitted[1:]), modes
+    dataset = getattr(chosen, "dataset", None)
+    modes = tuple(getattr(dataset, "modes", ()) or ())
+    return (chosen.title, records, outcome.identity or {}, tuple(item.title for item in fitted[1:]), modes,
+            getattr(dataset, "metadata", None) or {})
 
 
 def default_holdout(records) -> tuple:
@@ -2053,11 +2060,11 @@ def read_standalone(unv_path, cancel: threading.Event) -> spe.PlateModalSet:
     numbers and frequencies, and the measured shapes at their measured DOFs when the file gives them (for the shape
     review only; a file without usable shapes stays good for the frequency-only route). FRF peak records, an unreadable
     file and a file that changed while it was read are refused."""
-    title, records, identity, others, modes = read_fitted_records(unv_path, cancel)
+    title, records, identity, others, modes, metadata = read_fitted_set(unv_path, cancel)
     numbers = {int(record) for record, _hz in records}
     modes = [mode for mode in modes if int(mode.number) in numbers]
     try:
-        return spe.modal_set(experimental_file=Path(unv_path).name, experimental_path=str(unv_path),
+        return spe.modal_set(metadata=metadata, experimental_file=Path(unv_path).name, experimental_path=str(unv_path),
                              experimental_sha256=str(identity.get("sha256", "")),
                              experimental_size=int(identity.get("size", 0) or 0), modal_set_title=title, records=records,
                              other_fitted_sets=others, modes=modes if len(modes) == len(records) else None)
@@ -3180,8 +3187,60 @@ def isotropic_summary_text(block: dict, saved_from: str = "") -> str:
     return "\n".join(lines) + "\n"
 
 
-def write_isotropic(block: dict, path, protected=(), overwrite=()) -> tuple:
-    return rft.write_pair(sip.export_document(block), isotropic_summary_text(block), path, protected, overwrite)
+# ================================================================================================ GUI-PREVIEW-R2: the solutions side by side
+
+def comparison_subject(block: dict, result: Optional[rft.TuningResult] = None) -> tuple:
+    """(form, plate, solutions, observations, degree) of a shown standalone result of any of the three estimations, for
+    ``standalone_plate_estimation.compare_solutions``: every listed minimum with its own number. The fixed ranks stand in
+    ``ranks``; a tracked result gets the ranks of its followed branches in ``run_comparison``."""
+    if block.get("schema") == sip.SCHEMA or block.get("schema") == onp.SCHEMA:
+        nu12 = block.get("schema") == onp.SCHEMA
+        plate = onp.plate_from_inputs(block["plate"]) if nu12 else rre.plate_from_document(block["plate"])
+        hz = {int(record): float(value) for record, value in block.get("records", ())}
+        observations = tuple(rft.Observation(int(a[0]), float(a[3]) if nu12 else hz[int(a[0])], a[1],
+                                             0 if a[2] is None else int(a[2])) for a in block["assignments"])
+        solutions = [{"number": k, "values": ({"E": m["E"], "G12": m["G12"], "nu12": m["nu"]} if nu12 else
+                                              {"E": m["E"], "nu": m["nu"]}),
+                      "ranks": {int(record): int(rank) for record, rank in m["rank_now"].items()}}
+                     for k, m in enumerate(block["minima"], start=1)]
+        form = "E_G12_NU12" if nu12 else "ISOTROPIC_NU_HELD" if block["nu_mode"] == sip.NU_FIXED else "ISOTROPIC"
+        return form, plate, solutions, observations, int((block["request"] if nu12 else block)["degree"])
+    plate, tied = rre.plate_from_document(block["plate"]), "E" in result.parameter_names
+    observations = tuple(rft.Observation(int(o["record"]), float(o["hz"]), o["role"], int(o["surrogate_rank"] or 0))
+                         for o in result.request["observations"])
+    ranks = {o.record: o.surrogate_rank for o in observations if o.role != rft.EXCLUDED}
+    solutions = [{"number": int(m["minimum"]), "values": ({"E": m["E1"], "G12": m["G12"], "nu12": plate.nu12} if tied else
+                                                          {"E1": m["E1"], "E2": m["E2"], "G12": m["G12"], "nu12": plate.nu12}),
+                  "ranks": dict(ranks)} for m in block["minima"]]
+    return "E_G12" if tied else "E1_E2_G12", plate, solutions, observations, int(result.request["ritz_degree"])
+
+
+def run_comparison(pset: spe.PlateModalSet, block: dict, result: Optional[rft.TuningResult], mapping, statement,
+                   request: Optional[rft.TuningRequest], review: Optional[dict], tracking: Optional[tuple], cancel, progress):
+    """The comparison of the solutions of ``block``, once the files are confirmed to be the files that were read."""
+    _standalone_unchanged(pset)
+    changed = mapping_changed(mapping)
+    if changed:
+        raise ReadFailed(f"Not compared: {changed} after it was read. Choose the document again.")
+    form, plate, solutions, observations, degree = comparison_subject(block, result)
+    if tracking is not None and request is not None:
+        for solution, ranks in zip(solutions, spe.solution_ranks(pset, plate, request, block["minima"], review, tracking)):
+            solution["ranks"] = ranks
+    return spe.compare_solutions(pset, plate, form, solutions, observations, degree, mapping, statement, cancel, progress)
+
+
+def saved_comparison(document: dict, block: dict, result: Optional[rft.TuningResult] = None) -> Optional[dict]:
+    """The comparison an export holds, checked against its own result; None when it has none (an earlier export)."""
+    part = document.get(spe.COMPARISON_KEY)
+    return None if part is None else spe.comparison_from_document(part, comparison_subject(block, result)[2])
+
+
+def with_comparison(document: dict, comparison: Optional[dict]) -> dict:
+    return document if comparison is None else dict(document, **{spe.COMPARISON_KEY: comparison})
+
+
+def write_isotropic(block: dict, path, protected=(), overwrite=(), comparison: Optional[dict] = None) -> tuple:
+    return rft.write_pair(with_comparison(sip.export_document(block), comparison), isotropic_summary_text(block), path, protected, overwrite)
 
 
 def open_isotropic(path) -> dict:
@@ -4964,8 +5023,8 @@ def _source_problems(source, block: dict) -> list:
     return problems
 
 
-def write_nu(block: dict, source: dict, path, protected=(), overwrite=()) -> tuple:
-    return rft.write_pair(nu_export_document(block, source), nu_summary_text(block, source), path, protected, overwrite)
+def write_nu(block: dict, source: dict, path, protected=(), overwrite=(), comparison: Optional[dict] = None) -> tuple:
+    return rft.write_pair(with_comparison(nu_export_document(block, source), comparison), nu_summary_text(block, source), path, protected, overwrite)
 
 
 def open_nu(path) -> tuple:
@@ -4975,7 +5034,7 @@ def open_nu(path) -> tuple:
     document = rft.read_export(path)
     if document.get("schema") != NU_GUI_SCHEMA or document.get("label") != onp.LABEL:
         raise rft.TuningRefused("The file is not an estimated-nu12 result of this version; it is not opened.")
-    if set(document) != {"schema", "label", "source", "profile"}:
+    if set(document) - {spe.COMPARISON_KEY} != {"schema", "label", "source", "profile"}:
         raise rft.TuningRefused("The file has unexpected or missing parts; it is not opened.")
     block = onp.block_from_export(document["profile"])
     problems = _source_problems(document["source"], block)

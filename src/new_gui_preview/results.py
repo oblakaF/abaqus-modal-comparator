@@ -5,13 +5,14 @@ Pure functions of the services' own results: nothing is solved, chosen or judged
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 from typing import Callable, Optional
 
 from new_gui import research_tuning_model as rm
 from services import orthotropic_nu_profile as onp
 from services import registered_ritz_estimation as rre
+from services import registered_ritz_uncertainty as rru
 from services import research_frequency_tuning as rft
 from services import standalone_isotropic_plate as sip
 from services import standalone_plate_estimation as spe
@@ -20,7 +21,14 @@ USE = {rft.FIT: "Estimate", rft.HOLDOUT: "Check", rft.EXCLUDED: "Ignore"}  # the
 ESTIMATED, FIXED, CALCULATED, NOT_RESOLVED = "Estimated", "Fixed", "Calculated", "Not resolved"
 LIMITATION = ("Research result, conditional on the entered plate, the ideal thin-plate model and your mode assignment. Not a "
               "validated or accepted material property.")
-RANK_ONLY = "The mode assignment is a frequency-order hypothesis; no mode shape was compared."
+RANK_ONLY = "The mode assignment is a frequency-order hypothesis; mode shapes took no part in the estimate."
+NAMES = {"E1": "E1", "E2": "E2", "E": "E", "G12": "G12", "nu12": "ν12", "nu": "ν", "G": "G"}
+PRIMARY_STIFFNESS = (("D11 (length)", "D11"), ("D22 (width)", "D22"), ("D66 (twist)", "D66"), ("D12 (coupling)", "D12"))
+NOT_COMPARED = "The model frequencies of this solution were not saved with the result."
+EFFECTS = ("Exact scaling at fixed measured frequencies: every modulus goes with the mass and with thickness to the power −3 "
+           "(mass held); the bending stiffnesses go with the mass and do not depend on the thickness. One input is changed at "
+           "a time. These are not statistical confidence intervals and are not combined.")
+NO_RANGE = "No measurement uncertainty is stated for {}: the effect of a change of 1 % is shown instead."
 AT_LEVEL = f" (within the {rft.MISFIT_RMS:.0%} level)"
 UNVERIFIED = "Diagnostic estimate: the mode assignment is not verified"
 NO_CHECK = "No record was reserved for checking, so nothing outside the estimate was predicted."
@@ -61,6 +69,30 @@ class Section:
     tables: tuple = ()
     note: str = ""
     picture: Optional[Callable] = None  # (width, height, scale) -> PNG bytes or None
+    heat: Optional[dict] = None  # rows, columns, values: a table of numbers drawn as a heat map
+    spans: tuple = ()  # what ``widgets.SpanChart`` draws
+
+
+@dataclass(frozen=True)
+class Solution:
+    """One solution of the estimation, with everything the page shows of it."""
+
+    number: int
+    values: dict  # {"E1": MPa, ..., "nu12": ...}
+    parameters: tuple  # (name, value with its unit, treatment, range or uncertainty)
+    rms_estimate: Optional[float]
+    rms_check: Optional[float]
+    rows: tuple
+    stiffness: Optional[Table]
+    bending: dict  # {"D11": N m, ...}; empty when none is given
+
+    @property
+    def letter(self) -> str:
+        return chr(64 + self.number) if self.number <= 26 else str(self.number)
+
+    @property
+    def within(self) -> bool:
+        return self.rms_estimate is not None and self.rms_estimate <= rft.MISFIT_RMS
 
 
 @dataclass(frozen=True)
@@ -69,16 +101,23 @@ class View:
     headline: str
     tone: str
     reasons: tuple
-    parameters: tuple  # (name, value with its unit, treatment, range or uncertainty)
-    rms_estimate: Optional[float]
-    rms_check: Optional[float]
-    rows: tuple
-    solutions: Optional[Table]
-    solutions_title: str
+    solutions: tuple  # every one of them, lowest error first
+    current: Solution  # the one that is displayed: a view, never a selection
     sections: tuple
     calculation: str
     saved: bool = False
-    review: Optional[dict] = field(default=None, compare=False)
+    review: Optional[dict] = field(default=None, compare=False)  # an earlier review at reference constants
+    comparison: Optional[dict] = field(default=None, compare=False)
+
+    parameters = property(lambda self: self.current.parameters)
+    rows = property(lambda self: self.current.rows)
+    rms_estimate = property(lambda self: self.current.rms_estimate)
+    rms_check = property(lambda self: self.current.rms_check)
+
+    @property
+    def primary(self) -> tuple:
+        """The solutions within the diagnostic level; the one with the lowest error when none is."""
+        return tuple(s for s in self.solutions if s.within) or self.solutions[:1]
 
 
 def percent(value: Optional[float], digits: int = 2) -> str:
@@ -139,8 +178,104 @@ def _quality_reasons(quality: dict) -> list:
     return reasons
 
 
-def _pairs(rows) -> tuple:
-    return tuple((str(a), str(b)) for a, b, *_rest in rows)
+def _compared(comparison: Optional[dict], number: int) -> Optional[dict]:
+    return next((s for s in comparison["solutions"] if s["number"] == number), None) if comparison else None
+
+
+def _compared_rows(item: dict) -> tuple:
+    return tuple(Row(int(r["record"]), USE[r["role"]], float(r["exp_hz"]), r["model_hz"], r["rank"]) for r in item["rows"])
+
+
+def _bending(values: dict, thickness: float) -> dict:
+    """The conversion the estimation itself uses, for the values of one solution."""
+    E1, E2, G12, nu = spe.constants_of(values)
+    found = rft.bending_stiffness(E1, E2, nu, G12, thickness)
+    return {key: float(getattr(found, key)) for _caption, key in PRIMARY_STIFFNESS}
+
+
+def _stiffness_table(bending: dict) -> Table:
+    return Table(("Stiffness", "N·m"), tuple((caption, f"{bending[key]:.4g}") for caption, key in PRIMARY_STIFFNESS),
+                 note="Follows from the frequencies, mass and plan size; independent of the thickness. D12 rests on the Poisson "
+                      "ratio.")
+
+
+def _shown(solutions: tuple, chosen: Optional[int]) -> Solution:
+    """What is displayed first is the first solution within the level; the reader switches to any other."""
+    return next((s for s in solutions if s.number == chosen), None) or next((s for s in solutions if s.within), solutions[0])
+
+
+def solutions_table(solutions: tuple) -> Table:
+    """Every solution with its values and errors, one line each."""
+    names = [name for name in solutions[0].values if name in NAMES]
+    rows = tuple((s.letter + (" (lowest error)" if k == 0 else ""),
+                  *(modulus(s.values[n]) if n not in ("nu", "nu12") else f"{s.values[n]:.3f}" for n in names),
+                  percent(s.rms_estimate), percent(s.rms_check), "yes" if s.within else "no") for k, s in enumerate(solutions))
+    return Table(("Solution", *(NAMES[n] for n in names), "Estimation error", "Prediction error",
+                  f"Within {rft.MISFIT_RMS:.0%}"), rows, "All solutions", "A lower error alone does not establish a solution.")
+
+
+def sensitivity_section(current: Solution, comparison: Optional[dict], result=None) -> Optional[Section]:
+    """How strongly each frequency answers to each parameter, at the displayed solution."""
+    item = _compared(comparison, current.number)
+    if item is not None:
+        names, held = comparison["parameters"], comparison["held"]
+        lines = [(r["record"], r["rank"], [r["sensitivity"][n] for n in names]) for r in item["rows"] if r["sensitivity"]]
+    elif result is not None and current.number == 1 and result.sensitivity:
+        names, held = list(result.parameter_names), []
+        ranks = {r.record: r.rank for r in current.rows}
+        lines = [(int(r["record"]), ranks.get(int(r["record"])), [r[n] for n in names]) for r in result.sensitivity]
+    else:
+        return None
+    heads = [NAMES[n] + (" (fixed)" if n in held else "") for n in names]
+    top = max([abs(v) for _r, _k, values in lines for v in values if v is not None] + [0.5])
+    return Section("sensitivity", "Sensitivity", heat={
+        "rows": [f"Record {r}, mode {k}" for r, k, _v in lines], "columns": heads, "values": [v for _r, _k, v in lines],
+        "top": top}, note="Relative change of each model frequency per relative change of one parameter, d ln f / d ln p. A "
+        "parameter whose column is pale is hardly seen by the frequencies. 0.5 means: frequency goes with its square root.",
+        tables=(Table(("Record", "Model mode", *heads), tuple(
+            (str(r), str(k), *("—" if v is None else f"{v:+.4f}" for v in values)) for r, k, values in lines),
+            "Exact numbers"),))
+
+
+def effects_section(solutions: tuple, plate: dict, ranges: dict) -> Optional[Section]:
+    """What the measured mass and thickness do to every one of ``solutions``, each by itself (exact scaling, no solve)."""
+    solutions = tuple(s for s in solutions if s.bending)
+    if not solutions:
+        return None
+    inputs = (("mass", "Mass", float(plate["mass_g"]), "g"), ("thickness", "Thickness", float(plate["thickness_mm"]), "mm"))
+    heads, factors = [], {}
+    for name, caption, nominal, unit in inputs:
+        if name in ranges:
+            low, high = ranges[name]
+            factors[name] = tuple(rru.input_effect(name, nominal, v) for v in (low, high))
+            heads.append(f"{caption} {low:g} to {high:g} {unit}")
+        else:
+            factors[name] = (rru.input_effect(name, nominal, 1.01 * nominal),)
+            heads.append(f"{caption} +1 %")
+    rows, strips = [], []
+    names = [n for n in solutions[0].values if n not in ("nu", "nu12")]
+
+    def cell(name: str, kind: str, value: float, text: Callable) -> str:
+        found = [f[kind] for f in factors[name]]
+        if len(found) == 1:
+            return "no change" if found[0] == 1.0 else f"{signed(100.0 * (found[0] - 1.0), 2)} %"
+        return "no change" if found[0] == found[1] == 1.0 else " to ".join(text(v) for v in sorted(value * f for f in found))
+
+    for s in solutions:
+        for n in names:
+            rows.append((s.letter, NAMES[n], modulus(s.values[n]), *(cell(i, "moduli", s.values[n], modulus) for i in factors)))
+        for caption, key in PRIMARY_STIFFNESS[:3]:
+            rows.append((s.letter, caption, f"{s.bending[key]:.4g} N·m",
+                         *(cell(i, "stiffness", s.bending[key], lambda v: f"{v:.4g}") for i in factors)))
+    if ranges:
+        for n in names:
+            spans = tuple((s.letter, s.values[n], tuple((i, *sorted(s.values[n] * f["moduli"] for f in factors[i]))
+                                                        for i in factors if i in ranges)) for s in solutions)
+            strips.append((NAMES[n], spans, modulus))
+    absent = [caption.lower() for name, caption, _v, _u in inputs if name not in ranges]
+    note = EFFECTS + (" " + NO_RANGE.format(" and ".join(absent)) if absent else "")
+    return Section("inputs", "Effect of mass and thickness", (Table(("Solution", "Quantity", "Value", *heads), tuple(rows)),),
+                   note=note, spans=tuple(strips))
 
 
 # ------------------------------------------------------------------------------------------------- E1, E2, G12 with nu12 fixed
@@ -168,7 +303,7 @@ def _fixed_headline(result, block, within: int) -> tuple:
         else:
             text = f"Not unique: {within} solutions reproduce the frequencies"
         reasons.insert(0, f"{_count(count, 'solution')} found in the search range, {within} within the {rft.MISFIT_RMS:.0%} "
-                          "diagnostic level. All are listed; none is chosen for you.")
+                          "diagnostic level. None is chosen for you.")
     elif high:
         text = "Diagnostic only: the model does not reproduce the frequencies"
     elif off:
@@ -186,26 +321,6 @@ def _fixed_headline(result, block, within: int) -> tuple:
     return text, PLAIN if calm else WARN, reasons
 
 
-def _fixed_solutions(result, block) -> tuple:
-    """(table, title) of the solutions side by side, lowest error first; every one of them is in the diagnostics."""
-    minima = block["minima"]
-    if len(minima) < 2:
-        return None, ""
-    shown = minima[:4]
-    tied = "E" in result.parameter_names
-    names = (("E1 = E2", "E1"), ("G12", "G12")) if tied else (("E1", "E1"), ("E2", "E2"), ("G12", "G12"))
-    rows = [(name, *(modulus(m[key]) for m in shown)) for name, key in names]
-    rows += [("Estimation error (RMS)", *(percent(m.get("fit_rms_ln")) for m in shown)),
-             ("Prediction error (RMS)", *(percent(m.get("holdout_rms_ln")) for m in shown)),
-             (f"Within the {rft.MISFIT_RMS:.0%} level", *("yes" if (m.get("fit_rms_ln") or 0.0) <= rft.MISFIT_RMS else "no"
-                                                          for m in shown))]
-    heads = ("", *(f"Solution {m['minimum']}" + (" (lowest error)" if m["minimum"] == 1 else "") for m in shown))
-    more = len(minima) - len(shown)
-    return (Table(heads, tuple(rows), note=(f"{_count(more, 'further solution')} with larger errors: see Search and "
-                                            "identifiability. " if more else "") + "The chart and the parameter table show "
-                  "solution 1. A lower error alone does not establish a solution."), "Competing solutions")
-
-
 def _search_tables(result) -> list:
     """Where the search started, what it covered, what became active, and what the frequencies can separate."""
     start, bounds = result.initialization.get("start") or {}, result.initialization.get("bounds") or {}
@@ -218,7 +333,7 @@ def _search_tables(result) -> list:
                      "—" if low is None else f"{modulus(low)} to {modulus(high)}",
                      "stated by you" if name in (domain.get("stated") or ()) else "from the frequencies",
                      "—" if value is None else modulus(value), "AT THE LIMIT" if name in result.active_bounds else "inside"))
-    tables = [Table(("Parameter", "Start", "Search range", "Range is", "Solution 1", "Position"), tuple(rows), "Search range",
+    tables = [Table(("Parameter", "Start", "Search range", "Range is", "Solution A", "Position"), tuple(rows), "Search range",
                     domain.get("rule", ""))]
     facts = [("Independent parameter combinations seen", f"{result.practical_rank} of {len(result.parameter_names)}"),
              ("Condition number", "—" if result.condition_number is None else f"{result.condition_number:.3g}")]
@@ -231,93 +346,112 @@ def _search_tables(result) -> list:
     return tables
 
 
-def _fixed_parameters(result, block) -> tuple:
-    status, sd = result.status, result.log_sd or {}
-    shown = result.minima[0]["values"] if result.minima else (result.fitted or {})
+def _fixed_parameters(result, block, number: int, values: dict) -> tuple:
+    status, sd = result.status, (result.log_sd or {}) if number == 1 else {}
     treatment = {rft.SUPPORTED: ESTIMATED, rft.STARTS_DISAGREE: "Estimated, not unique",
                  rft.MIRROR: "Estimated, axis unresolved"}.get(status, "Not an estimate")
     if rm.quality_of(result).get("verdict") != rft.FIT_WITHIN and status in (rft.SUPPORTED, rft.MIRROR):
         treatment = "Diagnostic only"
     rows = []
     for name in result.parameter_names:
-        if name not in shown:
+        if name not in values:
             continue
         spread = f"±{math.expm1(sd[name]):.2%} statistical" if name in sd and status in (rft.SUPPORTED, rft.MIRROR) else "—"
-        if name in result.active_bounds:
+        if number == 1 and name in result.active_bounds:
             spread = "at the search limit"
-        rows.append(({"E": "E1 = E2", "E1": "E1 (along length)", "E2": "E2 (along width)"}.get(name, name), modulus(shown[name]),
+        rows.append(({"E": "E1 = E2", "E1": "E1 (along length)", "E2": "E2 (along width)"}.get(name, name), modulus(values[name]),
                      treatment, spread))
-    plate = block["plate"]
-    rows.append(("ν12", f"{plate['nu12']:g}", FIXED, "entered value, not estimated"))
+    categories = tuple(block["plate"].get("categories") or ())
+    stated = {rre.MEASURED: "measured value", rre.DECLARED: "research assumption"}.get(categories[4] if len(categories) > 4 else "",
+                                                                                       "entered value")
+    rows.append(("ν12", f"{block['plate']['nu12']:g}", FIXED, stated + ", not estimated"))
     return tuple(rows)
 
 
-def _fixed_stiffness(block) -> tuple:
-    stiffness = block["stiffness"]
-    names = (("D11 (length)", "D11"), ("D22 (width)", "D22"), ("D66 (twist)", "D66"), ("D12 (coupling)", "D12"))
-    several = (stiffness.get("alternatives") or ())[:4]
-    if several:
-        heads = ("N·m", *(f"Solution {k}" for k in range(1, len(several) + 1)))
-        rows = tuple((caption, *(f"{a[key]:.4g}" for a in several)) for caption, key in names)
-    elif stiffness.get("values"):
-        heads, rows = ("Stiffness", "N·m"), tuple((caption, f"{stiffness['values'][key]:.4g}") for caption, key in names)
-    else:
-        return ()
-    return (Table(heads, rows, note="Follows from the frequencies, mass and plan size; independent of the thickness. "
-                                    "D12 = ν12 · D22 rests on the fixed ν12."),)
-
-
 def fixed_view(result: rft.TuningResult, block: dict, stability: Optional[dict] = None, uncertainty: Optional[dict] = None,
-               saved: bool = False, review: Optional[dict] = None) -> View:
+               saved: bool = False, review: Optional[dict] = None, comparison: Optional[dict] = None,
+               ranges: Optional[dict] = None, chosen: Optional[int] = None) -> View:
     """The view of an E1 / E2 / G12 (or E, G12) result with a fixed nu12."""
     within = sum((m.get("fit_rms_ln") or 0.0) <= rft.MISFIT_RMS for m in block["minima"])
     text, tone, reasons = _fixed_headline(result, block, within)
-    solutions, title = _fixed_solutions(result, block)
-    rows = _rows(result.rows, "ritz_after_hz")
-    known = {r.record for r in rows}  # an ignored record has no row of its own in the service's table
-    rows = tuple(sorted(rows + tuple(Row(int(o["record"]), USE[rft.EXCLUDED], float(o["hz"]), None, None)
-                                     for o in result.request.get("observations", ()) if o["record"] not in known),
-                        key=lambda r: r.record))
-    unc = [Table(("Thickness, mass or density changed", "Moduli multiplied by"), rm.assumption_rows(result),
-                 "Effect of the fixed inputs (exact)")]
+    first = _rows(result.rows, "ritz_after_hz")
+    known = {r.record for r in first}  # an ignored record has no row of its own in the service's table
+    first = tuple(sorted(first + tuple(Row(int(o["record"]), USE[rft.EXCLUDED], float(o["hz"]), None, None)
+                                       for o in result.request.get("observations", ()) if o["record"] not in known),
+                         key=lambda r: r.record))
+    tied, nu, thickness = "E" in result.parameter_names, block["plate"]["nu12"], float(block["plate"]["thickness_mm"])
+    solutions = []
+    for m in block["minima"] or ({"minimum": 1, **(result.fitted or {}), "fit_rms_ln": result.rms_fit_after,
+                                  "holdout_rms_ln": result.rms_holdout_after},):
+        number = int(m["minimum"])
+        values = {"E": m.get("E1"), "G12": m.get("G12")} if tied else {n: m.get(n) for n in ("E1", "E2", "G12")}
+        values = {n: float(v) for n, v in values.items() if v is not None}
+        item = _compared(comparison, number)
+        bending = _bending({**values, "nu12": nu}, thickness) if result.status in spe.SHOWN_STATUSES and len(values) > 1 else {}
+        solutions.append(Solution(number, values, _fixed_parameters(result, block, number, values),
+                                  result.rms_fit_after if number == 1 else m.get("fit_rms_ln"),
+                                  result.rms_holdout_after if number == 1 else m.get("holdout_rms_ln"),
+                                  first if number == 1 else _compared_rows(item) if item else (),
+                                  _stiffness_table(bending) if bending else None, bending))
+    solutions = tuple(solutions)
+    current = _shown(solutions, chosen)
+    statistics = []
     if uncertainty:
-        unc += [Table(rm.UNCERTAINTY_INPUT_HEADERS, rm.uncertainty_input_rows(uncertainty), "Inputs and stated ranges"),
-                Table(rm.SENSITIVITY_HEADERS, rm.uncertainty_sensitivity_rows(uncertainty), "Sensitivity to the inputs"),
-                Table(rm.RANGE_HEADERS, rm.uncertainty_range_rows(uncertainty), "Change over the stated ranges")]
+        statistics += [Table(rm.UNCERTAINTY_INPUT_HEADERS, rm.uncertainty_input_rows(uncertainty), "Inputs and stated ranges"),
+                       Table(rm.SENSITIVITY_HEADERS, rm.uncertainty_sensitivity_rows(uncertainty), "Sensitivity to the inputs"),
+                       Table(rm.RANGE_HEADERS, rm.uncertainty_range_rows(uncertainty), "Change over the stated ranges")]
     if stability:
-        unc += [Table(("Question", "Verdict", "Basis"), rm.assessment_rows(stability), "Leave-one-out stability"),
-                Table(rm.stability_headers(stability), rm.stability_rows(stability), "Each estimation record left out once")]
-    search = _search_tables(result)
-    if len(block["minima"]) > 1:
-        search.append(Table(rm.competing_headers(block), rm.competing_rows(block), "All solutions"))
-    fold = [Section("stiffness", "Bending stiffness", _fixed_stiffness(block)),
-            Section("frequencies", "Frequencies and errors", (frequency_table(rows),)),
-            Section("shapes", "Mode shapes"),
-            Section("uncertainty", "Uncertainty and sensitivity", tuple(t for t in unc if t.rows),
-                    note=rm.uncertainty_text(uncertainty) if uncertainty else ""),
-            Section("search", "Search and identifiability", tuple(search)),
-            Section("details", "Statements, assumptions and all diagnostics", tuple(t for t in (
-                Table(("Statement", "Verdict", "Basis"), rm.statement_rows(block), "What is and is not established"),
-                Table(("Item", "Value"), rm.fit_quality_rows(result), "Fit quality"),
-                Table(rm.identity_headers(block), rm.identity_rows(block), "Mode identity of each record"),
-                Table(rm.QUANTITY_HEADERS, rm.quantity_rows(result), "Where every quantity comes from"),
-                Table(("Check", "Value"), rm.first_mode_rows(result), "Influence of the lowest record"),
-                Table(("Record", *result.parameter_names), rm.sensitivity_rows(result), "Sensitivity of each frequency"),
-                Table(("Item", "Value"), rm.diagnostic_rows(result), "Numerical record")) if t.rows),
-                note=rm.presentation_text(block))]
+        statistics += [Table(("Question", "Verdict", "Basis"), rm.assessment_rows(stability), "Leave-one-out stability"),
+                       Table(rm.stability_headers(stability), rm.stability_rows(stability), "Each estimation record left out once")]
+    advanced = _search_tables(result) + [
+        Table(("Statement", "Verdict", "Basis"), rm.statement_rows(block), "What is and is not established"),
+        Table(("Item", "Value"), rm.fit_quality_rows(result), "Fit quality"),
+        Table(rm.identity_headers(block), rm.identity_rows(block), "Mode identity of each record"),
+        Table(rm.QUANTITY_HEADERS, rm.quantity_rows(result), "Where every quantity comes from"),
+        Table(("Check", "Value"), rm.first_mode_rows(result), "Influence of the lowest record"),
+        Table(("Item", "Value"), rm.diagnostic_rows(result), "Numerical record")]
     request = result.request
-    form = "E1 = E2 and G12" if "E" in result.parameter_names else "E1, E2 and G12"
+    form = "E1 = E2 and G12" if tied else "E1, E2 and G12"
     stated = [f"{n} start {v:g} MPa" for n, v in (request.get("initial") or {}).items()]
     stated += [f"{n} range {low:g} to {high:g} MPa" for n, (low, high) in (request.get("bounds") or {}).items()]
-    calculation = (f"Estimated {form} with ν12 = {block['plate']['nu12']:g} fixed; basis degree {request['ritz_degree']}, search "
+    calculation = (f"Estimated {form} with ν12 = {nu:g} fixed; basis degree {request['ritz_degree']}, search "
                    f"factor {request['search_factor']:g}" + ("; " + ", ".join(stated) if stated else "") + ".")
-    return View("fixed", text, tone, tuple(reasons), _fixed_parameters(result, block), result.rms_fit_after,
-                result.rms_holdout_after, rows, solutions, title, tuple(fold), calculation, saved, review)
+    view = View("fixed", text, tone, tuple(reasons), solutions, current, (), calculation, saved, review, comparison)
+    return _with_sections(view, block["plate"], ranges or {}, (), statistics,
+                          rm.uncertainty_text(uncertainty) if uncertainty else "", advanced, rm.presentation_text(block), result)
+
+
+def _with_sections(view: View, plate: dict, ranges: dict, stiffness: tuple, statistics, statistics_note: str, advanced,
+                   advanced_note: str, result=None, picture=None) -> View:
+    """The parts of the page below the main one, all closed at first. ``stiffness``: tables that stand in the place of the
+    plain one."""
+    current = view.current
+    several = len(view.solutions) > 1
+    sections = [
+        Section("stiffness", "Bending stiffness", stiffness or ((current.stiffness,) if current.stiffness else ())),
+        Section("frequencies", "Frequency table", (frequency_table(current.rows),) if current.rows else (),
+                note="" if current.rows else NOT_COMPARED),
+        sensitivity_section(current, view.comparison, result),
+        effects_section(view.primary if current in view.primary else (*view.primary, current), plate, ranges),
+        Section("uncertainty", "Statistics and repeated fits", tuple(t for t in statistics if t.rows), note=statistics_note),
+        Section("advanced", "Advanced diagnostics", ((solutions_table(view.solutions),) if several else ())
+                + tuple(t for t in advanced if t.rows), note=advanced_note, picture=picture)]
+    return replace(view, sections=tuple(s for s in sections if s is not None and (
+        s.tables or s.note or s.key == "advanced" or (s.key == "uncertainty" and view.kind == "fixed"))))
 
 
 # ------------------------------------------------------------------------------------------------- E1 = E2, G12 and nu12
 
-def profile_view(block: dict, saved: bool = False) -> View:
+def _residual_rows(block: dict, minimum: dict, first: tuple) -> tuple:
+    """The rows of another minimum of a profile, from its saved residuals ln(model / measured)."""
+    ranks = {int(k): v for k, v in minimum["rank_now"].items()}
+    residual = {int(k): v for k, v in minimum["residual"].items()}
+    return tuple(Row(r.record, r.use, r.hz, None if r.record not in residual else r.hz * math.exp(residual[r.record]),
+                     ranks.get(r.record)) for r in first)
+
+
+def profile_view(block: dict, saved: bool = False, comparison: Optional[dict] = None, ranges: Optional[dict] = None,
+                 chosen: Optional[int] = None, review: Optional[dict] = None) -> View:
     """The view of an estimated-nu12 result."""
     quality, resolved = block["fit_quality"], block["nu_resolution"]
     released = block["presentation"]["kind"] == "CONDITIONAL_RESEARCH_ESTIMATE"
@@ -340,46 +474,45 @@ def profile_view(block: dict, saved: bool = False) -> View:
             spread = " or ".join(_span(e[0], e[-1]) if unit else f"{e[0]:.3f} to {e[-1]:.3f}" for e in ends) + AT_LEVEL
         parameters.append((caption, "—" if shown == "NOT RESOLVED" else shown, NOT_RESOLVED if shown == "NOT RESOLVED" else
                            ESTIMATED if released else "Diagnostic only", spread))
-    minima, solutions = block["minima"], None
-    if len(minima) > 1:
-        shown = minima[:4]
-        rows = [("E1 = E2", *(modulus(m["E"]) for m in shown)), ("G12", *(modulus(m["G12"]) for m in shown)),
-                ("ν12", *(f"{m['nu']:.3f}" for m in shown)),
-                ("Estimation error (RMS)", *(percent(m["fit_rms_ln"]) for m in shown)),
-                ("Prediction error (RMS)", *(percent(m.get("holdout_rms_ln")) for m in shown)),
-                (f"Within the {rft.MISFIT_RMS:.0%} level", *("yes" if m["fit_rms_ln"] <= rft.MISFIT_RMS else "no" for m in shown))]
-        solutions = Table(("", *(f"Solution {k}" + (" (lowest error)" if k == 1 else "") for k in range(1, len(shown) + 1))),
-                          tuple(rows), note="The chart shows solution 1. None is chosen by a lower error alone.")
-    rows = _rows(block["rows"], "model_hz")
-    sections = (
-        Section("stiffness", "Bending stiffness", (Table(("Stiffness", "N·m", "Status", "Range not told apart"),
-                                                         tuple((r[0], r[1], _plain(r[2]), r[3]) for r in quantities[:4])),)),
-        Section("frequencies", "Frequencies and errors", (frequency_table(rows),)),
-        Section("shapes", "Mode shapes"),
-        Section("uncertainty", "Uncertainty and sensitivity", (
-            Table(rm.NU_INTERVAL_HEADERS, rm.nu_interval_rows(block), "Statistical intervals of ν12"),
-            Table(rm.NU_SENSITIVITY_HEADERS, rm.nu_sensitivity_rows(block), "Sensitivity to the entered plate"),
-            Table(rm.NU_INFLUENCE_HEADERS, rm.nu_influence_rows(block), "Influence of each estimation record"))),
-        Section("search", "Search and identifiability", tuple(t for t in (
-            Table(rm.NU_MINIMA_HEADERS, rm.nu_minima_rows(block), "All solutions"),
-            Table(rm.NU_REJECTED_HEADERS, rm.nu_rejected_rows(block), "Rejected candidates"),
-            Table(rm.NU_TRACKING_HEADERS, rm.nu_tracking_rows(block), "Following the modes over the search range")) if t.rows),
-            note=rm.nu_counts_text(block), picture=lambda w, h, s: rm.nu_profile_plot(block, w, h, s)),
-        Section("details", "Statements, assumptions and all diagnostics", (
-            Table(rm.NU_STATEMENT_HEADERS, rm.nu_statement_rows(block), "What is and is not established"),
-            Table(rm.NU_KIND_HEADERS, rm.nu_kind_rows(block), "What every value is"),
-            Table(rm.NU_POLICY_HEADERS, rm.nu_policy_rows(block), "Numerical policies")), note=rm.nu_presentation_text(block)))
+    first, thickness = _rows(block["rows"], "model_hz"), float(block["plate"]["thickness_mm"])
+    several, solutions = len(block["minima"]) > 1, []
+    for number, m in enumerate(block["minima"] or [block["best"]], start=1):
+        values = {"E": float(m["E"]), "G12": float(m["G12"]), "nu12": float(m["nu"])}
+        own = tuple((caption, modulus(values[key]) if key != "nu12" else f"{values[key]:.3f}", "Estimated, not unique",
+                     parameters[k][3] if number == 1 else "—")
+                    for k, (key, caption) in enumerate((("E", "E1 = E2"), ("G12", "G12"), ("nu12", "ν12"))))
+        solutions.append(Solution(number, values, own if several and not released else tuple(parameters),
+                                  quality.get("fit_rms_ln") if number == 1 else m["fit_rms_ln"],
+                                  quality.get("holdout_rms_ln") if number == 1 else m.get("holdout_rms_ln"),
+                                  first if number == 1 else _residual_rows(block, m, first), None,
+                                  _bending(values, thickness)))
+    solutions = tuple(replace(s, stiffness=_stiffness_table(s.bending)) for s in solutions)
+    current = _shown(solutions, chosen)
+    stiffness = (Table(("Stiffness", "N·m", "Status", "Range not told apart"),
+                       tuple((r[0], r[1], _plain(r[2]), r[3]) for r in quantities[:4])),) if current.number == 1 else ()
+    statistics = (Table(rm.NU_INTERVAL_HEADERS, rm.nu_interval_rows(block), "Statistical intervals of ν12"),
+                  Table(rm.NU_SENSITIVITY_HEADERS, rm.nu_sensitivity_rows(block), "Sensitivity to the entered plate"),
+                  Table(rm.NU_INFLUENCE_HEADERS, rm.nu_influence_rows(block), "Influence of each estimation record"))
+    advanced = (Table(rm.NU_MINIMA_HEADERS, rm.nu_minima_rows(block), "All solutions, numerical record"),
+                Table(rm.NU_REJECTED_HEADERS, rm.nu_rejected_rows(block), "Rejected candidates"),
+                Table(rm.NU_TRACKING_HEADERS, rm.nu_tracking_rows(block), "Following the modes over the search range"),
+                Table(rm.NU_STATEMENT_HEADERS, rm.nu_statement_rows(block), "What is and is not established"),
+                Table(rm.NU_KIND_HEADERS, rm.nu_kind_rows(block), "What every value is"),
+                Table(rm.NU_POLICY_HEADERS, rm.nu_policy_rows(block), "Numerical policies"))
     request = block["request"]
     calculation = (f"Estimated E1 = E2, G12 and ν12; ν12 searched from {onp.NU_LOW:g} to {onp.NU_HIGH:g}, G12 / E from "
                    f"{onp.RATIO_LOW:g} to {onp.RATIO_HIGH:g}; basis degree {request['degree']}; ranks named at ν12 "
                    f"{request['reference_nu']:g}, G12 / E {request['reference_ratio']:g} (reference only).")
-    return View("profile", text, tone, tuple(reasons), tuple(parameters), quality.get("fit_rms_ln"),
-                quality.get("holdout_rms_ln"), rows, solutions, "Local solutions", sections, calculation, saved)
+    view = View("profile", text, tone, tuple(reasons), solutions, current, (), calculation, saved, review, comparison)
+    return _with_sections(view, block["plate"], ranges or {}, stiffness, statistics, "", advanced,
+                          rm.nu_counts_text(block) + "\n" + rm.nu_presentation_text(block),
+                          picture=lambda w, h, s: rm.nu_profile_plot(block, w, h, s))
 
 
 # ------------------------------------------------------------------------------------------------- isotropic
 
-def isotropic_view(block: dict, saved: bool = False, review: Optional[dict] = None) -> View:
+def isotropic_view(block: dict, saved: bool = False, review: Optional[dict] = None, comparison: Optional[dict] = None,
+                   ranges: Optional[dict] = None, chosen: Optional[int] = None) -> View:
     """The view of an isotropic estimation, with nu estimated or held."""
     quality, resolved = block["fit_quality"], block["nu_resolution"]
     reasons = _quality_reasons(quality)
@@ -393,7 +526,7 @@ def isotropic_view(block: dict, saved: bool = False, review: Optional[dict] = No
     elif quality.get("holdout_verdict") == rft.HOLDOUT_DISAGREES:
         text, tone = "Diagnostic only: the reserved frequencies are not predicted", WARN
     elif block["presentation"]["verdict"] == sip.CONDITIONAL_ESTIMATE:
-        text, tone = "One conditional estimate, checked against mode shapes", PLAIN
+        text, tone = "One conditional estimate, compared with mode shapes", PLAIN
     elif block.get("shapes") is None:
         text, tone = UNVERIFIED, WARN
     else:
@@ -418,38 +551,39 @@ def isotropic_view(block: dict, saved: bool = False, review: Optional[dict] = No
                      ESTIMATED if status.startswith(rre.ESTIMATE) else NOT_RESOLVED)
         parameters.append((caption, value, treatment, {"G": "from E and ν", "Density": "from mass and size"}.get(
             caption, "entered value, not estimated" if treatment == FIXED else _iso_range(block, caption, held))))
-    rows = _rows(block["rows"], "model_hz")
-    minima, solutions = block["minima"], None
-    if len(minima) > 1:
-        shown = minima[:4]
-        solutions = Table(("", *(f"Solution {k}" + (" (lowest error)" if k == 1 else "") for k in range(1, len(shown) + 1))), (
-            ("E", *(modulus(m["E"]) for m in shown)), ("ν", *(f"{m['nu']:.3f}" for m in shown)),
-            ("Estimation error (RMS)", *(percent(m["fit_rms_ln"]) for m in shown)),
-            ("Prediction error (RMS)", *(percent(m.get("holdout_rms_ln")) for m in shown))),
-            note="The chart shows solution 1. None is chosen by a lower error alone.")
-    stiffness = [(r[0], r[1], _plain(r[2]), r[3]) for r in rm.isotropic_quantity_rows(block) if r[0].startswith("D (")]
-    details = [Table(("Statement", "Verdict", "Basis"), tuple(tuple(r) for r in block["statements"]), "What is and is not established")]
-    if block.get("shapes"):
-        details.append(Table(rm.MAC_CHANGE_HEADERS, rm.mac_change_rows(block["shapes"]), "MAC at the reference and the estimate"))
-    search = [Table(rm.ISO_MINIMA_HEADERS, rm.isotropic_minima_rows(block), "All solutions")]
+    first, thickness = _rows(block["rows"], "model_hz"), float(block["plate"]["thickness_mm"])
+    several, solutions = len(block["minima"]) > 1, []
+    for number, m in enumerate(block["minima"], start=1):
+        values = {"E": float(m["E"]), "nu": float(m["nu"])}
+        own = (("E", modulus(m["E"]), "Estimated, not unique", _iso_range(block, "E", held) if number == 1 else "—"),
+               ("ν", f"{m['nu']:.3f}", "Estimated, not unique", _iso_range(block, "ν", held) if number == 1 else "—"),
+               ("G", modulus(m["G"]), CALCULATED, "from E and ν"))
+        bending = _bending(values, thickness)
+        solutions.append(Solution(number, values, own if several and unresolved else tuple(parameters),
+                                  quality.get("fit_rms_ln") if number == 1 else m["fit_rms_ln"],
+                                  quality.get("holdout_rms_ln") if number == 1 else m.get("holdout_rms_ln"),
+                                  first if number == 1 else _residual_rows(block, m, first), _stiffness_table(bending), bending))
+    solutions = tuple(solutions)
+    current = _shown(solutions, chosen)
+    stiffness = (Table(("Stiffness", "Value", "Status", "Note"), tuple(
+        (r[0], r[1], _plain(r[2]), r[3]) for r in rm.isotropic_quantity_rows(block) if r[0].startswith("D ("))),
+        ) if current.number == 1 else ()
+    statistics = (Table(rm.ISO_SENSITIVITY_HEADERS, rm.isotropic_sensitivity_rows(block), "Sensitivity to the entered plate"),)
+    advanced = [Table(rm.ISO_MINIMA_HEADERS, rm.isotropic_minima_rows(block), "All solutions, numerical record")]
     if not held:
-        search.append(Table(rm.ISO_PROFILE_HEADERS, rm.isotropic_profile_rows(block), "Error over ν"))
-    sections = (
-        Section("stiffness", "Bending stiffness", (Table(("Stiffness", "Value", "Status", "Note"), tuple(stiffness)),)),
-        Section("frequencies", "Frequencies and errors", (frequency_table(rows),)),
-        Section("shapes", "Mode shapes"),
-        Section("uncertainty", "Uncertainty and sensitivity", (
-            Table(rm.ISO_SENSITIVITY_HEADERS, rm.isotropic_sensitivity_rows(block), "Sensitivity to the entered plate"),),
-            note=rm.isotropic_notes_text(block)),
-        Section("search", "Search and identifiability", tuple(search),
-                picture=None if held else (lambda w, h, s: rm.isotropic_profile_plot(block, w, h, s))),
-        Section("details", "Statements, assumptions and all diagnostics", tuple(details), note=rm.isotropic_presentation_text(block)))
+        advanced.append(Table(rm.ISO_PROFILE_HEADERS, rm.isotropic_profile_rows(block), "Error over ν"))
+    advanced.append(Table(("Statement", "Verdict", "Basis"), tuple(tuple(r) for r in block["statements"]),
+                          "What is and is not established"))
+    if block.get("shapes"):
+        advanced.append(Table(rm.MAC_CHANGE_HEADERS, rm.mac_change_rows(block["shapes"]), "MAC at the reference and the estimate"))
     calculation = ((f"Estimated E with ν = {block['best']['nu']:g} fixed" if held else
                     f"Estimated E and ν; ν searched from {block['nu_range'][0]:g} to {block['nu_range'][1]:g}, ranks named at "
                     f"ν {block['reference_nu']:g} (reference only)") + f"; basis degree {block['degree']}.")
-    return View("isotropic", text, tone, tuple(reasons), tuple(parameters), quality.get("fit_rms_ln"),
-                quality.get("holdout_rms_ln"), rows, solutions, "Competing solutions", sections, calculation, saved,
-                review or (block.get("shapes") or {}).get("review"))
+    view = View("isotropic", text, tone, tuple(reasons), solutions, current, (), calculation, saved,
+                review or (block.get("shapes") or {}).get("review"), comparison)
+    return _with_sections(view, block["plate"], ranges or {}, stiffness, statistics, rm.isotropic_notes_text(block), advanced,
+                          rm.isotropic_presentation_text(block),
+                          picture=None if held else (lambda w, h, s: rm.isotropic_profile_plot(block, w, h, s)))
 
 
 def _iso_range(block: dict, caption: str, held: bool) -> str:
@@ -463,16 +597,18 @@ def _iso_range(block: dict, caption: str, held: bool) -> str:
     return " or ".join(texts) + AT_LEVEL if texts else "—"
 
 
-def view_of(engine) -> Optional[View]:
-    """The view of the result ``engine`` (the existing page) holds for its sample type now; None when there is none."""
+def view_of(engine, ranges: Optional[dict] = None, chosen: Optional[int] = None) -> Optional[View]:
+    """The view of the result ``engine`` (the existing page) holds for its sample type now; None when there is none.
+    ``ranges``: the stated ranges of mass and thickness; ``chosen``: the number of the solution to display."""
+    more = {"comparison": engine.comparison(), "ranges": ranges, "chosen": chosen}
     if engine.workflow == rm.WORKFLOW_ISOTROPIC:
         return (None if engine.iso_block is None else
-                isotropic_view(engine.iso_block, engine.iso_saved_path is not None, engine.review))
+                isotropic_view(engine.iso_block, engine.iso_saved_path is not None, engine.review, **more))
     if engine.workflow != rm.WORKFLOW_ORTHOTROPIC:
         return None
     if engine.nu_block is not None:
-        return profile_view(engine.nu_block, engine.nu_saved_path is not None)
+        return profile_view(engine.nu_block, engine.nu_saved_path is not None, **more)
     if engine.result is None or engine.block is None or not rm.is_standalone(engine.block):
         return None
     return fixed_view(engine.result, engine.block, engine.stability, engine.uncertainty, engine.saved_path is not None,
-                      engine.review or engine.block.get("shape_review"))
+                      engine.review or engine.block.get("shape_review"), **more)

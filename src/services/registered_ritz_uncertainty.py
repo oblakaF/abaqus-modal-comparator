@@ -357,6 +357,17 @@ def exact_rows(nominal: Mapping[str, float]) -> list:
             row("thickness", DENSITY_HELD, 1.0, -2.0)]
 
 
+def input_effect(name: str, nominal: float, changed: float) -> dict:
+    """GUI-PREVIEW-R2: {"moduli": factor, "stiffness": factor} of ONE solution when the mass or the thickness (mass held) is
+    ``changed`` instead of ``nominal``: the exact exponents of ``exact_rows``, for any of the competing solutions, since they
+    hold for every homogeneous plate with these frequencies. A change of one input, not a statistical interval."""
+    row = next(r for r in exact_rows({}) if r["input"] == name and r["assumption"] != DENSITY_HELD)
+    ratio = float(changed) / float(nominal)
+    if not (math.isfinite(ratio) and ratio > 0.0):
+        raise rre.EstimationRefused(rre.INVALID_INPUT, f"The {name} must be a positive number.")
+    return {"moduli": ratio ** row["exponents"]["E_x"], "stiffness": ratio ** row["exponents"]["D11"]}
+
+
 def nu12_step(nu12: float, *moduli) -> float:
     """The absolute step for nu12: NU12_STEP, or half the distance to the nearest end of the admissible range
     |nu12| < sqrt(E1 / E2) of every given (E1, E2) when that is less. Zero or negative: there is no room."""

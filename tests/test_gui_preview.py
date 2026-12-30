@@ -1,10 +1,11 @@
-"""GUI-PREVIEW-R1: the experimental interface shows and drives the existing estimation page; it decides nothing itself.
+"""GUI-PREVIEW-R1, -R2: the experimental interface shows and drives the existing estimation page; it decides nothing itself.
 
 Offscreen, synthetic frequencies of the plate model at known moduli, no Abaqus."""
 
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -18,7 +19,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "tests"))
 
+from services import registered_ritz_estimation as rre  # noqa: E402
 from services import research_frequency_tuning as rft  # noqa: E402
+from services import standalone_plate_estimation as spe  # noqa: E402
 
 try:
     from PySide6.QtWidgets import QApplication
@@ -28,6 +31,37 @@ except ImportError:  # the core installation has no Qt
 FREE_PLATE = {"length": "300", "width": "298", "thickness": "2", "mass": "260", "nu12": "0.3"}
 FREE_TRUE = (60000.0, 20000.0, 4000.0)
 ISO_PLATE = {"length": "300", "width": "200", "thickness": "2", "mass": "324", "nu12": "0.33"}
+SQUARE_PLATE = {"length": "300", "width": "300", "thickness": "2", "mass": "262", "nu12": "0.1"}
+SQUARE_TRUE = (52000.0, 38000.0, 4200.0)  # with E1 and E2 exchanged the frequencies fit within the diagnostic level too
+SCAN_ANGLE = 38.0  # degrees
+
+
+def scanned_file(path: Path, tilt: float = 0.0) -> Path:
+    """The square plate with its shapes and the measurement grid as a scanner writes it: in metres, turned, off-centre."""
+    import numpy as np
+    import pyuff
+    from test_plate_direct_shape_review import grid, ritz_at
+
+    plate = rre.Plate(300.0, 300.0, 2.0, 262.0, 0.1, (rre.MEASURED,) * 4 + (rre.DECLARED,), "synthetic", reference=SQUARE_TRUE)
+    ids, xy = grid(plate, 9, 9)
+    hz, shapes = ritz_at(plate, xy, SQUARE_TRUE)
+    a, nodes, zero = math.radians(SCAN_ANGLE), np.array(ids), np.zeros(len(ids), int)
+    scan = np.array([0.021, -0.172]) + (xy[:, :1] * [math.cos(a), math.sin(a)] + xy[:, 1:] * [-math.sin(a), math.cos(a)]) / 1000.0
+    unv = pyuff.UFF(str(path))
+    unv.write_sets(pyuff.prepare_164(units_code=9, units_description="USER_DEFINED", temp_mode=1, length=1.0, force=1.0, temp=1.0,
+                                     temp_offset=273.15), "add")
+    unv.write_sets(pyuff.prepare_15(node_nums=nodes, def_cs=zero, disp_cs=zero, color=zero + 1, x=scan[:, 0], y=scan[:, 1],
+                                    z=-1.0 + tilt * scan[:, 0]), "add")
+    none = np.zeros(len(ids), complex)
+    for k, f in enumerate(hz):
+        pole = 2 * math.pi * f * complex(-0.003, 1.0)
+        unv.write_sets(pyuff.prepare_55(
+            id1="PolyMAX", id2="synthetic", id3="x", id4="x", id5="x", model_type=1, analysis_type=3, data_ch=2, spec_data_type=11,
+            data_type=5, n_data_per_node=3, load_case=1, mode_n=k + 1, eig=pole, modal_a=1 + 0j, modal_b=1 + 0j, node_nums=nodes,
+            r1=none, r2=none, r3=shapes[:, k] / np.abs(shapes[:, k]).max() * np.exp(1j * (0.2 + 0.4 * k)), return_full_dict=True), "add")
+    text = path.read_text()  # curve-fitted data of the third displacement component only
+    path.write_text(text.replace("        11         5         6", "        11         5         3"))
+    return path
 
 
 class Launchers(unittest.TestCase):
@@ -62,6 +96,7 @@ class Preview(unittest.TestCase):
 
         cls.free = write_modal_file(cls.folder / "ortho.unv", spectrum(FREE_PLATE, FREE_TRUE))
         cls.tied = write_modal_file(cls.folder / "tied.unv", spectrum(ISO_PLATE, (45000.0, 45000.0, 6000.0)))
+        cls.square = scanned_file(cls.folder / "square.unv")
         cls.iso = write_modal_file(cls.folder / "iso.unv", spectrum(ISO_PLATE, (70000.0, 70000.0, 70000.0 / 2.66)))
 
     def setUp(self):
@@ -100,20 +135,19 @@ class Preview(unittest.TestCase):
             self.setup.fields[key].setText(text)
         self.setup.numbers["degree"][1].setText("10")
         self.setup.origin.choose("specimen")
+        self.setup.nu_kind.choose(rre.DECLARED)
         if path is not None:
             self.assertTrue(self.session.load(str(path)))
             self.wait()
         self.go()
 
     def calculate(self):
-        self.window.show_page("Frequencies")
-        self.go()
-        if not self.session.confirmed():
-            self.records.confirm.click()
-        self.go()
-        self.assertTrue(self.window.calculate.isEnabled(), self.window.state.text())
+        self.assertEqual(self.session.missing(), [])
         self.window.calculate.click()
         self.assertEqual(self.session.busy(), self.answer)
+
+    def needed(self) -> list:
+        return [text for _page, text, _key in self.session.missing()]
 
     def treatments(self) -> dict:
         return {cells[0].text(): (cells[1].text(), cells[2].text()) for cells in self.setup.treatment if cells[0].text()}
@@ -122,15 +156,36 @@ class Preview(unittest.TestCase):
         self.assertIn("Preview", self.window.windowTitle())
         self.assertEqual(self.window.tag.text(), "PREVIEW")
         self.assertTrue(self.window.calculate.isVisible() and self.window.cancel.isVisible())
-        self.assertFalse(self.window.calculate.isEnabled())
-        self.assertIn("load the modal file", self.window.state.text())
-        self.assertIn("ν12", self.window.state.text())
+        self.assertTrue(self.window.calculate.isEnabled())  # it leads to what is missing
+        self.assertEqual(self.window.state.text(), "Still needed:")
+        self.assertEqual(self.window.links[0].text(), "load the modal file")
+        self.assertIn("enter ν12", self.needed())
+        self.window.show_page("Results")
+        self.window.calculate.click()
+        self.assertEqual((self.window.page(), self.session.busy(), self.asked), ("Setup", False, []))
         self.assertTrue(all(self.setup.fields[k].isVisible() for k in FREE_PLATE))
         self.fill(FREE_PLATE)
-        self.assertEqual(self.window.state.text(), "To do: load the modal file.")
+        self.assertEqual(self.needed(), ["load the modal file"])
         self.fill({}, self.free)
         self.assertEqual(self.setup.fields["length"].text(), "300")
-        self.assertEqual(self.window.state.text(), "To do: confirm the mode assignment.")
+        self.assertEqual(self.needed(), [])
+        self.assertIn("for your confirmation", self.window.state.text())
+
+    def test_a_fixed_poisson_ratio_must_be_stated_as_measured_or_assumed(self):
+        from new_gui_preview import session as ss
+
+        self.fill(FREE_PLATE, self.free)
+        self.setup.nu_kind.choose("")
+        self.go()
+        self.assertEqual(self.needed(), ["state what ν12 is: measured or assumed"])
+        self.setup.fields["nu12"].setText("")
+        self.go()
+        self.assertEqual(self.needed(), ["enter ν12"])  # no value is put in its place
+        self.setup.type.buttons[ss.ISOTROPIC].click()  # E and ν estimated: the numerical reference is 0.3 and nothing is asked
+        self.go()
+        self.assertEqual(self.needed(), [])
+        self.assertFalse(self.setup.fields["nu12"].isVisible())
+        self.assertEqual(self.session.plate_texts()["nu12"], "0.3")
 
     def test_every_mode_says_what_is_estimated_and_what_an_entry_is_used_for(self):
         from new_gui_preview import session as ss
@@ -146,7 +201,7 @@ class Preview(unittest.TestCase):
         self.setup.options[ss.WITH_NU][1].chosen.emit(ss.WITH_NU)
         self.go()
         self.assertEqual(self.treatments()["ν12"], ("Estimated", "0.3 is not used in this mode"))
-        self.assertFalse(self.setup.fields["nu12"].isEnabled())
+        self.assertFalse(self.setup.fields["nu12"].isVisible())
         self.setup.type.buttons[ss.ISOTROPIC].click()
         self.go()
         self.assertEqual(self.treatments()["ν"][0], "Estimated")
@@ -168,7 +223,6 @@ class Preview(unittest.TestCase):
         self.records.uses[12].buttons[rft.EXCLUDED].click()
         self.go()
         self.assertFalse(self.records.confirm.isChecked())
-        self.assertFalse(self.window.calculate.isEnabled())
         self.records.ranks[2].setText("1")
         self.go()
         self.assertTrue(self.records.problem.isVisible())
@@ -178,10 +232,12 @@ class Preview(unittest.TestCase):
         self.fill(FREE_PLATE, self.free)
         self.setup.search["E1"][2].setText("30000")
         self.go()
-        self.assertIn("E1: enter both ends of the search range", self.window.state.text())
+        self.assertEqual(self.needed(), ["E1: enter both ends of the search range"])
+        self.window.calculate.click()
+        self.assertTrue(self.setup.search["E1"][2].isVisible())  # the folded settings are opened
         self.setup.search["E1"][2].setText("many")
         self.go()
-        self.assertIn("not a number", self.window.state.text())
+        self.assertIn("not a number", self.needed()[0])
 
     def test_an_orthotropic_plate_from_the_file_to_a_reopened_result(self):
         self.fill(FREE_PLATE, self.free)
@@ -202,14 +258,14 @@ class Preview(unittest.TestCase):
         self.assertEqual(view.tone, "warn")  # competing solutions and an unverified assignment are never shown as settled
         self.assertIn("Not unique", view.headline)
         self.assertIn("Not a validated or accepted material property", self.results.limitation.text())
-        self.assertGreaterEqual(self.results.solutions.columnCount(), 3)
+        self.assertGreater(len(view.solutions), len(view.primary))  # the others stay within reach
         self.assertEqual(self.results.metrics["Estimate"].text(), "0.00%")
         self.results.chart_kind.buttons["errors"].click()
         self.assertEqual(self.results.chart.kind, "errors")
         for fold in self.results.folds.values():
             fold.expand()
         self.go()
-        table = self.results.folds["search"].body.findChild(type(self.results.parameters), "previewTable_search_0").cells()
+        table = self.results.folds["advanced"].body.findChild(type(self.results.parameters), "previewTable_advanced_1").cells()
         self.assertIn("stated by you", table[0])
         saved = self.folder / "ortho.json"
         self.assertTrue(self.session.export(str(saved)))
@@ -234,9 +290,121 @@ class Preview(unittest.TestCase):
         self.wait()
         self.assertIsNone(self.results.view)
         self.assertTrue(self.window.calculate.isEnabled())
-        self.answer = False  # a declined confirmation starts nothing
+        self.records.confirm.setChecked(False)
+        self.session.confirm(False)
+        self.answer = False  # a declined confirmation starts nothing and confirms nothing
         self.window.calculate.click()
         self.assertFalse(self.session.busy())
+        self.assertFalse(self.session.confirmed())
+
+    def test_the_dialog_of_calculate_shows_the_assignment_and_leads_to_its_edit(self):
+        from new_gui_preview.window import CalculateDialog
+
+        self.fill(FREE_PLATE, self.free)
+        self.window.show_page("Frequencies")
+        self.go()
+        self.records.uses[12].buttons[rft.EXCLUDED].click()
+        self.go()
+        dialog = CalculateDialog(self.session, "the whole statement", self.window)
+        self.addCleanup(dialog.deleteLater)
+        rows = dialog.table.cells()
+        self.assertEqual((rows[0][2:], rows[11][2:]), (["Estimate", "1"], ["Ignore", "—"]))
+        dialog._edit()
+        self.assertTrue(dialog.edit)
+        self.assertEqual(dialog.result(), 0)
+
+    def place_points(self):
+        form = self.records.form
+        self.window.show_page("Frequencies")
+        self.records.shapes.expand()
+        self.go()
+        self.assertEqual(form.unit.currentData(), "1000")  # the file's own unit record; nothing else is proposed
+        self.assertIn("the angle of the length direction", self.session.points_missing())
+        form.numbers["angle"].setText(f"{SCAN_ANGLE:g}")
+        form.turn.choose("ccw")
+        form.corner.choose("centred")
+        form.basis.setText("photo of the setup")
+        self.go()
+        self.assertFalse(self.session.points_ready())  # a complete entry is not a confirmation
+        for check in form.confirm.values():
+            check.click()
+            self.go()
+        self.assertTrue(self.session.points_ready(), self.session.points_missing())
+
+    def test_competing_solutions_are_compared_by_their_shapes_and_reopened_without_a_calculation(self):
+        self.fill({**SQUARE_PLATE}, self.square)
+        for key, text in (("low_thickness", "1.95"), ("high_thickness", "2.05")):
+            self.setup.range_fields[key].setText(text)
+        self.go()
+        self.place_points()
+        self.calculate()
+        self.wait()
+        view = self.results.view
+        self.assertIn("2 solutions reproduce the frequencies", view.headline)
+        self.assertEqual([s.letter for s in view.primary], ["A", "B"])
+        self.assertEqual(list(self.results.switch.buttons), ["1", "2"])
+        shapes = {item["number"]: item["shapes"]["mac"] for item in view.comparison["solutions"]}
+        self.assertGreater(min(shapes[1][k][k] for k in range(12)), 0.99)
+        self.assertLess(shapes[2][3][3], 0.1)
+        shown = (view.parameters, view.rows, view.current.number)
+        self.results.shapes.record.choose(4)
+        self.results.switch.buttons["2"].click()
+        self.go()
+        other = self.results.view
+        self.assertNotEqual((other.parameters, other.rows, other.current.number), shown)
+        self.assertEqual(other.headline, view.headline)  # displaying a solution accepts nothing
+        self.assertEqual(self.results.shapes.record.currentData(), 4)
+        self.assertEqual(self.results.shapes.rank.currentData(), 4)  # the assigned mode, not the most alike
+        self.assertIn("most alike: mode", self.results.shapes.by_solution.cells()[3][3])
+        self.assertFalse(self.results.shapes.picture.grab().isNull())
+        effects = next(section for section in other.sections if section.key == "inputs")
+        self.assertIn("not statistical confidence intervals", effects.note)
+        # an uncertainty that was not stated is not made up: the effect of one percent stands in its place, named as that
+        self.assertEqual(effects.tables[0].headers[3:], ("Mass +1 %", "Thickness 1.95 to 2.05 mm"))
+        self.results.show_solution(3)  # one above the diagnostic level, only when it is asked for
+        self.go()
+        self.assertIn("above the 2% diagnostic level", self.results.switch_note.text())
+
+        saved = self.folder / "square.json"
+        self.assertTrue(self.session.export(str(saved)))
+        document = json.loads(saved.read_text(encoding="utf-8"))
+        placement = document[spe.COMPARISON_KEY]["solutions"][0]["shapes"]["mapping"]
+        self.assertIn("photo of the setup", json.dumps(placement))
+        self.assertIn("38 deg", json.dumps(placement))
+        earlier = self.folder / "square_r1.json"
+        document.pop(spe.COMPARISON_KEY)
+        earlier.write_text(json.dumps(document), encoding="utf-8")
+        self.records.form.numbers["angle"].setText("40")  # other positions: the shapes go, the frequency estimate stays
+        self.go()
+        self.assertIsNone(self.results.view.comparison["display"])
+        self.results.verticalScrollBar().setValue(300)
+        self.assertGreater(self.results.verticalScrollBar().value(), 0)
+        moved = self.square.with_name("moved.unv")
+        self.square.rename(moved)  # the source file is out of reach
+        self.addCleanup(lambda: moved.rename(self.square))
+        with mock.patch.object(rft.Surrogate, "solution", side_effect=AssertionError("recalculated")), \
+                mock.patch.object(rre, "_solve", side_effect=AssertionError("recalculated")):
+            self.assertTrue(self.window.open_result(str(saved)), self.window.state.text())
+            self.go()
+            again = self.results.view
+            self.assertEqual(self.results.verticalScrollBar().value(), 0)  # the conclusion of the opened result is in view
+            self.assertEqual((again.parameters, again.rows), shown[:2])
+            self.assertEqual({i["number"]: i["shapes"]["mac"] for i in again.comparison["solutions"]}, shapes)
+            self.assertFalse(self.results.shapes.picture.grab().isNull())
+            self.assertTrue(self.window.open_result(str(earlier)), self.window.state.text())
+            self.go()
+            self.assertIsNone(self.results.view.comparison)  # a result of the first preview opens as it was
+            self.assertEqual(self.results.view.parameters, shown[0])
+
+    def test_a_file_without_usable_point_positions_says_what_is_missing(self):
+        self.fill(SQUARE_PLATE, scanned_file(self.folder / "tilted.unv", tilt=0.2))
+        self.assertEqual(len(self.session.records), 12, self.window.state.text())
+        self.assertIsNone(self.session.geometry())
+        self.assertIn("do not lie in the x-y plane", self.session.geometry_problem())
+        self.window.show_page("Frequencies")
+        self.records.shapes.expand()
+        self.go()
+        self.assertIn(self.session.geometry_problem(), self.records.form.found.text())
 
     def test_an_isotropic_plate_with_nu_estimated_and_held(self):
         from new_gui_preview import session as ss
@@ -275,6 +443,13 @@ class Preview(unittest.TestCase):
         self.assertEqual(list(values), ["E1 = E2", "G12", "ν12"])
         self.assertEqual(self.results.view.kind, "profile")
         self.assertNotIn("Fixed", [row[2] for row in values.values()])
+        self.assertEqual(self.results.view.comparison["held"], [])
+        saved = self.folder / "nu.json"
+        self.assertTrue(self.session.export(str(saved)))
+        compared = self.results.view.comparison["solutions"]
+        self.assertTrue(self.window.open_result(str(saved)), self.window.state.text())
+        self.go()
+        self.assertEqual(self.results.view.comparison["solutions"], compared)
 
     def test_the_fe_and_beam_workflows_stay_within_reach(self):
         from new_gui import research_tuning_model as rm

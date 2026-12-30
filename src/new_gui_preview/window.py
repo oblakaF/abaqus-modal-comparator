@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import (QButtonGroup, QDialog, QFileDialog, QHBoxLayout, QMainWindow, QMenu, QMessageBox,
-                               QProgressBar, QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget)
+                               QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget)
 
 from new_gui import research_tuning_model as rm
 from new_gui.research_tuning_panel import ResearchTuningPanel
@@ -12,12 +12,68 @@ from new_gui.tuning_widgets import ConfirmDialog
 from new_gui_preview import PREVIEW_NAME, style
 from new_gui_preview import session as ss
 from new_gui_preview.pages import FrequenciesPage, ResultsPage, SetupPage
-from new_gui_preview.widgets import label, rename
+from new_gui_preview.widgets import Fold, PlainTable, label, rename
+from services import research_frequency_tuning as rft
 
 EXISTING = "FE model and beam"
 EXISTING_NOTE = ("These workflows still use the existing presentation. Registered comparisons from Analyze are in the full existing "
                  "program.")
 OPEN_FILTER = "Saved estimation results (*.json)"
+
+
+class CalculateDialog(QDialog):
+    """What is about to be calculated: the mode assignment the user confirms, and the full statement of the page behind it."""
+
+    def __init__(self, session, text: str, parent=None):
+        super().__init__(parent)
+        self.setObjectName("previewCalculateDialog")
+        self.setWindowTitle("Confirm and calculate")
+        self.setStyleSheet(style.STYLE + "QDialog { background: #ffffff; }")
+        self.edit = False
+        box = QVBoxLayout(self)
+        box.setContentsMargins(20, 16, 20, 14)
+        box.setSpacing(10)
+        box.addWidget(label("Is this mode assignment your hypothesis?", "verdictTitle"))
+        box.addWidget(label("Each record is compared with the model mode of its rank. The program does not check that they are the "
+                            "same mode.", "muted"))
+        words, roles = {rft.FIT: "Estimate", rft.HOLDOUT: "Check", rft.EXCLUDED: "Ignore"}, session.engine.roles()
+        self.table = PlainTable(("Record", "Experimental, Hz", "Use", "Model rank"), tuple(
+            (str(r), f"{hz:.2f}", words[roles[r]], "—" if roles[r] == rft.EXCLUDED else session.ranks.get(r, ""))
+            for r, hz in session.records), "previewConfirmTable")
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setWidget(self.table)
+        area.setMinimumHeight(min(self.table.height() + 6, 330))
+        box.addWidget(area, 1)
+        box.addSpacing(4)
+        title = next(t for value, t, _x in ss.MODES[session.workflow] if value == session.mode)
+        box.addWidget(label(f"Calculation: {title}. " + next(x for value, _t, x in ss.MODES[session.workflow] if value == session.mode)))
+        self.statement = Fold("All inputs and assumptions", "All inputs and assumptions of this calculation")
+        full = QPlainTextEdit(text)
+        full.setReadOnly(True)
+        full.setMinimumHeight(170)
+        self.statement.inner.addWidget(full)
+        box.addWidget(self.statement)
+        row = QHBoxLayout()
+        change, cancel, start = QPushButton("Edit assignment"), QPushButton("Cancel"), QPushButton("Confirm and calculate")
+        change.setObjectName("previewEditAssignment")
+        cancel.setObjectName("previewDecline")
+        start.setObjectName("calculate")
+        change.clicked.connect(self._edit)
+        cancel.clicked.connect(self.reject)
+        start.clicked.connect(self.accept)
+        start.setDefault(True)
+        row.addWidget(change)
+        row.addStretch(1)
+        row.addWidget(cancel)
+        row.addWidget(start)
+        box.addLayout(row)
+        self.resize(560, 560)
+        start.setFocus()
+
+    def _edit(self) -> None:
+        self.edit = True
+        self.reject()
 
 
 class PreviewWindow(QMainWindow):
@@ -51,7 +107,7 @@ class PreviewWindow(QMainWindow):
         box.addWidget(self._build_header())
         self.stack = QStackedWidget()
         self.pages = {ss.SETUP: SetupPage(self.session), ss.FREQUENCIES: FrequenciesPage(self.session),
-                      ss.RESULTS: ResultsPage(self.session)}
+                      ss.RESULTS: ResultsPage(self.session, lambda: self.lead_to(ss.FREQUENCIES, "points"))}
         for page in self.pages.values():
             self.stack.addWidget(page)
         box.addWidget(self.stack, 1)
@@ -155,22 +211,46 @@ class PreviewWindow(QMainWindow):
         self.state = label("", "muted")
         self.state.setObjectName("muted")
         self.state.setAccessibleDescription("Calculation status")  # its name stays the text, so it is read out
-        self.go = QPushButton("")
-        self.go.setObjectName("link")
-        self.go.clicked.connect(lambda: self.show_page(self._target))
+        self.links = []  # one press leads to each of the first missing entries
+        for k in range(3):
+            link = QPushButton("")
+            link.setObjectName("link")
+            link.clicked.connect(lambda _on=False, n=k: self._follow(n))
+            self.links.append(link)
         self.cancel = QPushButton("Cancel")
         self.cancel.setObjectName("previewCancel")
         self.cancel.clicked.connect(lambda: self.session.cancel())
         self.calculate = QPushButton("Calculate")
         self.calculate.setObjectName("calculate")
-        self.calculate.clicked.connect(lambda: self.session.calculate())
+        self.calculate.clicked.connect(lambda: self.start())
+        self.bar = row
         row.addWidget(self.state, 1)
-        row.addWidget(self.go)
+        for link in self.links:
+            row.addWidget(link)
+        row.addStretch(1)
         row.addWidget(self.cancel)
         row.addWidget(self.calculate)
         box.addLayout(row)
-        self._target = ss.SETUP
+        self._missing = []
         return bar
+
+    def _follow(self, place: int) -> None:
+        if place < len(self._missing):
+            page, _text, key = self._missing[place]
+            self.lead_to(page, key)
+
+    def lead_to(self, page: str, key: str) -> None:
+        """Show ``page`` with the entry ``key`` in view."""
+        self.show_page(page)
+        self.pages[page].focus_on(key)
+
+    def start(self) -> bool:
+        """Calculate: what is missing is shown first; the assignment is confirmed in the dialog of the calculation."""
+        missing = self.session.missing()
+        if missing:
+            self.lead_to(missing[0][0], missing[0][2])
+            return False
+        return self.session.calculate()
 
     # ------------------------------------------------------------------------------------------ showing
 
@@ -203,17 +283,15 @@ class PreviewWindow(QMainWindow):
         s = self.session
         busy, has = s.busy(), s.has_result()
         missing = [] if busy else s.missing()
-        self.calculate.setEnabled(not busy and not missing)
+        self.calculate.setEnabled(not busy)
         self.cancel.setEnabled(s.engine.cancel_button.isEnabled())
-        text, name, target = "", "muted", ""
+        text, name, self._missing = "", "muted", []
         if busy:
             text = s.status() or s.engine.state.text()
         elif s.message():
             text, name = s.message(), "errorText"
         elif missing and not (has and s.is_saved()):
-            text = "To do: " + "; ".join(words for _page, words in missing) + "."
-            target = next((page for page, _w in missing if page != self.page()), "") if all(
-                page != self.page() for page, _w in missing) else ""
+            text, self._missing = "Still needed:", missing
         elif s.exported():
             text = s.exported()
         elif has:
@@ -224,13 +302,18 @@ class PreviewWindow(QMainWindow):
                                                "Cancel")):
             text = "Cancelled or not confirmed: no result. Ready to calculate."
         else:
-            text = "Ready to calculate."
+            text = "Ready to calculate." if s.confirmed() else "Ready. Calculate shows the mode assignment for your confirmation."
         rename(self.state, name)
         self.state.setText(text)
         self.state.setToolTip(text)
-        self._target = target or ss.SETUP
-        self.go.setVisible(bool(target))
-        self.go.setText(f"Go to {target}")
+        for k, link in enumerate(self.links):
+            link.setVisible(k < len(self._missing))
+            if k < len(self._missing):
+                more = len(self._missing) - len(self.links)
+                link.setText(self._missing[k][1] + (f" (+{more} more)" if more > 0 and k == len(self.links) - 1 else ""))
+                link.setAccessibleName(f"Go to: {self._missing[k][1]}")
+        self.state.setWordWrap(not self._missing)
+        self.bar.setStretch(0, 0 if self._missing else 100)
         self.progress.setVisible(busy)
         share = s.progress() if busy else None
         self.progress.setRange(0, 0 if share is None else 1000)
@@ -294,9 +377,19 @@ class PreviewWindow(QMainWindow):
         return QFileDialog.getOpenFileName(self, "Open a saved result", "", OPEN_FILTER)[0]
 
     def _confirm(self, title: str, text: str) -> bool:
-        dialog = ConfirmDialog(title, text, self)
+        """The page asks before it starts a calculation; the assignment stands in the same dialog."""
+        if not title.startswith("Run "):  # any other question of the page, for example before a file is replaced
+            dialog = ConfirmDialog(title, text, self)
+            try:
+                return dialog.exec() == QDialog.DialogCode.Accepted
+            finally:
+                dialog.deleteLater()
+        dialog = CalculateDialog(self.session, text, self)
         try:
-            return dialog.exec() == QDialog.DialogCode.Accepted
+            done = dialog.exec() == QDialog.DialogCode.Accepted
+            if dialog.edit:
+                QTimer.singleShot(0, lambda: self.lead_to(ss.FREQUENCIES, "confirm"))
+            return done
         finally:
             dialog.deleteLater()
 

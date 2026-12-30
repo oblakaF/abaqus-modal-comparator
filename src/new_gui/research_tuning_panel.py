@@ -398,6 +398,8 @@ class ResearchTuningPanel(QWidget):
         self.block: Optional[dict] = None  # the registered-estimation part of the shown result
         self._review_plate = self._run_plate = self._run_review = None
         self._run_tracking = None  # PLATE-DIRECT-TRACKED-FIT-01: (point mapping, statement) of a tracked standalone fit
+        self._comparison = (None, None)  # GUI-PREVIEW-R2: (the result part it belongs to, the solutions side by side)
+        self.keep_result_with_points = False  # the preview compares shapes after a calculation: placing points keeps it
         self._fixed_signature = None
         self.setObjectName("researchTuning")
         self._ask_path = ask_path or self._dialog_path
@@ -2658,6 +2660,21 @@ class ResearchTuningPanel(QWidget):
             self._clear_isotropic()
         self._refresh()
 
+    def _points_edited(self) -> None:
+        """The measurement points or a statement about them changed: an isotropic result that was checked against shapes
+        rested on them. One of frequencies only is kept when the page compares shapes on its own."""
+        self._outdate_shapes()
+        if not self.keep_result_with_points or (self.iso_block or {}).get("shapes") is not None:
+            self._stale_isotropic()
+
+    def _outdate_shapes(self) -> None:
+        """The shape part of a live comparison rested on other measurement points: it is taken away, the rest stays."""
+        part, found = self._comparison
+        if found is not None and found["display"] is not None and part is self._compared_part() and not (
+                self.saved_path or self.nu_saved_path or self.iso_saved_path):
+            self._comparison = (part, spe.without_shapes(found, "The stated positions of the measurement points changed after "
+                                                                "the comparison. Compare the shapes again."))
+
     def run_isotropic(self) -> bool:
         """The isotropic estimation of what is entered, in the background, after the user fixed the correspondence and
         confirmed. Every refusal is said, and nothing of another route is used in its place."""
@@ -2750,7 +2767,8 @@ class ResearchTuningPanel(QWidget):
         if not path:
             return False
         files = self._write_safely(path, rft.JSON_SUFFIX, True, self._say,
-                                   lambda *target: rm.write_isotropic(self.iso_block, *target))
+                                   lambda *target: rm.write_isotropic(
+                                       self.iso_block, *target, comparison=self._comparison_to_save(self.iso_block)))
         if files is None:
             return False
         written, text = files
@@ -2769,12 +2787,14 @@ class ResearchTuningPanel(QWidget):
         self._enter(rm.WORKFLOW_ISOTROPIC)
         try:
             block = rm.open_isotropic(path)
+            comparison = rm.saved_comparison(rft.read_export(path), block)
         except rft.TuningRefused as error:
             self._say(f"Not opened: {error}")
             return False
         self._say("")
         self._clear_isotropic()
         self._show_isotropic(block)
+        self._comparison = (block, comparison)
         self.iso_saved_path = str(path)
         self.iso_state.setText(f"Saved isotropic result opened: {Path(path).name}. Its profile is shown as saved; the "
                                "resolution of nu and the status were computed again. No calculation was run.")
@@ -3066,7 +3086,8 @@ class ResearchTuningPanel(QWidget):
         if not path:
             return False
         files = self._write_safely(path, rft.JSON_SUFFIX, True, self._say,
-                                   lambda *target: rm.write_nu(self.nu_block, self.nu_source, *target))
+                                   lambda *target: rm.write_nu(
+                                       self.nu_block, self.nu_source, *target, comparison=self._comparison_to_save(self.nu_block)))
         if files is None:
             return False
         written, text = files
@@ -3081,6 +3102,7 @@ class ResearchTuningPanel(QWidget):
             return False
         try:
             block, source = rm.open_nu(path)
+            comparison = rm.saved_comparison(rft.read_export(path), block)
         except rft.TuningRefused as error:
             self._say(f"Not opened: {error}")
             return False
@@ -3096,6 +3118,7 @@ class ResearchTuningPanel(QWidget):
         if index >= 0:  # the setting shown matches the saved result
             self.parameterization.setCurrentIndex(index)
         self._show_nu(block, source)
+        self._comparison = (block, comparison)
         self.nu_saved_path = str(path)
         name = Path(path).name
         self.nu_saved_note.setText(f"SAVED RESULT, shown as exported from {name}. The experimental file "
@@ -3741,7 +3764,10 @@ class ResearchTuningPanel(QWidget):
 
     def _forget_points(self) -> None:
         self.mapping = None
-        if getattr(self, "iso_block", None) is not None and self.iso_saved_path is None:
+        self._outdate_shapes()
+        if getattr(self, "iso_block", None) is not None and self.iso_saved_path is None and (
+                not self.keep_result_with_points or self.iso_block.get("shapes") is not None or self.registered is None
+                or self.iso_block.get("set_identity") != self.registered.identity):
             self._clear_isotropic()
         if not self.reg_fields:
             return
@@ -3776,9 +3802,29 @@ class ResearchTuningPanel(QWidget):
             self._say(f"The point-coordinate document was not read: {error}")
             self._refresh()
             return False
+        self._use_mapping(mapping, path)
+        return True
+
+    def use_file_points(self, placement: spe.GeometryPlacement, length_mm: float, width_mm: float) -> str:
+        """GUI-PREVIEW-R2: the measurement points of the modal file itself, placed on the plate as the user states it. The
+        refusal, or "". Like a new document it clears every earlier statement."""
+        if not self.standalone or self.registered is None or self._active not in QUIET_JOBS:
+            return "no modal file is in use"
+        try:
+            mapping = spe.embedded_mapping(self.registered, placement, length_mm, width_mm)
+        except rft.TuningRefused as error:
+            return str(error)
+        if self.mapping is not None and self.mapping.identity == mapping.identity:
+            return ""
+        self._drop_review(unfix=False)
+        self._forget_points()
+        self._use_mapping(mapping, mapping.source["path"])
+        return ""
+
+    def _use_mapping(self, mapping: spe.PointMapping, path) -> None:
         self.mapping = mapping
         self.mapping_fold.expand()  # MANUAL-USER-UX-01: what was read and what is to be stated about it is in view
-        self._stale_isotropic()
+        self._points_edited()
         self.points_field.setText(Path(path).name)
         self.points_field.setToolTip(str(path))
         self._table("points_identity", self.points_identity_box, ("Point-coordinate document", "Value"),
@@ -3787,7 +3833,43 @@ class ResearchTuningPanel(QWidget):
                                   "what it means; the program verifies none of it.")
         self._say("")
         self._refresh()
-        return True
+
+    # ---------------------------------------------------------------------------------------------- GUI-PREVIEW-R2
+
+    def _compared_part(self) -> Optional[dict]:
+        """The part of the shown standalone result that a comparison of its solutions belongs to."""
+        if self.workflow == rm.WORKFLOW_ISOTROPIC:
+            return self.iso_block
+        return self.nu_block if self.nu_block is not None else self.block if rm.is_standalone(self.block) else None
+
+    def comparison(self) -> Optional[dict]:
+        """The solutions of the shown result side by side, when that was calculated for exactly this result."""
+        part, found = self._comparison
+        return found if part is not None and part is self._compared_part() else None
+
+    def _comparison_to_save(self, part: Optional[dict]) -> Optional[dict]:
+        """The comparison as it is exported, with the stated measurement ranges its mass and thickness effects use."""
+        if part is None or self._comparison[0] is not part or self._comparison[1] is None:
+            return None
+        ranges, problems = rm.parse_ranges(self._range_texts(), None)
+        return dict(self._comparison[1], input_ranges={} if problems else {
+            name: list(ranges[name]) for name in ("mass", "thickness") if name in ranges})
+
+    def run_comparison(self) -> bool:
+        """Every solution of the shown live result at its own values, in the background; with shapes when the positions of
+        the measurement points are stated completely. Nothing is fitted and nothing is chosen."""
+        part = self._compared_part()
+        saved = (self.iso_saved_path if self.workflow == rm.WORKFLOW_ISOTROPIC else
+                 self.nu_saved_path if self.nu_block is not None else self.saved_path)
+        if part is None or saved is not None or self.registered is None or self._active is not None or not part["minima"]:
+            return False
+        statement = self.mapping_statement() if self.mapping is not None else None
+        mapping = self.mapping if statement is not None and not spe.statement_problems(statement) else None
+        fixed = part is self.block
+        tracking = self._run_tracking if fixed and spe.is_tracked(part) else None
+        pset, result, request, review = self.registered, self.result if fixed else None, self.request, self._run_review
+        return self._start("comparison", lambda cancel, solved: (part, rm.run_comparison(
+            pset, part, result, mapping, statement if mapping is not None else None, request, review, tracking, cancel, solved)))
 
     def clear_points(self) -> bool:
         if not self.standalone or self._active not in QUIET_JOBS:
@@ -3814,7 +3896,7 @@ class ResearchTuningPanel(QWidget):
 
     def _mapping_edited(self) -> None:
         """A statement about the document changed: a review made under other statements is dropped at once."""
-        self._stale_isotropic()
+        self._points_edited()
         if self.standalone and self.review is not None:
             self._drop_review(unfix=False)
         self._refresh()
@@ -4446,6 +4528,7 @@ class ResearchTuningPanel(QWidget):
             return self.open_nu_result(path)
         try:
             result, stability, block, saved_sources = rm.open_saved_fe(path)
+            comparison = rm.saved_comparison(rft.read_export(path), block, result) if rm.is_standalone(block) else None
         except rft.TuningRefused as error:
             self._say(f"Not opened: {error}")
             return False
@@ -4461,6 +4544,7 @@ class ResearchTuningPanel(QWidget):
         if index >= 0:  # the setting shown matches the saved result
             self.parameterization.setCurrentIndex(index)
         self.block, self.saved_sources, self.saved_path = block, saved_sources, str(path)
+        self._comparison = (block, comparison)
         self.uncertainty = (block or {}).get("uncertainty")
         self._enter(rm.WORKFLOW_ORTHOTROPIC if rm.is_standalone(block) else rm.WORKFLOW_FE)
         self._show_result(result)
@@ -4578,6 +4662,9 @@ class ResearchTuningPanel(QWidget):
             self.state.setText(f"Read: {len(value.records)} curve-fitted records of {value.set_title}.")
         elif kind == "fit":
             self._show_result(value)
+        elif kind == "comparison":  # GUI-PREVIEW-R2
+            if value[1] is not None:
+                self._comparison = value
         elif kind == "review":
             self._show_review(value)
         elif kind == "isotropic":  # ISOTROPIC-PLATE-ESTIMATION-01
@@ -4630,10 +4717,14 @@ class ResearchTuningPanel(QWidget):
         its own file. The identity is the objects an export writes, so a new calculation, or a stability or uncertainty
         part added to the shown result, is another result than the one exported."""
         result = self.result
+        def compared(part):  # GUI-PREVIEW-R2: a comparison made after an export is not in that file
+            return self._comparison[1] if part is not None and self._comparison[0] is part else None
+
         fit = (None if result is None or result.status == rft.CANCELLED or self.saved_path is not None
-               else (result, self.block, self.uncertainty, self.stability))
-        nu = None if self.nu_block is None or self.nu_saved_path is not None else (self.nu_block, self.nu_source)
-        iso = None if self.iso_block is None or self.iso_saved_path is not None else (self.iso_block,)
+               else (result, self.block, self.uncertainty, self.stability, compared(self.block)))
+        nu = (None if self.nu_block is None or self.nu_saved_path is not None else
+              (self.nu_block, self.nu_source, compared(self.nu_block)))
+        iso = None if self.iso_block is None or self.iso_saved_path is not None else (self.iso_block, compared(self.iso_block))
         beam = None if self.beam_block is None or self.beam_saved_path is not None else (self.beam_block,)
         sandwich = None if self.sandwich_result is None else (self.sandwich_result,)
         return ((UNSAVED_FIT, fit), (UNSAVED_NU, nu), (UNSAVED_ISOTROPIC, iso), (UNSAVED_BEAM, beam),
@@ -5421,7 +5512,8 @@ class ResearchTuningPanel(QWidget):
         if self.block is not None:
             block = self.block if self.uncertainty is None else dict(self.block, uncertainty=self.uncertainty)
             written = self._write_safely(path, rft.JSON_SUFFIX, False, self._say, lambda *target: rft.write_export(
-                (spe if standalone else rre).export_document(self.result, block, self.stability), *target))
+                rm.with_comparison((spe if standalone else rre).export_document(self.result, block, self.stability),
+                                   self._comparison_to_save(self.block) if standalone else None), *target))
             if written is None:
                 return False
             self.export_note.setText(f"Exported: {written}")

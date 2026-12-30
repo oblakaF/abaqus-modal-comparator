@@ -117,6 +117,8 @@ class PlateModalSet:
     identity: str
     shapes: Optional[PlateShapes] = None  # None: frequency-only diagnostics remain available
     shapes_problem: str = ""  # why the file's shapes cannot be compared, when they cannot
+    geometry: Optional["EmbeddedGeometry"] = None  # GUI-PREVIEW-R2: the measurement points of the file, in its own frame
+    geometry_problem: str = ""  # what is missing, when the file gives none that can be used
 
     registration = {}  # no physical registration exists in this route
     pairs = ()
@@ -175,13 +177,14 @@ def plate_shapes(modes: Sequence) -> PlateShapes:
 
 def modal_set(*, experimental_file: str, experimental_path: str = "", experimental_sha256: str, experimental_size: int = 0,
               modal_set_title: str = "", records: Sequence, other_fitted_sets: Sequence[str] = (),
-              modes: Optional[Sequence] = None) -> PlateModalSet:
+              modes: Optional[Sequence] = None, metadata: Optional[Mapping] = None) -> PlateModalSet:
     """The records as read. Refused: no record, a repeated record number, a frequency that is not positive and finite,
     a file without a content identity.
 
     ``modes`` (PLATE-DIRECT-SHAPE-REVIEW-01): the importer's mode objects of the same records. Their measured shapes
     are kept when they can be compared; when they cannot, the reason is kept instead and the set stays usable for the
-    frequency-only route. The identity of the set (numbers and frequencies) does not depend on them."""
+    frequency-only route. The identity of the set (numbers and frequencies) does not depend on them. ``metadata``: the
+    importer's metadata of the file, for the unit of the measurement points it holds."""
     if not str(experimental_sha256).strip():
         raise rre.EstimationRefused(rre.INVALID_INPUT, "The experimental file has no content identity (it changed while "
                                                        "it was read, or could not be read again). Choose it again.")
@@ -211,7 +214,11 @@ def modal_set(*, experimental_file: str, experimental_path: str = "", experiment
             problem = str(refusal)
         except (AttributeError, TypeError, ValueError, IndexError) as error:
             problem = f"The shapes of the file could not be read as measured DOFs ({type(error).__name__}: {error})."
-    return PlateModalSet(source, rows, rre._digest(source, rows), shapes, problem)
+    try:
+        geometry, missing = embedded_geometry(modes or (), metadata)
+    except (AttributeError, TypeError, ValueError, IndexError) as error:
+        geometry, missing = None, f"The measurement points of the file could not be read ({type(error).__name__}: {error})."
+    return PlateModalSet(source, rows, rre._digest(source, rows), shapes, problem, geometry, missing)
 
 
 def plate_problems(plate: rre.Plate) -> list:
@@ -357,6 +364,142 @@ def point_coordinates(document, *, file: str, path: str = "", sha256: str, size:
             refuse("its plate dimensions must be two positive numbers (mm).")
     source = {"file": str(file), "path": str(path), "sha256": str(sha256), "size": int(size), **info}
     return PointMapping(source, keys, values, plate_mm, rre._digest(source, keys, values, plate_mm))
+
+
+# ------------------------------------------------------- GUI-PREVIEW-R2: measurement points kept in the modal file itself
+#
+# A modal file may hold the coordinates of its measurement points (dataset 15 or 2411). They are the positions in the frame
+# of the MEASUREMENT (a scanner, usually with its own origin and axes), not positions on the plate. Which corner of the plate
+# is the origin, how the plate lies in that frame, which side was measured and what the measured component is are the user's
+# statements. Nothing here compares shapes, so no orientation can be chosen by a MAC.
+
+EMBEDDED = "MEASUREMENT_POINTS_OF_THE_MODAL_FILE_PLACED_BY_THE_USER"
+PLANE_ROUNDING = 1.0e-3  # of the scan's extent: a depth that varies more is not one flat plane
+
+
+@dataclass(frozen=True)
+class EmbeddedGeometry:
+    """The measurement points of a modal file as written: ids and x, y, z in the file's own unit and frame."""
+
+    point_ids: tuple
+    xyz: np.ndarray  # (points, 3), as written
+    unit_mm: Optional[float]  # mm in one file unit by the file's own unit record; None when it states none
+    unit_text: str  # that record in words
+    grid_angle_deg: float  # the direction of the smallest rectangle around the points: a fact of the grid, not of the plate
+    identity: str
+
+
+@dataclass(frozen=True)
+class GeometryPlacement:
+    """How the plate lies in the frame of the measurement, as the user states it."""
+
+    unit_mm: float  # mm in one file unit
+    angle_deg: float  # from the scan's x to the plate's length direction, counterclockwise as the scan shows it
+    width_turn: int = 1  # +1: the width direction is a quarter turn counterclockwise from the length direction; -1: clockwise
+    corner_mm: Optional[tuple] = None  # the plate's origin corner in the scan frame (mm); None: the grid is stated to be centred
+
+    def text(self) -> str:
+        corner = ("the point grid is stated to be centred on the plate" if self.corner_mm is None else
+                  f"plate origin corner at scan x {self.corner_mm[0]:g}, y {self.corner_mm[1]:g} mm")
+        return (f"{corner}; length direction at {self.angle_deg:g} deg to the scan x axis; width direction a quarter turn "
+                f"{'counterclockwise' if self.width_turn > 0 else 'clockwise'} from it; 1 file unit = {self.unit_mm:g} mm")
+
+
+def _grid_angle(points: np.ndarray) -> float:
+    """The direction (deg, -45 to 45) of a side of the smallest rectangle around the points."""
+    angles = np.radians(np.arange(-45.0, 45.0, 0.1))
+    x = np.outer(np.cos(angles), points[:, 0]) + np.outer(np.sin(angles), points[:, 1])
+    y = np.outer(np.cos(angles), points[:, 1]) - np.outer(np.sin(angles), points[:, 0])
+    area = np.ptp(x, axis=1) * np.ptp(y, axis=1)
+    return round(float(np.degrees(angles[int(np.argmin(area))])), 1) + 0.0
+
+
+def embedded_geometry(modes: Sequence, metadata: Optional[Mapping] = None) -> tuple:
+    """(the measurement points of a modal file or None, exactly what is missing). ``modes`` and ``metadata``: the
+    importer's own. Nothing is completed: a file without usable positions gives the reason instead."""
+    modes, metadata = list(modes or ()), metadata or {}
+    if not modes:
+        return None, "The file gives no mode shape, so no measurement point either."
+    ids = getattr(modes[0], "node_ids", None)
+    xyz = getattr(modes[0], "coordinates", None)
+    if ids is None or xyz is None or not len(ids):
+        return None, "The file holds no coordinates of its measurement points (no dataset 15 or 2411)."
+    xyz = np.asarray(xyz, dtype=float)
+    keys = tuple(_point_key(value) for value in ids)
+    if xyz.shape != (len(keys), 3) or not np.all(np.isfinite(xyz)):
+        return None, "The coordinates of the measurement points in the file are incomplete."
+    if len(set(keys)) != len(keys):
+        return None, "The file gives a measurement point more than once."
+    local = metadata.get("local_coordinate_system_diagnostics") or {}
+    if local.get("coordinate_system_dataset_2420_present") or local.get("non_default_coordinate_system_node_entries"):
+        return None, ("The points of the file refer to local coordinate systems (dataset 2420). The importer does not "
+                      "transform them, so their positions cannot be used.")
+    extent = float(max(np.ptp(xyz[:, 0]), np.ptp(xyz[:, 1])))
+    if not extent > 0.0 or len(np.unique(xyz[:, :2], axis=0)) != len(xyz):
+        return None, "The file gives the same x and y to several measurement points: they are not positions on a plate."
+    if np.linalg.matrix_rank(xyz[:, :2] - xyz[:, :2].mean(axis=0)) < 2:
+        return None, "The measurement points of the file lie on one line: a plate shape cannot be told on them."
+    if float(np.ptp(xyz[:, 2])) > PLANE_ROUNDING * extent:
+        return None, (f"The depth z of the points varies by {float(np.ptp(xyz[:, 2])):.4g} file units over a scan of "
+                      f"{extent:.4g}: they do not lie in the x-y plane of the file.")
+    unit_mm, text = None, "the file states no length unit"
+    try:
+        factor = float(metadata.get("length_scale"))
+        if math.isfinite(factor) and factor > 0.0:
+            unit_mm = 1000.0 / factor
+            text = f"by the unit record of the file (dataset 164) one length unit is {unit_mm:g} mm"
+    except (TypeError, ValueError):
+        pass
+    return EmbeddedGeometry(keys, xyz, unit_mm, text, _grid_angle(xyz[:, :2]), rre._digest(keys, xyz)), ""
+
+
+def placed_points(geometry: EmbeddedGeometry, placement: GeometryPlacement, length_mm: float, width_mm: float) -> np.ndarray:
+    """(points, 2): the points in the plate frame (mm) under the stated placement."""
+    turn = math.radians(placement.angle_deg)
+    along = np.array([math.cos(turn), math.sin(turn)])
+    across = placement.width_turn * np.array([-math.sin(turn), math.cos(turn)])
+    scan = geometry.xyz[:, :2] * placement.unit_mm
+    xy = np.column_stack((scan @ along, scan @ across))
+    if placement.corner_mm is None:
+        middle = 0.5 * (xy.min(axis=0) + xy.max(axis=0))
+        return xy - middle + 0.5 * np.array([length_mm, width_mm])
+    corner = np.asarray(placement.corner_mm, dtype=float)
+    return xy - np.array([corner @ along, corner @ across])
+
+
+def plate_outline(placement: GeometryPlacement, geometry: EmbeddedGeometry, length_mm: float, width_mm: float) -> np.ndarray:
+    """The four corners of the plate in the scan frame (mm), from the origin corner along the length first."""
+    turn = math.radians(placement.angle_deg)
+    along = np.array([math.cos(turn), math.sin(turn)])
+    across = placement.width_turn * np.array([-math.sin(turn), math.cos(turn)])
+    scan = geometry.xyz[0, :2] * placement.unit_mm
+    first = placed_points(geometry, placement, length_mm, width_mm)[0]
+    corner = scan - first[0] * along - first[1] * across
+    return np.array([corner, corner + length_mm * along, corner + length_mm * along + width_mm * across,
+                     corner + width_mm * across])
+
+
+def embedded_mapping(pset: PlateModalSet, placement: GeometryPlacement, length_mm: float, width_mm: float) -> PointMapping:
+    """The measurement points of the modal file as a point mapping of the shape review. It is the user's placement, with the
+    modal file itself as its document; the review checks it like any other document and verifies none of it."""
+    if pset.geometry is None:
+        raise rre.EstimationRefused(MAPPING_REQUIRED, pset.geometry_problem or "The file holds no measurement points.")
+    numbers = [placement.unit_mm, placement.angle_deg, length_mm, width_mm, *(placement.corner_mm or ())]
+    if not all(math.isfinite(float(v)) for v in numbers) or not (placement.unit_mm > 0.0 and length_mm > 0.0 and width_mm > 0.0):
+        raise rre.EstimationRefused(MAPPING_REQUIRED, "The placement of the measurement points needs finite numbers, a "
+                                                      "positive unit and the plate's length and width.")
+    if placement.width_turn not in (1, -1):
+        raise rre.EstimationRefused(MAPPING_REQUIRED, "State to which side of the length direction the width runs.")
+    xy = placed_points(pset.geometry, placement, length_mm, width_mm)
+    s = pset.source
+    source = {"file": str(s.get("experimental_file", "")), "path": str(s.get("experimental_path", "")),
+              "sha256": str(s.get("experimental_sha256", "")), "size": int(s.get("experimental_size", 0) or 0),
+              "schema": EMBEDDED, "document_status": "Measurement points of the modal file itself. Placement stated by the "
+                                                     "user, not verified: " + placement.text() + ".",
+              "document_sources": "", "placement": {"unit_mm": placement.unit_mm, "angle_deg": placement.angle_deg,
+                                                    "width_turn": placement.width_turn,
+                                                    "corner_mm": None if placement.corner_mm is None else list(placement.corner_mm)}}
+    return PointMapping(source, pset.geometry.point_ids, xy, None, rre._digest(source, pset.geometry.identity, xy))
 
 
 def statement_problems(statement: MappingStatement) -> list:
@@ -1460,6 +1603,194 @@ def run_uncertainty(pset: PlateModalSet, plate: rre.Plate, request: rft.TuningRe
     return found
 
 
+# -------------------------------------------------- GUI-PREVIEW-R2: the competing solutions side by side, at their own values
+#
+# Every solution of a finished estimation at ITS OWN fitted values: the frequencies of its modes, how strongly each of them
+# answers to every parameter, and, with placed measurement points, the shape review of ``shape_review`` with the fitted
+# values in the place of declared reference constants. It is a picture of the alternatives for a reader. No solution is
+# ranked, chosen or accepted here, no record is paired, and nothing is fitted again.
+
+COMPARISON_SCHEMA, COMPARISON_KEY = "plate-solution-comparison/1", "solution_comparison"
+COMPARISON_LABEL = ("SHAPE_REVIEW_AT_THE_FITTED_VALUES_OF_ONE_HYPOTHESIS — POINT_MAPPING_DECLARED_NOT_VERIFIED — NO_PAIRING — "
+                    "NO_SOLUTION_CHOSEN — NOT_A_REGISTRATION — NOT_PRODUCTION_AUTO_ID")
+COMPARISON_NOTE = ("The solutions are shown at their own fitted values. A higher MAC or a lower error does not choose a "
+                   "solution, an orientation or a material property.")
+FITTED_LIMIT = ("The model shapes are those of ONE fitted hypothesis, of a free homogeneous Kirchhoff plate. The values come "
+                "from the frequencies only; no MAC took part in finding them, and a high MAC does not confirm them.")
+# form: (the values a solution has, which of them the estimation held)
+FORMS = {"E1_E2_G12": (("E1", "E2", "G12", "nu12"), ("nu12",)), "E_G12": (("E", "G12", "nu12"), ("nu12",)),
+         "E_G12_NU12": (("E", "G12", "nu12"), ()), "ISOTROPIC": (("E", "nu"), ()), "ISOTROPIC_NU_HELD": (("E", "nu"), ("nu",))}
+SENSITIVITY_STEP = 1.0e-4  # of ln p, central difference: numerical
+
+
+def constants_of(values: Mapping[str, float]) -> tuple:
+    """(E1, E2, G12, nu12) of a solution of any form."""
+    nu = float(values["nu"] if "nu" in values else values["nu12"])
+    E1, E2 = float(values.get("E1", values.get("E"))), float(values.get("E2", values.get("E")))
+    return E1, E2, float(values["G12"]) if "G12" in values else E1 / (2.0 * (1.0 + nu)), nu
+
+
+def _solution_plate(plate: rre.Plate, values: Mapping[str, float]) -> rre.Plate:
+    E1, E2, G12, nu = constants_of(values)
+    return replace(plate, nu12=nu, reference=(E1, E2, G12))
+
+
+def _spectrum(plate: rre.Plate, values: Mapping[str, float], degree: int, count: int) -> np.ndarray:
+    at = _solution_plate(plate, values)
+    return np.asarray(rre._solve(rre.plate_inputs(at), degree, count, at.reference).frequencies_hz, dtype=float)
+
+
+def solution_ranks(pset: PlateModalSet, plate: rre.Plate, request: rft.TuningRequest, minima: Sequence[Mapping],
+                   review: Optional[Mapping] = None, tracking: Optional[tuple] = None) -> list:
+    """[{record: the model rank it is compared with}] for every solution of an E1 / E2 / G12 result: the fixed ranks, or in a
+    tracked result the ranks its followed branches have at that solution."""
+    included = [o for o in request.observations if o.role in (rft.FIT, rft.HOLDOUT)]
+    fixed = {o.record: int(o.surrogate_rank) for o in included}
+    if tracking is None:
+        return [dict(fixed) for _minimum in minima]
+    request, rset, frame, _inputs = tracked_request(pset, tracking[0], tracking[1], plate, request, review)
+    found = []
+    for minimum in minima:
+        report, _table = _branches_at(rset, frame, request.tracked_spectrum, (minimum["E1"], minimum["E2"], minimum["G12"]),
+                                      request.observations)
+        found.append({row["record"]: int(row["fitted_rank"]) for row in report["rows"]})
+    return found
+
+
+def compare_solutions(pset: PlateModalSet, plate: rre.Plate, form: str, solutions: Sequence[Mapping],
+                      observations: Sequence[rft.Observation], degree: int, mapping: Optional[PointMapping] = None,
+                      statement: Optional[MappingStatement] = None, cancel=None, progress=None) -> Optional[dict]:
+    """The comparison of ``solutions`` ({"number", "values", "ranks": {record: rank}}), or None when cancelled. Without a
+    usable point mapping it holds the frequencies and sensitivities, and the reason why there are no shapes."""
+    names, held = FORMS[form]
+    roles = {o.record: o.role for o in observations}
+    count = rre._window(max([len(pset.records)] + [rank for s in solutions for rank in s["ranks"].values()]), degree)
+    problem, facts, solves = "", None, 0
+    if mapping is None or statement is None:
+        problem = "The position of the measurement points on the plate is not stated."
+    elif solutions:
+        try:
+            _rset, _frame, facts = _mapped(pset, mapping, statement, _solution_plate(plate, solutions[0]["values"]))
+        except rft.TuningRefused as refusal:
+            problem = str(refusal)
+    items, display = [], None
+    for solution in solutions:
+        values = {name: float(solution["values"][name]) for name in names}
+        hz = _spectrum(plate, values, degree, count)
+        solves += 1
+        slopes = {}
+        for name in names:
+            if cancel is not None and cancel.is_set():
+                return None
+            if values[name] <= 0.0:  # d ln p is not defined there
+                slopes[name] = None
+                continue
+            try:
+                up, down = (_spectrum(plate, {**values, name: values[name] * math.exp(sign * SENSITIVITY_STEP)}, degree, count)
+                            for sign in (1.0, -1.0))
+                slopes[name] = (np.log(up) - np.log(down)) / (2.0 * SENSITIVITY_STEP)
+            except (rft.TuningRefused, PlateForwardRefusal):  # beside the limit of admissible values
+                slopes[name] = None
+            solves += 2
+            if progress is not None:
+                progress(solves)
+        rows = []
+        for record, record_hz in pset.records:
+            rank = solution["ranks"].get(record)
+            rows.append({"record": int(record), "role": roles.get(record, rft.EXCLUDED), "exp_hz": float(record_hz), "rank": rank,
+                         "model_hz": None if rank is None else float(hz[rank - 1]),
+                         "sensitivity": None if rank is None else {
+                             name: None if slope is None else float(slope[rank - 1]) for name, slope in slopes.items()}})
+        E1, E2, G12, nu = constants_of(values)
+        stiffness = rft.bending_stiffness(E1, E2, nu, G12, float(plate.thickness_mm))
+        item = {"number": int(solution["number"]), "values": values,
+                "stiffness": {name: float(getattr(stiffness, name)) for name in ("D11", "D22", "D12", "D66")}, "rows": rows,
+                "spectrum_hz": [float(v) for v in hz], "shapes": None, "ritz": None}
+        if facts is not None:
+            review = shape_review(pset, mapping, statement, _solution_plate(plate, values), degree)
+            item["shapes"] = fitted_review(review_document(review))
+            item["ritz"] = [[round(float(v), 4) for v in _unit(shape)] for shape in review["display"]["ritz"]]
+            if display is None:
+                display = {"x_mm": [round(float(v), 4) for v in review["display"]["x_mm"]],
+                           "y_mm": [round(float(v), 4) for v in review["display"]["y_mm"]],
+                           "measured": [[round(float(v), 4) for v in _unit(shape)] for shape in review["display"]["measured"]]}
+            solves += 2
+        items.append(item)
+    return rre._plain({"schema": COMPARISON_SCHEMA, "note": COMPARISON_NOTE, "form": form, "parameters": list(names),
+                       "held": list(held), "degree": int(degree), "source": dict(pset.source),
+                       "plate": {key: float(getattr(plate, key)) for key in ("length_mm", "width_mm", "thickness_mm", "mass_g")},
+                       "solutions": items, "display": display, "shapes_problem": problem, "input_ranges": {}, "solves": solves})
+
+
+def without_shapes(comparison: Mapping, reason: str) -> dict:
+    """The comparison without its shape part: the measurement points it rested on are no longer the stated ones."""
+    return dict(comparison, display=None, shapes_problem=reason,
+                solutions=[dict(item, shapes=None, ritz=None) for item in comparison["solutions"]])
+
+
+def _unit(shape) -> np.ndarray:
+    shape = np.asarray(shape, dtype=float)
+    return shape / (float(np.max(np.abs(shape))) or 1.0)
+
+
+def fitted_review(review: dict) -> dict:
+    """A shape review made at the fitted values of one solution, with the label and the limitations that belong to it."""
+    review = dict(review, label=COMPARISON_LABEL)
+    review["limitations"] = [FITTED_LIMIT if "DECLARED reference stiffnesses" in text else text for text in
+                             review_limitations(review["mapping"])]
+    return review
+
+
+def comparison_from_document(document, solutions: Sequence[Mapping]) -> dict:
+    """A saved comparison, checked against the solutions of the result it was saved with; nothing is calculated. The notes,
+    labels and limitations are this program's own."""
+    if not isinstance(document, Mapping) or document.get("schema") != COMPARISON_SCHEMA:
+        raise rft.TuningRefused("The file holds a solution comparison of another version; it is not opened.")
+    try:
+        found = rft.restore_record_keys(dict(document))
+        found["note"] = COMPARISON_NOTE
+        names, held = FORMS[found["form"]]
+        if list(names) != found["parameters"] or list(held) != found["held"]:
+            raise ValueError("its parameters are not those of its form")
+        if [item["number"] for item in found["solutions"]] != [int(s["number"]) for s in solutions]:
+            raise ValueError("it does not list the solutions of the result")
+        points, display = None, found["display"]
+        if display is not None:
+            points = len(display["x_mm"])
+            measured = np.asarray(display["measured"], dtype=float)
+            if len(display["y_mm"]) != points or measured.ndim != 2 or measured.shape[1] != points or not np.all(
+                    np.isfinite(measured)) or not np.all(np.isfinite(np.asarray(display["x_mm"] + display["y_mm"], dtype=float))):
+                raise ValueError("the measured shapes are incomplete")
+        if any(not (isinstance(found["plate"][key], (int, float)) and found["plate"][key] > 0.0)
+               for key in ("length_mm", "width_mm", "thickness_mm", "mass_g")):
+            raise ValueError("the plate is not given")
+        for item, solution in zip(found["solutions"], solutions):
+            for name in names:
+                if abs(float(item["values"][name]) - float(solution["values"][name])) > 1.0e-6 * abs(float(solution["values"][name])):
+                    raise ValueError(f"solution {item['number']} has another {name} than the result")
+            for name in ("D11", "D22", "D12", "D66"):
+                float(item["stiffness"][name])
+            for row in item["rows"]:
+                row["record"], row["role"], float(row["exp_hz"]), row["rank"]
+                if row["rank"] is not None and not float(row["model_hz"]) > 0.0:
+                    raise ValueError("a model frequency is not positive")
+                if row["sensitivity"] is not None and set(row["sensitivity"]) != set(names):
+                    raise ValueError("a sensitivity is incomplete")
+            if item["shapes"] is not None:
+                item["shapes"] = fitted_review(review_from_document(item["shapes"]))
+                ritz = np.asarray(item["ritz"], dtype=float)
+                if display is None or ritz.shape != (len(item["shapes"]["ranks"]), points) or not np.all(np.isfinite(ritz)):
+                    raise ValueError("the model shapes are incomplete")
+                if len(display["measured"]) != len(item["shapes"]["records"]):
+                    raise ValueError("the measured shapes do not belong to the records")
+        found["input_ranges"] = {key: [float(v) for v in pair] for key, pair in (found.get("input_ranges") or {}).items()}
+    except rft.TuningRefused:
+        raise
+    except (KeyError, TypeError, ValueError, AttributeError, IndexError) as error:
+        raise rft.TuningRefused(f"The saved solution comparison is damaged ({type(error).__name__}: {error}).") from None
+    return found
+
+
 def export_document(result: rft.TuningResult, block: Mapping, stability: Optional[Mapping] = None) -> dict:
     """The tuning service's export of the result with the standalone part; no Abaqus block is written (there is no INP)."""
     plate = rre.plate_from_document(block["plate"])
@@ -1536,7 +1867,10 @@ def block_from_export(document: Mapping, result: rft.TuningResult) -> Optional[d
     return block
 
 
-__all__ = ["ASSUMPTIONS", "BRANCH_FIXED", "COMPETING", "COMPETING_TRACKED", "LABEL_TRACKED", "SHAPE_TRACKED",
+__all__ = ["ASSUMPTIONS", "BRANCH_FIXED", "COMPARISON_KEY", "EmbeddedGeometry", "GeometryPlacement", "compare_solutions",
+           "comparison_from_document", "constants_of", "embedded_geometry", "embedded_mapping", "placed_points",
+           "plate_outline", "solution_ranks", "without_shapes",
+           "COMPETING", "COMPETING_TRACKED", "LABEL_TRACKED", "SHAPE_TRACKED",
            "TRACKED_STATEMENT", "is_tracked", "mac_change_rows", "tracked_request", "BRANCH_NOT_CARRIED", "TRACKING_MISMATCH", "TRACKING_REQUIRED", "carried_request",
            "check_uncertainty_context", "tracking_record", "EXPORT_KEY", "FRAME_TEXT", "FREQUENCY_ONLY", "INPUT_CATEGORIES", "LABEL",
            "MAPPING_CONDITIONAL", "MAPPING_DECLARED", "MAPPING_REQUIRED", "MappingStatement", "NEUTRAL_REFERENCE",

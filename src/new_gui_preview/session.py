@@ -16,6 +16,7 @@ from services import orthotropic_nu_profile as onp
 from services import registered_ritz_estimation as rre
 from services import research_frequency_tuning as rft
 from services import standalone_isotropic_plate as sip
+from services import standalone_plate_estimation as spe
 
 ORTHOTROPIC, ISOTROPIC = rm.WORKFLOW_ORTHOTROPIC, rm.WORKFLOW_ISOTROPIC
 SETUP, FREQUENCIES, RESULTS = "Setup", "Frequencies", "Results"
@@ -24,13 +25,17 @@ FREE, TIED, WITH_NU, ISO_NU, ISO_HELD = "free", "tied", "with_nu", "iso_nu", "is
 MODES = {ORTHOTROPIC: ((FREE, "E1 and E2 independently", "Estimates E1, E2, G12. ν12 is fixed. For most orthotropic plates."),
                        (TIED, "E1 = E2", "Estimates E and G12. ν12 is fixed. For balanced laminates."),
                        (WITH_NU, "E1 = E2 with ν12", "Estimates E, G12 and ν12. Takes a few minutes.")),
-         ISOTROPIC: ((ISO_NU, "E and ν", "Estimates both; the entered ν only names the modes."),
+         ISOTROPIC: ((ISO_NU, "E and ν", "Estimates both from the frequencies. No value has to be entered."),
                      (ISO_HELD, "E with fixed ν", "Estimates E. ν is fixed at the entered value."))}
 FORMS = {FREE: rft.FREE, TIED: rft.TIED, WITH_NU: rm.NU_FORM}
 FITTED = {FREE: ("E1", "E2", "G12"), TIED: ("E", "G12")}
 GEOMETRY = (("length", "Length", "mm"), ("width", "Width", "mm"), ("thickness", "Thickness", "mm"), ("mass", "Mass", "g"))
 ORIGINS = (("", "Choose…"), *rm.SOURCE_KINDS, ("other", "Other, described beside"))
 MEASURED, DECLARED = rre.MEASURED, rre.DECLARED
+# the length unit of the points in a modal file: mm in one file unit
+UNITS = (("", "Choose…"), ("1000", "metres"), ("10", "centimetres"), ("1", "millimetres"), ("25.4", "inches"))
+NU_KINDS = (("", "This value is…"), (MEASURED, "measured on this plate"), (DECLARED, "a research assumption"))
+POINT_CHECKS = ("origin", "axes", "face", "dof")
 CALCULATIONS = ("registered_fit", "nu_profile", "isotropic")
 SOLVES_PER_NODE = 4.6  # of the ν12 profile, observed: it only scales the progress bar
 
@@ -53,6 +58,7 @@ class Session(QObject):
         self.engine.hide()
         self.engine.set_isotropic_view(rm.ISO_VIEW_DETAILED)  # one plate form and one table serve both types
         self.engine.set_workflow(ORTHOTROPIC)
+        self.engine.keep_result_with_points = True
         self.workflow = ORTHOTROPIC
         self.modes = {ORTHOTROPIC: FREE, ISOTROPIC: ISO_NU}
         self.texts = {key: "" for key in ("length", "width", "thickness", "mass", "nu12", "E1", "E2", "G12")}
@@ -60,11 +66,15 @@ class Session(QObject):
         self.own_categories: dict = {}  # per value, when the user states it apart from the origin
         self.degree, self.factor = "14", "10"
         self.search = {}  # {(name, "initial" | "low" | "high"): text}
+        self.iso_reference = f"{rm.NU_REFERENCE_NU:g}"  # where the ranks of an isotropic plate are read when ν is estimated
+        self.ranges: dict = {}  # {"low_mass": text, ...}
+        self.clear_placement()
         self.nu_point = {"nu": f"{rm.NU_REFERENCE_NU:g}", "ratio": f"{rm.NU_REFERENCE_RATIO:g}", "sd": ""}
         self.ranks: dict = {}
         self.started = 0.0
         self.solves = 0
         self._running = ""
+        self.points_refusal = ""
         self._records = ()
         self._waiting = False
         self.engine.changed.connect(self._soon)
@@ -82,12 +92,19 @@ class Session(QObject):
         return tuple(engine.registered.records) if engine.standalone and engine.registered is not None else ()
 
     def categories(self) -> dict:
-        """What every entered value is, as the user stated it: the origin says it for the four measured quantities, and nu12
-        is a declared value unless stated otherwise. Without an origin nothing is stated."""
+        """What every entered value is, as the user stated it: the origin says it for the four measured quantities. A held
+        Poisson ratio is stated by itself; where it is estimated only a numerical reference stands in its place."""
         base = {"specimen": MEASURED, "": ""}.get(self.origin, DECLARED)
         found = {key: base for key, _caption, _unit in GEOMETRY}
-        found["nu12"] = DECLARED if self.origin else ""
-        return {**found, **{k: v for k, v in self.own_categories.items() if v}}
+        found["nu12"] = "" if self.nu_held() else DECLARED
+        return {**found, **{k: v for k, v in self.own_categories.items() if v and (k != "nu12" or self.nu_held())}}
+
+    def nu_held(self) -> bool:
+        return self.mode in (FREE, TIED, ISO_HELD)
+
+    def plate_texts(self) -> dict:
+        """The entries as the page takes them: with ν estimated for an isotropic plate the numerical reference is its ν."""
+        return {**self.texts, "nu12": self.iso_reference} if self.mode == ISO_NU else dict(self.texts)
 
     def set_workflow(self, name: str) -> None:
         self.workflow = name
@@ -144,7 +161,9 @@ class Session(QObject):
                         engine.reg_categories[key].clear()
                 engine._registered_changed()
             kind = self.origin if self.origin in dict(rm.SOURCE_KINDS) else ""
-            engine.set_plate(source_kind=kind, source=self.origin_text, **self.texts)
+            engine.set_plate(source_kind=kind, source=self.origin_text, **self.plate_texts())
+            if any(engine.reg_ranges[key].text() != text for key, text in self.ranges.items()):
+                engine.set_ranges(**self.ranges)
             if self.workflow == ISOTROPIC:
                 wanted = sip.NU_FIXED if self.mode == ISO_HELD else sip.NU_ESTIMATED
                 if engine.iso_mode.value() != wanted:
@@ -154,7 +173,111 @@ class Session(QObject):
                             (engine.nu_sd, self.nu_point["sd"])):
             if field.text() != text:
                 field.setText(text)
+        self._place_points()
         self._soon()
+
+    # ------------------------------------------------------------------------------------------ the measurement points
+
+    def geometry(self) -> Optional[spe.EmbeddedGeometry]:
+        """The measurement points the loaded modal file holds itself."""
+        return getattr(self.engine.registered, "geometry", None) if self.records else None
+
+    def geometry_problem(self) -> str:
+        return getattr(self.engine.registered, "geometry_problem", "") if self.records else ""
+
+    def clear_placement(self) -> None:
+        """Nothing is stated about the points of the file; only the unit is proposed, by the file's own record."""
+        self.place = {"unit": "", "corner": "", "x": "", "y": "", "angle": "", "turn": "", "evidence": ""}
+        self.point_checks = dict.fromkeys(POINT_CHECKS, False)
+
+    def set_place(self, key: str, text: str) -> None:
+        """An entry about the placement; the confirmations it belongs to are withdrawn with it."""
+        if self.place[key] == text:
+            return
+        self.place[key] = text
+        for check in {"unit": ("origin",), "corner": ("origin",), "x": ("origin",), "y": ("origin",), "angle": ("axes",),
+                      "turn": ("axes", "face")}.get(key, ()):
+            self.point_checks[check] = False
+        self.push()
+
+    def set_point_check(self, key: str, on: bool) -> None:
+        self.point_checks[key] = bool(on)
+        self.push()
+
+    def placement(self) -> tuple:
+        """(the stated placement or None, what is still missing in words)."""
+        if self.geometry() is None:
+            return None, []
+        place, missing = self.place, []
+        size = [number(self.texts[key]) for key in ("length", "width")]
+        if any(v is None or not v > 0.0 for v in size):
+            missing.append("the plate's length and width (Setup)")
+        if not place["unit"]:
+            missing.append("the unit of the points")
+        corner = None
+        if not place["corner"]:
+            missing.append("where the plate lies in the scan")
+        elif place["corner"] == "entered":
+            corner = tuple(number(place[key]) for key in ("x", "y"))
+            if None in corner:
+                missing.append("scan x and y of the plate's origin corner")
+        angle = number(place["angle"])
+        if angle is None:
+            missing.append("the angle of the length direction")
+        if not place["turn"]:
+            missing.append("the side of the width direction")
+        if missing:
+            return None, missing
+        return spe.GeometryPlacement(float(place["unit"]), angle, 1 if place["turn"] == "ccw" else -1, corner), []
+
+    def points_missing(self) -> list:
+        """What the points of the file still need before shapes can be compared, in words."""
+        missing = list(self.placement()[1])
+        if not self.place["evidence"].strip():
+            missing.append("what the placement rests on")
+        words = {"origin": "the origin", "axes": "the axes", "face": "the measured face", "dof": "the measured direction"}
+        left = [words[key] for key in POINT_CHECKS if not self.point_checks[key]]
+        return missing + (["confirm " + ", ".join(left)] if left else [])
+
+    def uses_file_points(self) -> bool:
+        mapping = self.engine.mapping
+        return mapping is not None and mapping.source.get("schema") == spe.EMBEDDED
+
+    def _place_points(self) -> None:
+        """The points of the file go to the page only when their placement is stated and confirmed completely, and are taken
+        back as soon as it is not. A point document the user chose is never touched here."""
+        engine = self.engine
+        if self.geometry() is None or (engine.mapping is not None and not self.uses_file_points()) or engine._active is not None:
+            return
+        self.points_refusal = ""
+        if self.points_missing():
+            if self.uses_file_points():
+                engine.clear_points()
+            return
+        self.points_refusal = engine.use_file_points(self.placement()[0], number(self.texts["length"]), number(self.texts["width"]))
+        if not self.points_refusal:
+            engine.set_mapping(evidence=self.place["evidence"].strip(), carryover="", frame=True, normal=True, session=True)
+
+    def points_ready(self) -> bool:
+        """The positions of the measurement points are stated completely, from the file or from a document."""
+        engine = self.engine
+        return engine.mapping is not None and not spe.statement_problems(engine.mapping_statement())
+
+    def compare(self) -> bool:
+        """The solutions of the shown live result side by side, with their shapes when the points are placed."""
+        self.engine._say("")
+        return self.engine.run_comparison()
+
+    def set_range(self, key: str, text: str) -> None:
+        self.ranges[key] = text
+        self.push()
+
+    def input_ranges(self) -> dict:
+        """{"mass" | "thickness": (low, high)} as stated now; of a saved result as it was saved."""
+        if self.is_saved():
+            return (self.engine.comparison() or {}).get("input_ranges") or {}
+        ranges, problems = rm.parse_ranges(self.ranges, self.plate()[0])
+        return {} if problems else {key: ranges[key] for key in ("mass", "thickness") if key in ranges}
 
     def stated_search(self) -> tuple:
         """(initial values, ranges, problems) of the entered search settings of the parameters the mode fits."""
@@ -178,7 +301,7 @@ class Session(QObject):
     def plate(self) -> tuple:
         """(plate or None, problems) by the page's own reading of the form."""
         kind = self.origin if self.origin in dict(rm.SOURCE_KINDS) else ""
-        texts = {**self.texts, "source": rm.compose_source(kind, self.origin_text)}
+        texts = {**self.plate_texts(), "source": rm.compose_source(kind, self.origin_text)}
         if self.workflow == ORTHOTROPIC and self.mode == WITH_NU:
             return rm.nu_plate(texts, self.categories(), {})
         return rm.parse_plate(texts, self.categories(), {}, True)
@@ -186,34 +309,41 @@ class Session(QObject):
     def marks(self) -> dict:
         """{key: what is wrong} for the entries that hold something unusable; an empty one is only named as missing."""
         problems = self.plate()[1]
-        return rm.plate_marks(problems, {**self.texts, "source": self.origin_text}, self.categories()) if problems else {}
+        return rm.plate_marks(problems, {**self.plate_texts(), "source": self.origin_text}, self.categories()) if problems else {}
 
     def missing(self) -> list:
-        """[(page, short text)], in the order of the work; [] when a calculation can be started."""
+        """[(page, short text, the entry it is about)], in the order of the work; [] when a calculation can be started."""
         found = []
         if not self.records:
-            found.append((SETUP, "load the modal file"))
-        needed = [(key, caption.lower()) for key, caption, _unit in GEOMETRY]
-        if self.mode != WITH_NU:
-            needed.append(("nu12", "ν12" if self.workflow == ORTHOTROPIC else "ν"))
-        empty = [caption for key, caption in needed if not self.texts[key].strip()]
-        if empty:
-            found.append((SETUP, "enter " + ", ".join(empty)))
+            found.append((SETUP, "load the modal file", "load"))
+        for key, caption, _unit in GEOMETRY:
+            if not self.texts[key].strip():
+                found.append((SETUP, "enter " + caption.lower(), key))
+        nu = "ν12" if self.workflow == ORTHOTROPIC else "ν"
+        if self.nu_held():
+            if not self.texts["nu12"].strip():
+                found.append((SETUP, f"enter {nu}", "nu12"))
+            elif not self.own_categories.get("nu12"):
+                found.append((SETUP, f"state what {nu} is: measured or assumed", "nu_kind"))
         if not self.origin or (self.origin == "other" and not self.origin_text.strip()):
-            found.append((SETUP, "state where the values come from"))
-        if not found or all(page != SETUP or text == "load the modal file" for page, text in found):
+            found.append((SETUP, "state where the values come from", "origin" if not self.origin else "origin_text"))
+        if all(key == "load" for _page, _text, key in found):
             problems = self.plate()[1]
             if problems:
-                found.append((SETUP, problems[0][:1].lower() + problems[0][1:].rstrip(".")))
+                marked = next(iter(self.marks()), "length")
+                found.append((SETUP, problems[0][:1].lower() + problems[0][1:].rstrip("."), marked))
         if self.workflow == ORTHOTROPIC and self.mode != WITH_NU:
-            found += [(SETUP, text) for text in self.stated_search()[2][:1]]
+            found += [(SETUP, text, "search") for text in self.stated_search()[2][:1]]
         if self.records:
             problem = self.assignment_problem()
             if problem:
-                found.append((FREQUENCIES, problem[:1].lower() + problem[1:].rstrip(".")))
-            elif not self.confirmed():
-                found.append((FREQUENCIES, "confirm the mode assignment"))
+                found.append((FREQUENCIES, problem[:1].lower() + problem[1:].rstrip("."), "ranks"))
+            if self.workflow == ISOTROPIC and self.engine.mapping is not None and not self.points_ready():
+                found.append((FREQUENCIES, "complete or remove the point document", "points"))
         return found
+
+    def unconfirmed(self) -> bool:
+        return bool(self.records) and not self.confirmed()
 
     def assignment_problem(self) -> str:
         roles = self.engine.roles()
@@ -240,9 +370,19 @@ class Session(QObject):
         return self.engine.choose_plate_file(path)
 
     def calculate(self) -> bool:
+        """Start what is entered. The assignment is confirmed in the dialog the page asks with (``ask_confirm``), which shows
+        it: when that dialog is declined, or the page refuses, an assignment that was not confirmed stays unconfirmed."""
         self.push()
+        if self.busy() or self.missing():
+            return False
+        before = self.confirmed()
+        if not before:
+            self.engine.reg_fixed.setChecked(True)
         self.solves, self.started = 0, time.monotonic()
-        return self.engine.run_isotropic() if self.workflow == ISOTROPIC else self.engine.run()
+        done = self.engine.run_isotropic() if self.workflow == ISOTROPIC else self.engine.run()
+        if not done and not before:
+            self.engine.reg_fixed.setChecked(False)
+        return done
 
     def cancel(self) -> bool:
         return self.engine.cancel()
@@ -251,7 +391,7 @@ class Session(QObject):
         return self.engine._active in CALCULATIONS
 
     def busy(self) -> bool:
-        return self.engine._active is not None
+        return self.engine._active is not None or self._running in CALCULATIONS  # until its end was followed (``_tell``)
 
     def progress(self) -> Optional[float]:
         """The done share of the ν12 profile (its grid is known); None when the length of the work is not known."""
@@ -268,7 +408,7 @@ class Session(QObject):
         """The page's state while something runs, with the time it has taken."""
         text = {"registered_fit": "Searching for solutions", "nu_profile": "Searching over ν12 and G12 / E",
                 "isotropic": "Searching over ν", "uncertainty": "Assessing the inputs", "review": "Comparing mode shapes",
-                "stability": "Leaving out one record at a time", "plate_read": "Reading the modal file"}.get(
+                "stability": "Leaving out one record at a time", "comparison": "Comparing the solutions", "plate_read": "Reading the modal file"}.get(
                     self.engine._active or "", "")
         if not text:
             return ""
@@ -343,6 +483,9 @@ class Session(QObject):
         if self.records != self._records:
             self._records = self.records
             self.ranks = {record: str(rank) for record, rank in rft.default_ranks(self._records).items()} if self._records else {}
+            self.clear_placement()  # what was stated about the points of another file does not belong to these
+            if self.geometry() is not None and self.geometry().unit_mm is not None:
+                self.place["unit"] = f"{self.geometry().unit_mm:g}"
             if self._records:
                 self.push()  # what was entered before the file was read
         now = self.engine._active or ""
@@ -353,6 +496,7 @@ class Session(QObject):
                 self.solves = 0
             if before in CALCULATIONS and not now and self.has_result() and not self.is_saved():
                 self.finished.emit()
+                self.engine.run_comparison()
         self.changed.emit()
 
     def file_name(self) -> str:

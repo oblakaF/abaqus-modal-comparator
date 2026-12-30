@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QTimer, Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (QBoxLayout, QFrame, QGridLayout, QHBoxLayout, QLineEdit, QPushButton, QScrollArea, QSizePolicy,
                                QVBoxLayout, QWidget)
@@ -10,9 +10,9 @@ from PySide6.QtWidgets import (QBoxLayout, QFrame, QGridLayout, QHBoxLayout, QLi
 from new_gui.tuning_widgets import WrapCheck
 from new_gui_preview import results as rs
 from new_gui_preview import session as ss
-from new_gui_preview.shapes import ShapeForm, ShapeView
-from new_gui_preview.widgets import (ERRORS, FREQUENCIES, Combo, Fold, FrequencyChart, ModeOption, Picture, PlainTable, Segments,
-                                     column, label, rename, restyle, rule)
+from new_gui_preview.shapes import PointsForm, SolutionShapes
+from new_gui_preview.widgets import (ERRORS, FREQUENCIES, Combo, Fold, FrequencyChart, HeatMap, ModeOption, Picture, PlainTable,
+                                     Segments, SpanChart, column, label, rename, restyle, rule)
 from services import research_frequency_tuning as rft
 
 NARROW = 640  # below this width the two columns of a page stand one under the other
@@ -51,6 +51,12 @@ class Page(QScrollArea):
         self.splits.append((line, gap))
         self.box.addLayout(line)
         return a, b
+
+    def lead_to(self, widget, fold=None) -> None:
+        """Bring an entry into view and put the cursor there."""
+        if fold is not None:
+            fold.expand()
+        QTimer.singleShot(0, lambda: (self.ensureWidgetVisible(widget, 40, 80), widget.setFocus(Qt.FocusReason.OtherFocusReason)))
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -106,6 +112,9 @@ class SetupPage(Page):
             self.fields[key], self.kinds[key] = item, kind
             if key == "nu12":
                 self.nu_name = name
+                self.nu_kind = Combo(ss.NU_KINDS, "previewNuKind", "Poisson ratio: measured, or a research assumption")
+                self.nu_kind.currentIndexChanged.connect(lambda _i: self._kind("nu12", self.nu_kind))
+                grid.addWidget(self.nu_kind, line, 2, 1, 2, Qt.AlignmentFlag.AlignLeft)
         self.origin = Combo(ss.ORIGINS, "previewOrigin", "Where the entered values come from")
         self.origin.currentIndexChanged.connect(lambda _i: self._origin())
         self.origin_text = QLineEdit()
@@ -141,7 +150,7 @@ class SetupPage(Page):
             self.treatment.append(cells)
         right.addLayout(grid)
 
-        self.numeric = Fold("Numerical settings", "Numerical settings (optional)")
+        self.numeric = Fold("Advanced settings", "Advanced settings (optional)")
         inner = self.numeric.inner
         self.search_note = label("", "note")
         inner.addWidget(self.search_note)
@@ -171,12 +180,15 @@ class SetupPage(Page):
         grid.setColumnStretch(2, 1)
         self.numbers = {}
         for line, (key, caption, name) in enumerate((("factor", "Search factor for automatic ranges", "previewFactor"),
+                                                     ("iso", "Reference ν where the mode ranks are read (numerical, not a result)",
+                                                      "previewIsoReference"),
                                                      ("nu", "ν12 where the mode ranks are read", "previewNuPoint"),
                                                      ("ratio", "G12 / E where the mode ranks are read", "previewRatioPoint"),
                                                      ("sd", "Declared SD of ln f (optional)", "previewSd"),
                                                      ("degree", "Basis degree of the plate model (4 to 24)", "previewDegree"))):
             words, item = label(caption, "", False), field(name, caption)
-            item.setText({"factor": session.factor, "degree": session.degree, **session.nu_point}[key])
+            item.setText({"factor": session.factor, "degree": session.degree, "iso": session.iso_reference,
+                          **session.nu_point}[key])
             item.textChanged.connect(lambda text, k=key: self._number(k, text))
             grid.addWidget(words, line, 0)
             grid.addWidget(item, line, 1)
@@ -197,8 +209,8 @@ class SetupPage(Page):
         row.addStretch(1)
         self.reference.inner.addLayout(row)
         self.ranges = Fold("Measurement uncertainty and origin of single values", "Measurement uncertainty (optional)")
-        self.ranges.inner.addWidget(label("Lowest and highest value each quantity may have. They are used for the uncertainty "
-                                          "part of a result, not for the estimate.", "note"))
+        self.ranges.inner.addWidget(label("Lowest and highest value each quantity may have, as you measured it. They show what "
+                                          "mass and thickness do to every solution; the estimate does not use them.", "note"))
         grid = QGridLayout()
         grid.setHorizontalSpacing(8)
         grid.setVerticalSpacing(6)
@@ -206,13 +218,18 @@ class SetupPage(Page):
         for place, text in enumerate(("", "Lowest", "Highest", "This value is")):
             grid.addWidget(label(text, "columnHead", False), 0, place)
         self.range_fields, self.own_kinds = {}, {}
+        self.range_rows = {}
         for line, (key, caption, unit) in enumerate((*ss.GEOMETRY, ("nu12", "ν12", "")), start=1):
-            grid.addWidget(label(f"{caption}{', ' + unit if unit else ''}", "", False), line, 0)
+            self.range_rows[key] = [label(f"{caption}{', ' + unit if unit else ''}", "", False)]
+            grid.addWidget(self.range_rows[key][0], line, 0)
             for place, end in enumerate(("low", "high"), start=1):
                 item = field(f"previewRange_{end}_{key}", f"{caption}: {'lowest' if end == 'low' else 'highest'} value")
-                item.textChanged.connect(lambda text, k=f"{end}_{key}": session.engine.set_ranges(**{k: text}))
+                item.textChanged.connect(lambda text, k=f"{end}_{key}": session.set_range(k, text))
                 grid.addWidget(item, line, place)
+                self.range_rows[key].append(item)
                 self.range_fields[f"{end}_{key}"] = item
+            if key == "nu12":
+                continue  # stated beside its value
             kind = Combo((("", "as stated above"), (ss.MEASURED, "measured"), (ss.DECLARED, "declared")), f"previewKind_{key}",
                          f"{caption}: measured or declared")
             kind.currentIndexChanged.connect(lambda _i, k=key, c=kind: self._kind(k, c))
@@ -240,8 +257,8 @@ class SetupPage(Page):
         self.session.push()
 
     def _number(self, key: str, text: str) -> None:
-        if key in ("factor", "degree"):
-            setattr(self.session, key, text.strip())
+        if key in ("factor", "degree", "iso"):
+            setattr(self.session, "iso_reference" if key == "iso" else key, text.strip())
         else:
             self.session.nu_point[key] = text.strip()
         self.session.push()
@@ -259,8 +276,7 @@ class SetupPage(Page):
         if s.workflow == ss.ISOTROPIC:
             held = s.mode == ss.ISO_HELD
             return (("E", rs.ESTIMATED, reference("E1", "E2")),
-                    ("ν", rs.FIXED if held else rs.ESTIMATED,
-                     (nu or "enter ν") + ("" if held else ": names the modes only" if nu else " to name the modes")),
+                    ("ν", rs.FIXED if held else rs.ESTIMATED, (nu or "enter a value") if held else "—"),
                     ("G", rs.CALCULATED, "from E and ν" + (f"; {given['G12']} MPa: shape reference only" if given["G12"] else "")))
         if s.mode == ss.WITH_NU:
             return (("E1 = E2", rs.ESTIMATED, reference("E1", "E2")), ("G12", rs.ESTIMATED, reference("G12")),
@@ -288,15 +304,16 @@ class SetupPage(Page):
                 item.setProperty("problem", wrong)
                 restyle(item)
             item.setToolTip(marks.get(key, "") if wrong else "")
-        words = {ss.MEASURED: "measured", ss.DECLARED: "declared", "": ""}
+        words, held = {ss.MEASURED: "measured", ss.DECLARED: "declared", "": ""}, s.nu_held()
         for key, item in self.kinds.items():
-            text = words.get(categories.get(key, ""), "")
-            if key == "nu12":
-                held = not with_nu and s.mode != ss.ISO_NU
-                text = "not used in this mode" if with_nu else ", ".join(t for t in (text, "fixed" if held else "names the modes") if t)
-            item.setText(text)
-        self.nu_name.setText("ν" if iso else "ν12")
-        if any("reference" in text.lower() for _page, text in s.missing()):
+            item.setText("" if key == "nu12" else words.get(categories.get(key, ""), ""))
+        self.nu_name.setText("Fixed ν" if iso else "Fixed ν12")
+        for widget in (self.nu_name, self.fields["nu12"], self.nu_kind):  # where it is estimated there is nothing to enter
+            widget.setVisible(held)
+        self.nu_kind.setEnabled(free)
+        self.nu_kind.setProperty("problem", bool(s.texts["nu12"].strip()) and not self.nu_kind.currentData())
+        restyle(self.nu_kind)
+        if any("reference" in text.lower() for _page, text, _key in s.missing()):
             self.reference.expand()  # what is asked for must be in view
         for item in (self.origin, self.origin_text, *self.own_kinds.values(), *self.range_fields.values()):
             item.setEnabled(free)
@@ -324,11 +341,27 @@ class SetupPage(Page):
             "The whole numerical range of ν12 and G12 / E is searched; no initial value is needed. The mode ranks are read at "
             "the point below, which is not a material value." if with_nu else "No initial value or range is needed.")
         for key, (words_, item) in self.numbers.items():
-            on = key == "degree" or (key == "factor" and bool(shown)) or (key in s.nu_point and with_nu)
+            on = (key == "degree" or (key == "factor" and bool(shown)) or (key in s.nu_point and with_nu)
+                  or (key == "iso" and s.mode == ss.ISO_NU))
             words_.setVisible(on)
             item.setVisible(on)
             item.setEnabled(free)
-        self.ranges.setVisible(not iso and not with_nu)
+        for key, widgets in self.range_rows.items():
+            for widget in widgets:  # the other inputs are assessed by repeated fits of the fixed-ν12 forms only
+                widget.setVisible(key in ("thickness", "mass") or (not iso and not with_nu))
+            if key in self.own_kinds:
+                self.own_kinds[key].setVisible(True)
+
+    def focus_on(self, key: str) -> None:
+        if key == "load":
+            self.lead_to(self.load)
+        elif key == "search":
+            shown = ss.FITTED.get(self.session.mode, ("G12",))
+            self.lead_to(self.search[shown[0]][1], self.numeric)
+        else:
+            fold = self.reference if key in ("E1", "E2", "G12") else None
+            self.lead_to({"origin": self.origin, "source": self.origin, "origin_text": self.origin_text, "nu_kind": self.nu_kind}.get(
+                key) or self.fields.get(key, self.fields["length"]), fold)
 
 
 # ==================================================================================================== Frequencies
@@ -377,8 +410,8 @@ class FrequenciesPage(Page):
         right.addWidget(self.reset, 0, Qt.AlignmentFlag.AlignLeft)
         self.right = self.splits[0][0].itemAt(1).widget()
         self.box.addSpacing(6)
-        self.shapes = Fold("Compare mode shapes (optional)", "Compare mode shapes")
-        self.form = ShapeForm(session)
+        self.shapes = Fold("Measurement points for mode shapes (optional)", "Measurement points for mode shapes")
+        self.form = PointsForm(session)
         self.shapes.inner.addWidget(self.form)
         self.box.addWidget(self.shapes)
         self.box.addStretch(1)
@@ -438,9 +471,8 @@ class FrequenciesPage(Page):
         self.counts.setText(f"{counts['Estimate']} for the estimate, {counts['Check']} to check, {counts['Ignore']} ignored")
         self.rank_text.setText("Place of the mode in the plate model's frequency order. Proposed: the measured order. Change it "
                                "when a mode is missing or two are swapped."
-                               + (" In this mode the order is read at the point set under Numerical settings."
-                                  if s.mode == ss.WITH_NU else " In this mode the order is read at the entered ν."
-                                  if s.mode == ss.ISO_NU else ""))
+                               + (" In this mode the order is read at the reference point under Advanced settings."
+                                  if s.mode in (ss.WITH_NU, ss.ISO_NU) else ""))
         problem = s.assignment_problem()
         self.problem.setText(problem)
         self.problem.setVisible(bool(problem))
@@ -449,18 +481,32 @@ class FrequenciesPage(Page):
         self.reset.setEnabled(free and (any(s.ranks.get(r) != str(d) for r, d in default.items())))
         self.form.refresh()
 
+    def focus_on(self, key: str) -> None:
+        if key == "points":
+            self.lead_to(self.form.source.buttons[self.form.source.value()], self.shapes)
+        elif self.ranks:
+            bare = next((r for r in self.ranks if not self.session.ranks.get(r, "")), next(iter(self.ranks)))
+            self.lead_to(self.ranks[bare] if key == "ranks" else self.confirm)
+
 
 # ==================================================================================================== Results
 
+SWITCH_NOTE = "Switching changes the display only. No solution is selected or accepted."
+
+
 class ResultsPage(Page):
-    def __init__(self, session):
+    """One solution at a time: its parameters, errors, frequencies and shapes. Everything else is folded away."""
+
+    def __init__(self, session, place_points=None):
         super().__init__(session)
+        self.place_points = place_points or (lambda: None)
         self.empty = label("No result yet.", "muted")
         self.box.addWidget(self.empty)
         self.body = None
-        self.view = None
+        self.view = self.shapes = self.switch = None
+        self.chosen, self.record = None, None  # the solution and the record on display
         self.kind = FREQUENCIES
-        self._key = None
+        self._key = self._result = None
         self.open_folds: set = set()
         self.folds: dict = {}
         self.box.addStretch(1)
@@ -468,14 +514,20 @@ class ResultsPage(Page):
     def key(self) -> tuple:
         e = self.session.engine
         return (self.session.workflow, e.result, e.block, e.stability, e.uncertainty, e.saved_path, e.nu_block, e.nu_saved_path,
-                e.iso_block, e.iso_saved_path, e.review)
+                e.iso_block, e.iso_saved_path, e.review, e.comparison(), str(self.session.input_ranges()),
+                str(self.session.points_ready()), str(self.session.busy()))
 
     def refresh(self) -> None:
         key = self.key()
-        if self._key is None or len(key) != len(self._key) or any(a is not b and a != b if isinstance(a, (str, type(None))) else
-                                                                  a is not b for a, b in zip(key, self._key)):
-            self._key = key
-            self._show(rs.view_of(self.session.engine))
+        if self._key is None or any(a is not b and a != b if isinstance(a, (str, type(None))) else
+                                    a is not b for a, b in zip(key, self._key)):
+            result = (key[0], key[1], key[2], key[6], key[8])
+            if self._result is None or any(a is not b and a != b if isinstance(a, str) else a is not b
+                                           for a, b in zip(result, self._result)):
+                self.chosen = self.record = None  # another result: its first solution is shown, from its conclusion on
+                QTimer.singleShot(0, lambda: self.verticalScrollBar().setValue(0))
+            self._key, self._result = key, result
+            self._show(rs.view_of(self.session.engine, self.session.input_ranges(), self.chosen))
         self.empty.setVisible(self.view is None)
         if self.view is None:
             self.empty.setText("Calculating…" if self.session.calculating() else "No result for the current entries. Press "
@@ -483,53 +535,41 @@ class ResultsPage(Page):
         else:
             self._refresh_checks()
 
+    def show_solution(self, number: int) -> None:
+        """Display another solution; the reader stays at the same place of the page."""
+        if self.view is None or number == self.view.current.number:
+            return
+        self.chosen, place = number, self.verticalScrollBar().value()
+        if self.shapes is not None and self.shapes.record is not None:
+            self.record = self.shapes.record.currentData()
+        self._show(rs.view_of(self.session.engine, self.session.input_ranges(), number))
+        QTimer.singleShot(0, lambda: self.verticalScrollBar().setValue(place))
+        if self.switch is not None and str(number) in self.switch.buttons:
+            self.switch.buttons[str(number)].setFocus()
+
     def _show(self, view) -> None:
+        if self.shapes is not None and self.shapes.record is not None and self.chosen is not None:
+            self.record = self.shapes.record.currentData()
         self.view = view
         if self.body is not None:
             self.body.hide()
             self.body.setParent(None)
             self.body.deleteLater()
             self.body = None
-        self.splits, self.folds, self.checks = [], {}, None
+        self.splits, self.folds, self.checks, self.shapes, self.switch = [], {}, None, None, None
         if view is None:
             return
         self.body, box = column(14)
         self.box.insertWidget(1, self.body)
-        banner = QFrame()
-        banner.setObjectName("verdict")
-        banner.setProperty("tone", view.tone)
-        inner = QVBoxLayout(banner)
-        inner.setContentsMargins(14, 10, 14, 10)
-        inner.setSpacing(3)
-        self.verdict = label(view.headline, "verdictTitle")
-        inner.addWidget(self.verdict)
-        self.reasons = [label(reason) for reason in view.reasons]
-        for reason in self.reasons:
-            inner.addWidget(reason)
-        self.limitation = label(("Saved result, shown as exported; nothing was recalculated. " if view.saved else "")
-                                + rs.LIMITATION, "note")
-        inner.addWidget(self.limitation)
-        box.addWidget(banner)
+        box.addWidget(self._banner(view))
+        if len(view.solutions) > 1:
+            box.addWidget(self._switcher(view))
 
         line = QBoxLayout(QBoxLayout.Direction.LeftToRight)
         line.setSpacing(32)
         self.parameters = PlainTable(("Parameter", "Value", "Status", "Range or uncertainty"), view.parameters, "previewParameters")
         line.addWidget(self.parameters, 3, Qt.AlignmentFlag.AlignTop)
-        metrics = QWidget()
-        grid = QGridLayout(metrics)
-        grid.setContentsMargins(0, 4, 0, 0)
-        grid.setHorizontalSpacing(28)
-        grid.setVerticalSpacing(0)
-        used = {word: sum(r.use == word for r in view.rows) for word in ("Estimate", "Check")}
-        self.metrics = {}
-        for place, (word, caption, value) in enumerate((("Estimate", "Estimation error (RMS)", view.rms_estimate),
-                                                        ("Check", "Prediction error (RMS)", view.rms_check))):
-            number = label(rs.percent(value), "metric", False)
-            grid.addWidget(label(caption, "columnHead", False), 0, place)
-            grid.addWidget(number, 1, place)
-            grid.addWidget(label(f"{used[word]} records" + ("" if word == "Estimate" else ", kept back"), "note", False), 2, place)
-            self.metrics[word] = number
-        line.addWidget(metrics, 0, Qt.AlignmentFlag.AlignTop)
+        line.addWidget(self._errors(view), 0, Qt.AlignmentFlag.AlignTop)
         box.addLayout(line)
         self.splits.append((line, 32))
 
@@ -542,12 +582,20 @@ class ResultsPage(Page):
         box.addLayout(head)
         self.chart = FrequencyChart()
         self.chart.show_rows(view.rows, self.kind)
+        self.chart.setVisible(bool(view.rows))
         box.addWidget(self.chart)
-        if view.solutions is not None:
-            box.addWidget(label(view.solutions_title, "groupTitle"))
-            self.solutions = PlainTable(view.solutions.headers, view.solutions.rows, "previewSolutions")
-            box.addWidget(self.solutions)
-            box.addWidget(label(view.solutions.note, "note"))
+        if not view.rows:
+            box.addWidget(label(rs.NOT_COMPARED, "muted"))
+        box.addWidget(label("Mode shapes", "groupTitle"))
+        self.shapes = SolutionShapes()
+        session = self.session
+        ready = session.points_ready()
+        self.shapes.show_view(view, self.record, ready and not view.saved and not session.busy(),
+                              "" if ready else session.geometry_problem(), not view.saved)
+        self.shapes.asked.connect(lambda: self.place_points())
+        self.shapes.compare.connect(lambda: session.compare())
+        box.addWidget(self.shapes)
+
         folds, rows = column(0)
         for section in view.sections:
             fold = Fold(section.title, section.title)
@@ -563,6 +611,59 @@ class ResultsPage(Page):
                 self.folds[key].expand()
         self.resizeEvent_now()
 
+    def _banner(self, view) -> QFrame:
+        banner = QFrame()
+        banner.setObjectName("verdict")
+        banner.setProperty("tone", view.tone)
+        inner = QVBoxLayout(banner)
+        inner.setContentsMargins(14, 10, 14, 10)
+        inner.setSpacing(3)
+        self.verdict = label(view.headline, "verdictTitle")
+        inner.addWidget(self.verdict)
+        self.reasons = [label(reason) for reason in view.reasons]
+        for reason in self.reasons:
+            inner.addWidget(reason)
+        self.limitation = label(("Saved result, shown as exported; nothing was recalculated. " if view.saved else "")
+                                + rs.LIMITATION, "note")
+        inner.addWidget(self.limitation)
+        return banner
+
+    def _switcher(self, view) -> QWidget:
+        """The solutions within the diagnostic level; another one only while it is on display."""
+        holder = QWidget()
+        row = QHBoxLayout(holder)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(10)
+        shown = list(view.primary) + ([] if view.current in view.primary else [view.current])
+        row.addWidget(label("Solution", "groupTitle", False))
+        self.switch = Segments([(str(s.number), s.letter) for s in shown], str(view.current.number), "previewSolution", "Show solution")
+        self.switch.changed.connect(lambda number: self.show_solution(int(number)))
+        row.addWidget(self.switch)
+        rest = len(view.solutions) - len(view.primary)
+        self.switch_note = label(
+            ("" if view.current.within else f"Solution {view.current.letter} is above the {rs.rft.MISFIT_RMS:.0%} diagnostic level. ")
+            + SWITCH_NOTE + (f" {rs._count(rest, 'further solution')} under Advanced diagnostics." if rest else ""),
+            "note" if view.current.within else "warningText")
+        row.addWidget(self.switch_note, 1)
+        return holder
+
+    def _errors(self, view) -> QWidget:
+        metrics = QWidget()
+        grid = QGridLayout(metrics)
+        grid.setContentsMargins(0, 4, 0, 0)
+        grid.setHorizontalSpacing(28)
+        grid.setVerticalSpacing(0)
+        used = {word: sum(r.use == word for r in view.solutions[0].rows) for word in ("Estimate", "Check")}
+        self.metrics = {}
+        for place, (word, caption, value) in enumerate((("Estimate", "Estimation error (RMS)", view.rms_estimate),
+                                                        ("Check", "Prediction error (RMS)", view.rms_check))):
+            number = label(rs.percent(value), "metric", False)
+            grid.addWidget(label(caption, "columnHead", False), 0, place)
+            grid.addWidget(number, 1, place)
+            grid.addWidget(label(f"{used[word]} records" + ("" if word == "Estimate" else ", kept back"), "note", False), 2, place)
+            self.metrics[word] = number
+        return metrics
+
     def resizeEvent_now(self) -> None:
         narrow = self.viewport().width() - 48 < NARROW
         for line, _gap in self.splits:
@@ -576,30 +677,55 @@ class ResultsPage(Page):
         """The content of a part is made when it is opened for the first time."""
         if fold.inner.count():
             return
-        if section.key == "shapes":
-            view = ShapeView("previewShape")
-            view.show_review(self.view.review)
-            fold.inner.addWidget(view)
-            return
         if section.key == "uncertainty" and self.view.kind == "fixed" and not self.view.saved:
             fold.inner.addWidget(self._checks_row())
+        if section.key == "advanced":
+            self._fill_others(fold)
+        if section.heat:
+            heat = section.heat
+            fold.inner.addWidget(HeatMap(heat["rows"], heat["columns"], heat["values"], name="previewSensitivityMap", form="{:+.2f}",
+                                         title="Sensitivity of the model frequencies", top=heat["top"], widest=130,
+                                         tip=lambda r, c, h=heat: f"{h['rows'][r]}, {h['columns'][c]}: "
+                                         + ("not defined" if h["values"][r][c] is None else f"{h['values'][r][c]:+.4f}")))
+        if section.spans:
+            fold.inner.addWidget(SpanChart(section.spans, "previewSpans"))
         if section.note:
             fold.inner.addWidget(label(section.note, "muted"))
         if section.picture is not None:
             fold.inner.addWidget(Picture(section.picture, 300, f"previewPicture_{section.key}"))
+        holder = fold
+        if section.heat and section.tables:  # the picture says it; the numbers are one press away
+            holder = Fold(section.tables[0].caption, f"{section.title}: exact numbers")
+            fold.inner.addWidget(holder)
         for k, table in enumerate(section.tables):
-            if table.caption:
-                fold.inner.addWidget(label(table.caption, "groupTitle"))
-            fold.inner.addWidget(PlainTable(table.headers, table.rows, f"previewTable_{section.key}_{k}",
-                                            range(2, 7) if section.key == "frequencies" else ()))
+            if table.caption and holder is fold:
+                holder.inner.addWidget(label(table.caption, "groupTitle"))
+            holder.inner.addWidget(PlainTable(table.headers, table.rows, f"previewTable_{section.key}_{k}",
+                                              range(2, 7) if section.key == "frequencies" else ()))
             if table.note:
-                fold.inner.addWidget(label(table.note, "note"))
-        if section.key == "details":
+                holder.inner.addWidget(label(table.note, "note"))
+        if section.key == "frequencies" and section.tables:
             copy = QPushButton("Copy the frequency table")
             copy.setObjectName("link")
             copy.clicked.connect(lambda: QGuiApplication.clipboard().setText("\n".join("\t".join(row) for row in (
                 rs.frequency_table(self.view.rows).headers, *rs.frequency_table(self.view.rows).rows))))
             fold.inner.addWidget(copy, 0, Qt.AlignmentFlag.AlignLeft)
+
+    def _fill_others(self, fold: Fold) -> None:
+        """The way to every solution above the diagnostic level."""
+        others = [s for s in self.view.solutions if s not in self.view.primary]
+        if not others:
+            return
+        row = QHBoxLayout()
+        row.addWidget(label("Show a solution above the level:", "muted", False))
+        for s in others[:12]:
+            button = QPushButton(s.letter)
+            button.setObjectName(f"previewOther_{s.number}")
+            button.setAccessibleName(f"Show solution {s.letter}, above the diagnostic level")
+            button.clicked.connect(lambda _on, n=s.number: self.show_solution(n))
+            row.addWidget(button)
+        row.addStretch(1)
+        fold.inner.addLayout(row)
 
     def _checks_row(self) -> QWidget:
         """The two further calculations of a fixed-nu12 result: the page's own actions."""
@@ -630,7 +756,8 @@ class ResultsPage(Page):
         inputs.setEnabled(engine.uncertainty_button.isEnabled())
         stability.setEnabled(engine.stability_button.isEnabled())
         why.setText("" if self.session.busy() or inputs.isEnabled() else
-                    "Input uncertainty needs one single solution; this result has none.")
+                    "Repeated fits need one single solution; this result has several. The exact effect of "
+                    "mass and thickness on every solution is shown above.")
         why.setVisible(bool(why.text()))
 
 
