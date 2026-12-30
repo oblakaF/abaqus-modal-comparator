@@ -365,11 +365,17 @@ class ResearchTuningPanel(QWidget):
     ``registered_source()`` (ABM-AUD-5) gives the validated source of the comparison shown on Analyze, or raises
     ``analyze_model.StepFailed`` with the reason there is none."""
 
+    changed = Signal()  # GUI-PREVIEW-R1: something this page shows may have changed (another view of it can follow)
+
     def __init__(self, ask_path: Optional[Callable[[str, str], str]] = None, ask_save: Optional[Callable[[str], str]] = None,
                  ask_confirm: Optional[Callable[[str, str], bool]] = None,
                  registered_source: Optional[Callable[[], dict]] = None):
         super().__init__()
         self._registered_source = registered_source
+        # ORTHOTROPIC-ESTIMATION-R2: the start and the ranges the user states for the search of a standalone plate, as
+        # TuningRequest takes them; this page has no fields for them, the preview interface does (set_search)
+        self.search_initial: tuple = ()
+        self.search_bounds: tuple = ()
         self.registered: Optional[rre.RegisteredSet] = None  # ABM-AUD-5: the registered set in use
         self.registered_data: Optional[dict] = None  # what Analyze gave for it (its inputs are checked before a fit)
         # PLATE-DIRECT-ESTIMATION-01: True while ``registered`` holds a standalone plate's modal set (no FE model, no
@@ -1652,7 +1658,7 @@ class ResearchTuningPanel(QWidget):
         self.declared.setPlaceholderText("optional, e.g. 3:4, 4:3 (record:rank)")
         self.search = QLineEdit("10")
         self.search.setObjectName("tuningSearch")
-        self.search.setToolTip("Bounds: the data-scaled start divided and multiplied by this factor. The INP values do not "
+        self.search.setToolTip("Range: the data-scaled start divided and multiplied by this factor; E1 and E2 share one range. The INP values do not "
                                "set the start or the bounds.")
         self.degree = QLineEdit("14")
         self.parameterization.currentIndexChanged.connect(lambda _i: self._settings_changed())
@@ -5080,10 +5086,20 @@ class ResearchTuningPanel(QWidget):
             excluded=[r for r, role in roles.items() if role == rft.EXCLUDED], declared=declared)
         # MATERIAL-ESTIMATION-NU-GUI-01: the estimated-nu12 form takes only the observations of this request
         form = rft.TIED if self.nu_form() else self.parameterization.currentData()
+        stated = {} if self.nu_form() or not self.standalone or self.workflow == rm.WORKFLOW_ISOTROPIC else {
+            "initial": self.search_initial, "bounds": self.search_bounds}
         # MAT-5: the specimen inputs belong to the INP route; the plate routes have their own form
         specimen = rm.parse_specimen(self.specimen_texts()) if self.registered is None else ()
         return rft.TuningRequest(observations, form, rft.DECLARED if declared else rft.RANK_ORDER,
-                                 float(self.search.text()), degree=int(self.degree.text()), specimen=specimen)
+                                 float(self.search.text()), degree=int(self.degree.text()), specimen=specimen,
+                                 **stated)
+
+    def set_search(self, initial: tuple = (), bounds: tuple = ()) -> None:
+        """ORTHOTROPIC-ESTIMATION-R2: state the start ((name, MPa), ...) and the ranges ((name, low, high), ...) of the
+        search of a standalone plate; empty: both are taken from the data. The service checks them before a fit."""
+        if (tuple(initial), tuple(bounds)) != (self.search_initial, self.search_bounds):
+            self.search_initial, self.search_bounds = tuple(initial), tuple(bounds)
+            self._settings_changed()
 
     def run(self) -> bool:
         if self.nu_form():  # MATERIAL-ESTIMATION-NU-GUI-01: its own service, never a fixed-nu12 fit in its place
@@ -5529,6 +5545,7 @@ class ResearchTuningPanel(QWidget):
         if why or not self.sandwich_export_note.text().startswith(("Exported", "Not exported")):
             self.sandwich_export_note.setText(why or "Export for Abaqus: the face material's *Elastic record with the "
                                               "trial E1 = E2 and G12; the core and the ties are not written.")
+        self.changed.emit()
 
 
 __all__ = ["ResearchTuningPanel"]

@@ -141,6 +141,7 @@ def _refit(inputs, request, names, x_full, bounds, left_out, counter, cancel) ->
     problem.tracked = request.tracked_spectrum  # ABM-AUD-5: a refit follows the same fixed branches as the fit
     fit = rft._with_exchanged_search(problem, rft._solve(problem, x_full, request.search_factor, bounds=bounds),
                                      request.search_factor)  # one selection rule for the baseline and every refit
+    fit = rft._with_wide_search(problem, fit, x_full)  # ORTHOTROPIC-ESTIMATION-R2: and one way to search the range
     minima = fit["minima"]
     best = minima[0]
     # the refit's minimum with the full fit's axis assignment: the change it shows is the record's own influence; the
@@ -258,6 +259,9 @@ def run_stability(inputs: rft.AbaqusPlateInputs, request: rft.TuningRequest, bas
     recorded = {(o["record"], o["role"], o["surrogate_rank"]) for o in baseline.request.get("observations", [])}
     if recorded != {(o.record, o.role, o.surrogate_rank) for o in request.observations}:
         raise rft.TuningRefused("The stability check needs the request that produced this result.")
+    if ({n: v for n, v in request.initial} != baseline.request.get("initial", {})
+            or {n: [low, high] for n, low, high in request.bounds} != baseline.request.get("bounds", {})):
+        raise rft.TuningRefused("The stability check needs the search settings that produced this result.")
     full = baseline.minima[0]["values"]
     x_full = np.array([math.log(full[n]) for n in names])
     bounds = (np.array([math.log(baseline.initialization["bounds"][n][0]) for n in names]),

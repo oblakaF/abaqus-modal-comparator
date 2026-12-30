@@ -871,6 +871,9 @@ def tracked_request(rset: RegisteredSet, plate: Plate, request: rft.TuningReques
     if request.parameterization == rft.TIED and inputs.E1 != inputs.E2:
         raise EstimationRefused(INVALID_INPUT, "The form E1 = E2 needs equal reference E1 and E2; enter equal values or "
                                                "choose the three-parameter form.")
+    unusable = rft.search_problems(request, plate.nu12)  # ORTHOTROPIC-ESTIMATION-R2: the stated start and ranges
+    if unusable:
+        raise EstimationRefused(INVALID_INPUT, " ".join(unusable))
     if review is None:
         return replace(request, tracked_spectrum=None)
     if not review_is_current(review, rset, plate, request.degree):

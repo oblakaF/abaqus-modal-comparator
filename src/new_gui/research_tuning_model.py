@@ -996,6 +996,17 @@ BEAM_VALUE_KINDS_TEXT = ("Measured: you measured it on this beam. Declared: take
                          "tab). No value is entered or assumed by the program.")
 
 
+def search_text(request: rft.TuningRequest) -> str:
+    """ORTHOTROPIC-ESTIMATION-R2: where the search of this request starts and what range it covers, in one or two sentences."""
+    text = ("Search range: the start scaled from the measured frequencies, divided and multiplied by "
+            f"{request.search_factor:g}" + ("; E1 and E2 share one range" if request.parameterization == rft.FREE else "") + ".")
+    if request.bounds:
+        text += " Stated ranges: " + ", ".join(f"{n} {low:g} to {high:g} MPa" for n, low, high in request.bounds) + "."
+    if request.initial:
+        text += " Stated initial values: " + ", ".join(f"{n} {value:g} MPa" for n, value in request.initial) + "."
+    return text
+
+
 def compose_source(kind: str, details: str) -> str:
     """The source statement from the user's own choice and words only: '' when the user gave neither."""
     label = dict(SOURCE_KINDS).get(kind or "", "")
@@ -1334,8 +1345,7 @@ def confirmation_text(rset: rre.RegisteredSet, plate: rre.Plate, request: rft.Tu
               "Material axis 1: " + ("not stated (no E1 / E2 will be named)" if not plate.material_axis else
                                      f"along the {'length' if plate.material_axis == rre.AXIS_LENGTH else 'width'}; "
                                      f"evidence: {plate.material_axis_evidence}"),
-              f"Fitted: {request.parameterization}. Search bounds: the start scaled from the measured frequencies, divided "
-              f"and multiplied by {request.search_factor:g}. Ritz basis degree {request.degree}.",
+              f"Fitted: {request.parameterization}. {search_text(request)} Ritz basis degree {request.degree}.",
               "", "Model assumptions:"] + [f"  - {text}" for text in rre.ASSUMPTIONS]
     lines += ["", "Research only: the result is a conditional estimate of this model. It is not a material property, it "
                   "changes no production status, and this confirmation is not a scientific approval of any value."]
@@ -2114,9 +2124,8 @@ def standalone_confirmation_text(pset: spe.PlateModalSet, plate: rre.Plate, requ
               "Stated thickness range: " + (f"{thickness[0]:g} to {thickness[1]:g} mm" if thickness else "none"),
               "Comparison reference: " + ("neutral 1000 MPa (not a statement)" if neutral else
                                           ", ".join(f"{n} {v:g}" for n, v in zip(("Ex", "Ey", "Gxy"), plate.reference)) + " MPa"),
-              f"Fitted: {request.parameterization} (E1 = Ex along the length, E2 = Ey along the width, G12 = Gxy). Search "
-              f"bounds: the start scaled from the measured frequencies, divided and multiplied by "
-              f"{request.search_factor:g}. Ritz basis degree {request.degree}.",
+              f"Fitted: {request.parameterization} (E1 = Ex along the length, E2 = Ey along the width, G12 = Gxy). "
+              f"{search_text(request)} Ritz basis degree {request.degree}.",
               "", "Model assumptions:"] + [f"  - {text}" for text in spe.ASSUMPTIONS]
     lines += ["", "Research only: the result is a frequency-only diagnostic hypothesis. It is not a verified estimate or a "
                   "material property, it changes no production status, and this confirmation is not a scientific approval "
@@ -2159,9 +2168,8 @@ def _tracked_confirmation_text(pset, plate, request, ranges, review, table) -> s
               "Point positions: " + ("CONDITIONAL CARRYOVER from another session, NOT VERIFIED; it rests on: "
                                      + str(mapping.get("carryover_basis", "")) if mapping["conditional"] else
                                      "declared by you to be of this session; not verified by the program") + ".",
-              f"Fitted: {request.parameterization} (E1 = Ex along the length, E2 = Ey along the width, G12 = Gxy). Search "
-              f"bounds: the start scaled from the measured frequencies, divided and multiplied by "
-              f"{request.search_factor:g}. Ritz basis degree {request.degree}.",
+              f"Fitted: {request.parameterization} (E1 = Ex along the length, E2 = Ey along the width, G12 = Gxy). "
+              f"{search_text(request)} Ritz basis degree {request.degree}.",
               "", "Model assumptions:"] + [f"  - {text}" for text in spe.TRACKED_ASSUMPTIONS]
     lines += ["", "Research only: the result is a shape-tracked diagnostic hypothesis. " + spe.NOT_AN_IDENTITY + " It is "
                   "not a verified estimate or a material property, it changes no production status, and this confirmation "
@@ -3642,7 +3650,7 @@ def abaqus_export_unavailable(result: Optional[rft.TuningResult], sources: Optio
     if saved or sources is None:
         return ("Export for Abaqus: not available for a saved result, whose INP was not re-read. Choose the files and run "
                 "the tuning.")
-    if registered or not sources.inputs.inp_path:
+    if registered or sources.inputs is None or not sources.inputs.inp_path:  # a cancelled plate fit has no inputs
         return ("Export for Abaqus: not available for the registered route or a standalone plate, which have no INP material "
                 "block to write.")
     if result.status == rft.CANCELLED:

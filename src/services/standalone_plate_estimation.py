@@ -243,6 +243,9 @@ def check_request(pset: PlateModalSet, plate: rre.Plate, request: rft.TuningRequ
                                                        "values, leave the reference empty or choose the three-parameter form.")
     if not request.search_factor > 1.0:
         raise rre.EstimationRefused(rre.INVALID_INPUT, "The search range factor must exceed 1.")
+    unusable = rft.search_problems(request, plate.nu12)  # ORTHOTROPIC-ESTIMATION-R2: the stated start and ranges
+    if unusable:
+        raise rre.EstimationRefused(rre.INVALID_INPUT, " ".join(unusable))
     return inputs
 
 

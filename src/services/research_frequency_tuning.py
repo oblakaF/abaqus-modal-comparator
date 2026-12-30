@@ -57,7 +57,7 @@ from typing import Callable, Mapping, Optional, Sequence
 import numpy as np
 from scipy.optimize import least_squares
 
-from domain.plate_material_problem import PlateBendingParameters, PlateGeometry
+from domain.plate_material_problem import PlateBendingParameters, PlateForwardRefusal, PlateGeometry
 from services.plate_ritz_forward import RitzNumericalConfig, solve_ritz
 # AUDIT-FIX-01: the safe writing of every research export, offered to the pages beside write_export
 from services.research_export_safety import (JSON_SUFFIX, TEXT_SUFFIX, ExportRefused, existing_files, named_sources, pair_of,
@@ -712,9 +712,87 @@ class TuningRequest:
     # the spectrum is the ascending one, as before. It is no part of the request's identity or of its saved form.
     tracked_spectrum: Optional[Callable] = field(default=None, compare=False, repr=False)
     specimen: tuple = ()  # MAT-5: SpecimenOverride items used in place of the INP values; () keeps the INP
+    # ORTHOTROPIC-ESTIMATION-R2, optional and stated by the user, in MPa: where the search starts, ((name, value), ...), and
+    # the range of a parameter, ((name, low, high), ...). A name left out keeps the start or the range taken from the data.
+    initial: tuple = ()
+    bounds: tuple = ()
 
     def fit_rows(self) -> tuple:
         return tuple(o for o in self.observations if o.role == FIT)
+
+
+# ---------------------------------------------------------------------------------------------- ORTHOTROPIC-ESTIMATION-R2
+# Three different things: the START of the search (from the data, or stated), its RANGE (from the data, or stated) and the
+# INP / reference constants, which are for comparison only and set neither.
+
+DOMAIN_NOTE = ("E1 and E2 share one range, so the range itself prefers neither plate direction: the lower of their two "
+               "data-scaled starts divided by the search factor, to the higher one multiplied by it.")
+RECIPROCITY = "E2/E1 (limit 1/nu12² of the fixed nu12)"  # how the admissibility limit is named among the active limits
+ADMISSIBLE_MARGIN = 1.0e-6  # 1 - nu12 nu21 of every evaluated point is above it (numerical; the condition itself is > 0)
+RECIPROCITY_NEAR = 1.0e-3  # ln distance to the limit within which a minimum is reported as lying on it (numerical)
+
+
+def ratio_limit(nu12: float) -> float:
+    """The largest admissible E2 / E1 at a fixed nu12: 1 - nu12 nu21 > 0 with nu21 = nu12 E2 / E1."""
+    return math.inf if nu12 == 0.0 else (1.0 - ADMISSIBLE_MARGIN) / (nu12 * nu12)
+
+
+def search_problems(request: "TuningRequest", nu12: float) -> list:
+    """Why the stated start and ranges cannot be used, every reason; [] when they can (or when none is stated)."""
+    names = PARAMETERIZATIONS[request.parameterization]
+    problems, limits = [], {}
+
+    def positive(value) -> bool:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0.0
+
+    for what, items in (("initial value", request.initial), ("search range", request.bounds)):
+        given = [item[0] for item in items]
+        for name in sorted(set(given)):
+            if name not in names:
+                problems.append(f"A {what} is stated for {name}, which the form {request.parameterization} does not fit.")
+            elif given.count(name) > 1:
+                problems.append(f"The {what} of {name} is stated more than once.")
+    for name, low, high in request.bounds:
+        if not (positive(low) and positive(high)):
+            problems.append(f"The search range of {name} needs two positive numbers in MPa.")
+        elif not low < high:
+            problems.append(f"The search range of {name} must go from a lower to a higher value.")
+        else:
+            limits[name] = (low, high)
+    for name, value in request.initial:
+        if not positive(value):
+            problems.append(f"The initial value of {name} must be a positive number in MPa.")
+        elif name in limits and not limits[name][0] < value < limits[name][1]:
+            problems.append(f"The initial value of {name}, {value:g} MPa, is not inside its stated range {limits[name][0]:g} to "
+                            f"{limits[name][1]:g} MPa.")
+    if "E1" in names and "E1" in limits and "E2" in limits and limits["E2"][0] / limits["E1"][1] >= ratio_limit(nu12):
+        problems.append(f"No E1 and E2 of the stated ranges are admissible with nu12 = {nu12:g}: E2 / E1 must stay below "
+                        f"1 / nu12² = {ratio_limit(nu12):.4g}.")
+    values = dict(request.initial)
+    if not problems and "E1" in values and "E2" in values and values["E2"] / values["E1"] >= ratio_limit(nu12):
+        problems.append(f"The initial E1 and E2 are not admissible with nu12 = {nu12:g}: E2 / E1 must stay below 1 / nu12² = "
+                        f"{ratio_limit(nu12):.4g}.")
+    return problems
+
+
+def _search_domain(names, x0: np.ndarray, request: "TuningRequest") -> tuple:
+    """(start, lower, upper) in ln p. ``x0``: the data-scaled start. The default range is ``DOMAIN_NOTE``; a stated start or
+    range replaces it for the parameter it names, and no stated value changes the range of another one."""
+    low, high = x0 - math.log(request.search_factor), x0 + math.log(request.search_factor)
+    if "E1" in names:
+        pair = [names.index("E1"), names.index("E2")]
+        low[pair], high[pair] = low[pair].min(), high[pair].max()
+    for name, lowest, highest in request.bounds:
+        low[names.index(name)], high[names.index(name)] = math.log(lowest), math.log(highest)
+    start = x0.copy()
+    for name, value in request.initial:
+        k = names.index(name)
+        if not low[k] < math.log(value) < high[k]:
+            raise TuningRefused(f"The initial value of {name}, {value:g} MPa, is outside the search range {math.exp(low[k]):.4g} "
+                                f"to {math.exp(high[k]):.4g} MPa taken from the data. State a range for {name} as well, or a "
+                                "larger search factor.")
+        start[k] = math.log(value)
+    return start, low, high
 
 
 def default_ranks(records: Sequence[tuple]) -> dict:
@@ -866,21 +944,54 @@ class _Problem:
         top = max(o.surrogate_rank for o in rows)
         self.surrogate = Surrogate(inputs, degree, max(top + 4, 12))
         self.inputs, self.names, self.rows, self.cancel, self.progress = inputs, names, rows, cancel, progress
+        self.degree, self.top = degree, top
         self.tracked = tracked  # ABM-AUD-5: TuningRequest.tracked_spectrum, or None for the ascending spectrum
         self.count = 0
 
-    def spectrum(self, x: np.ndarray) -> np.ndarray:
+    def step(self) -> None:
+        """One solve is about to start: it is counted and told, or the calculation ends here when it was cancelled."""
         if self.cancel is not None and self.cancel.is_set():
             raise _Cancelled()
         self.count += 1
         if self.progress is not None:
             self.progress(self.count)
+
+    def spectrum(self, x: np.ndarray) -> np.ndarray:
+        self.step()
         moduli = _moduli(self.names, np.exp(x), self.inputs)
         if self.tracked is not None:
             return np.asarray(self.tracked(self.surrogate, moduli["E1"], moduli["E2"], moduli["G12"]), dtype=float)
         return self.surrogate.frequencies(moduli["E1"], moduli["E2"], moduli["G12"])
 
+    def ratio_room(self, x: np.ndarray) -> float:
+        """ln distance of E2 / E1 to its admissible limit at the fixed nu12; not positive: the point is inadmissible."""
+        if "E1" not in self.names:
+            return math.inf if abs(self.inputs.nu12) < 1.0 else -math.inf
+        return math.log(ratio_limit(self.inputs.nu12)) - float(x[self.names.index("E2")] - x[self.names.index("E1")])
+
+    def admissible_start(self, x: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
+        """``x`` inside the range and admissible: E1 is raised and E2 lowered alike until E2 / E1 is half the limit, as far
+        as the range lets them."""
+        x = np.clip(x, lower + 1e-9, upper - 1e-9)
+        for _pass in range(2):  # when one of the two meets its end of the range, the other takes the rest
+            short = math.log(2.0) - self.ratio_room(x)
+            if short <= math.log(2.0):  # already admissible
+                break
+            i, j = self.names.index("E1"), self.names.index("E2")
+            x[i], x[j] = min(x[i] + short / 2, upper[i] - 1e-9), max(x[j] - short / 2, lower[j] + 1e-9)
+        if self.ratio_room(x) <= 0.0:
+            i, j = self.names.index("E1"), self.names.index("E2")
+            x[i], x[j] = upper[i] - 1e-9, lower[j] + 1e-9
+        if self.ratio_room(x) <= 0.0:
+            raise TuningRefused(f"The search range holds no E1 and E2 that are admissible with nu12 = {self.inputs.nu12:g}: E2 / "
+                                f"E1 must stay below 1 / nu12² = {ratio_limit(self.inputs.nu12):.4g}.")
+        return x
+
     def residual(self, x, rows=None):
+        """The residuals; infinite at an inadmissible point (1 - nu12 nu21 not positive), which is never solved: the
+        optimizer refuses such a trial step and shortens it, so no accepted point is inadmissible."""
+        if self.ratio_room(x) <= 0.0:
+            return np.full(len(rows or self.rows), math.inf)
         return _residuals(self.spectrum(x), rows or self.rows)
 
     def jacobian(self, x, rows=None, step=1.0e-5):
@@ -889,6 +1000,10 @@ class _Problem:
             up, down = x.copy(), x.copy()
             up[j] += step
             down[j] -= step
+            if min(self.ratio_room(up), self.ratio_room(down)) <= 0.0:  # beside the limit: the admissible side alone
+                inner, sign = (down, 1.0) if self.ratio_room(up) <= 0.0 else (up, -1.0)
+                columns.append(sign * (self.residual(x, rows) - self.residual(inner, rows)) / step)
+                continue
             columns.append((self.residual(up, rows) - self.residual(down, rows)) / (2 * step))
         return np.column_stack(columns)
 
@@ -945,6 +1060,100 @@ def _with_exchanged_search(problem: "_Problem", fit: dict, factor: float) -> dic
     return _collect(fit["starts"] + exchanged["starts"], lower, upper)
 
 
+# ORTHOTROPIC-ESTIMATION-R2: the survey before the last starts. The rank order of the plate's modes changes with E2 / E1 and
+# G12 / E, so the cost has many local minima, and starts around one point can all end in wrong ones even for exact data. At
+# a fixed plan and nu12 every frequency goes exactly as the root of a common factor of E1, E2 and G12: the shape of the
+# spectrum depends on the two ratios only, and the best common factor of a point follows without a solve. The spectra over a
+# grid of the two ratios are solved once and serve every fit of the same plan, nu12 and basis (the leave-one-out fits too).
+SURVEY_RATIO = 40.0  # E2 / E1 from 1/40 to 40, as far as it is admissible and inside the range (numerical)
+SURVEY_SHEAR = (0.01, 3.0)  # G12 / sqrt(E1 E2) (numerical)
+SURVEY_STEP = 0.25  # the step of both in ln (numerical)
+SURVEY_STARTS = 8  # how many of its local minima are refined by the optimizer, lowest cost first (numerical)
+SURVEY_DEGREE = 10  # basis degree of the survey for ranks up to 12; it only places starts, every fit uses the chosen degree
+_surveys: dict = {}
+_surveys_lock = threading.Lock()
+
+
+def _survey(problem: "_Problem") -> tuple:
+    """(ln E2/E1 values, ln G12/sqrt(E1 E2) values, ln f of [ratio, shear, rank]) at unit thickness, density and modulus scale;
+    NaN where the point is inadmissible or refused by the model."""
+    inputs = problem.inputs
+    degree = min(problem.degree, SURVEY_DEGREE) if problem.top <= 12 else problem.degree
+    key = (inputs.a_mm, inputs.b_mm, inputs.nu12, degree, problem.top)
+    with _surveys_lock:
+        if key in _surveys:
+            return _surveys[key]
+    span = math.ceil(math.log(SURVEY_RATIO) / SURVEY_STEP)
+    ratios = SURVEY_STEP * np.arange(-span, span + 1)
+    low, high = (math.log(v) for v in SURVEY_SHEAR)
+    shears = low + SURVEY_STEP * np.arange(math.ceil((high - low) / SURVEY_STEP) + 1)
+    unit = replace(inputs, thickness_mm=1.0, density_t_mm3=1.0e-9)
+    surrogate = Surrogate(unit, degree, problem.top)
+    found = np.full((ratios.size, shears.size, problem.top), np.nan)
+    for i, ratio in enumerate(ratios):
+        if ratio >= math.log(ratio_limit(inputs.nu12)):
+            continue
+        for j, shear in enumerate(shears):
+            problem.step()
+            try:
+                found[i, j] = np.log(surrogate.frequencies(REFERENCE_MPA * math.exp(-ratio / 2), REFERENCE_MPA * math.exp(ratio / 2),
+                                                           REFERENCE_MPA * math.exp(shear))[:problem.top])
+            except PlateForwardRefusal:
+                continue
+    with _surveys_lock:
+        while len(_surveys) >= 8:
+            _surveys.pop(next(iter(_surveys)))
+        _surveys[key] = (ratios, shears, found)
+    return ratios, shears, found
+
+
+def _survey_starts(problem: "_Problem", lower: np.ndarray, upper: np.ndarray) -> list:
+    """The local minima of the survey's cost inside the range, lowest first: starts for the optimizer, never results."""
+    ratios, shears, spectra = _survey(problem)
+    picked = np.array([o.surrogate_rank - 1 for o in problem.rows])
+    # ln f of the survey plate to ln f of this one at the same moduli: f ~ sqrt(E t^3 / (rho t)) = t sqrt(E / rho)
+    own = math.log(problem.inputs.thickness_mm) - 0.5 * math.log(problem.inputs.density_t_mm3 / 1.0e-9)
+    miss = spectra[:, :, picked] + own - np.log([o.hz for o in problem.rows])
+    offset = np.stack(np.broadcast_arrays(-ratios[:, None] / 2, ratios[:, None] / 2, shears[None, :]), axis=-1)
+    least, most = np.max(lower - offset, axis=-1) + 1e-6, np.min(upper - offset, axis=-1) - 1e-6
+    level = np.clip(math.log(REFERENCE_MPA) - 2.0 * np.mean(miss, axis=-1), least, np.maximum(least, most))
+    cost = 0.5 * np.sum((miss + 0.5 * (level - math.log(REFERENCE_MPA))[..., None]) ** 2, axis=-1)
+    cost = np.where(np.isfinite(cost) & (least < most), cost, np.inf)
+    around = np.pad(cost, 1, constant_values=np.inf)
+    lowest = np.min([around[1 + i:around.shape[0] - 1 + i, 1 + j:around.shape[1] - 1 + j]
+                     for i in (-1, 0, 1) for j in (-1, 0, 1) if (i, j) != (0, 0)], axis=0)
+    places = sorted(zip(*np.nonzero(np.isfinite(cost) & (cost <= lowest))), key=lambda at: cost[at])
+    return [level[at] + offset[at] for at in places[:SURVEY_STARTS]]
+
+
+def _even_starts(problem: "_Problem", seed: np.ndarray) -> list:
+    """Two starts with E1 = E2, for a fit that follows branches (its spectrum has no rank crossings and is not surveyed)."""
+    first, second = seed.copy(), seed.copy()
+    first[:2] = second[:2] = 0.5 * (seed[0] + seed[1])
+    second[2] = second[0] - math.log(2.0 * (1.0 + abs(problem.inputs.nu12)))
+    return [first, second]
+
+
+def _with_wide_search(problem: "_Problem", fit: dict, seed: np.ndarray) -> dict:
+    """The E1, E2, G12 form searched over the whole range and not only around the data-scaled start. A minimum found here is
+    listed when it is no worse than one the first starts reached, or when it fits within MISFIT_RMS. A worse one is counted in
+    ``left_out`` with its values: it exists, and it is no better description of the spectrum than what is listed."""
+    if "E1" not in problem.names:
+        return {**fit, "left_out": []}
+    lower, upper = fit["lower"], fit["upper"]
+    starts = _survey_starts(problem, lower, upper) if problem.tracked is None else _even_starts(problem, seed)
+    found = [_from_start(problem, x, lower, upper) for x in starts]
+    best = min((s for s in found if s["success"]), key=lambda s: s["cost"], default=None)
+    if best is not None and best["cost"] < fit["minima"][0]["cost"]:  # the exchanged assignment of a new best point
+        found.append(_from_start(problem, _swap(problem.names, best["x"]), lower, upper))
+    worst = max([m["cost"] for m in fit["minima"]] + [0.5 * len(problem.rows) * MISFIT_RMS ** 2])
+    kept = [s for s in found if s["success"] and (s["cost"] <= worst or any(_same_point(s["x"], m["x"]) for m in fit["minima"]))]
+    worse = [s for s in found if s["success"] and s["cost"] > worst]
+    others = _collect(worse, lower, upper)["minima"] if worse else []
+    result = _collect(fit["starts"] + kept, lower, upper)
+    return {**result, "left_out": [{"values": dict(m["values"]), "cost": m["cost"]} for m in others]}
+
+
 def _is_mirror(names, minima: Sequence[Mapping]) -> bool:
     """The two lowest minima have E1 and E2 exchanged within MIRROR_TOLERANCE. It compares parameters, not costs."""
     return (len(minima) >= 2 and "E1" in names and all(
@@ -962,16 +1171,18 @@ def _solve(problem: _Problem, x0: np.ndarray, factor: float, bounds: Optional[tu
     if "E1" in problem.names:  # asymmetric starts and the exchanged start, so that a mirror minimum shows itself
         starts_x += [x0 + np.array([math.log(1.3), math.log(0.77), 0.0]), x0 + np.array([math.log(0.77), math.log(1.3), 0.0]),
                      _swap(problem.names, x0)]
-    starts = []
-    for start in starts_x:
-        x_start = np.clip(start, lower + 1e-9, upper - 1e-9)
-        solution = least_squares(problem.residual, x_start, jac=problem.jacobian, bounds=(lower, upper), method="trf",
-                                 x_scale=1.0, ftol=1e-14, xtol=1e-12, gtol=1e-12, max_nfev=200)
-        starts.append({"start": dict(zip(problem.names, np.exp(x_start).tolist())),
-                       "values": dict(zip(problem.names, np.exp(solution.x).tolist())), "cost": float(solution.cost),
-                       "status": int(solution.status), "message": solution.message, "success": bool(solution.success),
-                       "x": solution.x})
-    return _collect(starts, lower, upper)
+    return _collect([_from_start(problem, start, lower, upper) for start in starts_x], lower, upper)
+
+
+def _from_start(problem: _Problem, start: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> dict:
+    """One bounded least-squares run from ``start``, put inside the range and made admissible first."""
+    x_start = problem.admissible_start(start, lower, upper)
+    solution = least_squares(problem.residual, x_start, jac=problem.jacobian, bounds=(lower, upper), method="trf",
+                             x_scale=1.0, ftol=1e-14, xtol=1e-12, gtol=1e-12, max_nfev=200)
+    return {"start": dict(zip(problem.names, np.exp(x_start).tolist())),
+            "values": dict(zip(problem.names, np.exp(solution.x).tolist())), "cost": float(solution.cost),
+            "status": int(solution.status), "message": solution.message, "success": bool(solution.success),
+            "x": solution.x}
 
 
 def _percent(sd_log: float) -> float:
@@ -1188,6 +1399,9 @@ def run_tuning(inputs: AbaqusPlateInputs, request: TuningRequest, fe_elastic=(),
         raise TuningRefused("The search range factor must exceed 1.")
     inp, inputs = inputs, specimen_inputs(inputs, request.specimen)  # MAT-5: ``inputs`` is what the forward model uses
     specimen = specimen_record(inp, request.specimen)
+    unusable = search_problems(request, inputs.nu12)
+    if unusable:
+        raise TuningRefused(" ".join(unusable))
     kept = tuple(o for o in request.observations if o.role != EXCLUDED)
     problem = _Problem(inputs, names, fit_rows, request.degree, cancel, progress, request.tracked_spectrum)
     all_rows = _Problem(inputs, names, kept, request.degree, cancel, None, request.tracked_spectrum)
@@ -1195,7 +1409,11 @@ def run_tuning(inputs: AbaqusPlateInputs, request: TuningRequest, fe_elastic=(),
     base = np.array([math.log(base_values[n]) for n in names])
     try:
         x0, common, note = problem.data_scaled_start()
-        fit = _with_exchanged_search(problem, _solve(problem, x0, request.search_factor), request.search_factor)
+        x0, lower, upper = _search_domain(names, x0, request)
+        x0 = problem.admissible_start(x0, lower, upper)
+        fit = _with_exchanged_search(problem, _solve(problem, x0, request.search_factor, bounds=(lower, upper)),
+                                     request.search_factor)
+        fit = _with_wide_search(problem, fit, x0)
         x = fit["x"]  # selected over all searches; everything below is evaluated at this one point
         baseline_spectrum = all_rows.spectrum(base)
         fitted_spectrum = all_rows.spectrum(x)
@@ -1213,6 +1431,7 @@ def run_tuning(inputs: AbaqusPlateInputs, request: TuningRequest, fe_elastic=(),
         correlation = unscaled.round(6).tolist()
         log_sd = dict(zip(names, sd.tolist()))
     active = _at_bound(names, x, fit["lower"], fit["upper"])
+    at_limit = problem.ratio_room(x) < RECIPROCITY_NEAR
     minima = fit["minima"]
     mirror = _is_mirror(names, minima)
     # the range cuts the exchanged assignment off: it was not (fully) searched, so its absence is not evidence for an axis
@@ -1223,6 +1442,9 @@ def run_tuning(inputs: AbaqusPlateInputs, request: TuningRequest, fe_elastic=(),
     else:
         exchanged = _swap(names, x)
         exchange_cut = bool(np.any(exchanged < fit["lower"]) or np.any(exchanged > fit["upper"]))
+    # with the fixed nu12 the exchanged assignment may be no admissible material at all: then it was not compared either
+    exchange_inadmissible = bool("E1" in names and not mirror and not exchange_cut
+                                 and problem.ratio_room(_swap(names, x)) <= 0.0)
     others = [m for m in minima[1:] if not mirror or m is not minima[1]]
     reasons = []
     if not all(s["success"] for s in fit["starts"]):
@@ -1232,7 +1454,13 @@ def run_tuning(inputs: AbaqusPlateInputs, request: TuningRequest, fe_elastic=(),
     if condition > CONDITION_LIMIT:
         reasons.append(f"Condition number {condition:.3g} exceeds {CONDITION_LIMIT:g}: the parameters are poorly distinguished.")
     if active:
-        reasons.append("At a bound: " + ", ".join(active) + ". The minimum lies outside the search range.")
+        ends = [f"{n} ({'lower' if x[k] - fit['lower'][k] < 1e-6 else 'upper'} bound {math.exp(x[k]):.6g} MPa)"
+                for k, n in enumerate(names) if n in active]
+        reasons.append("At a bound: " + ", ".join(ends) + ". The minimum lies outside the search range.")
+    if at_limit:
+        active = active + [RECIPROCITY]
+        reasons.append(f"The minimum lies on the admissible limit of the fixed nu12 = {inputs.nu12:g}: E2 / E1 must stay below "
+                       f"{ratio_limit(inputs.nu12):.4g}. This nu12 and these frequencies do not go together in this model.")
     if others:
         reasons.append(f"{len(others)} further minimum/minima besides the best: the minimum is not unique within the range.")
     if mirror:
@@ -1241,10 +1469,16 @@ def run_tuning(inputs: AbaqusPlateInputs, request: TuningRequest, fe_elastic=(),
             "the parameters, not of the fit; their costs are " + " and ".join(f"{m['cost']:.6g}" for m in minima[:2])
             + " (FIT RMS " + " and ".join(f"{math.sqrt(2.0 * m['cost'] / len(fit_rows)):.3g}" for m in minima[:2])
             + " in ln f). Which plate axis (FE X or Y) is the stiff one is not established, and a lower cost does not "
-              "establish it. That needs the physical orientation of the test plate.")
+              "establish it. That needs the physical orientation of the test plate."
+            + ("" if inputs.nu12 == 0.0 else " With nu12 held, the exchange is not an exact symmetry of the plate either: D12 = "
+               "nu12 D22 differs between the two."))
     if exchange_cut:
         reasons.append("The search range cuts off the assignment with E1 and E2 exchanged, so that assignment was not "
                        "fully compared: the axis assignment is unresolved and no candidate is given.")
+    if exchange_inadmissible:
+        reasons.append(f"The assignment with E1 and E2 exchanged is not admissible with the fixed nu12 = {inputs.nu12:g} (E2 / E1 "
+                       f"must stay below {ratio_limit(inputs.nu12):.4g}), so it was not compared. With the axes exchanged, nu12 "
+                       "itself would be another number: the axis assignment is unresolved and no candidate is given.")
     if reasons and reasons[0].startswith("A start"):
         status = NOT_CONVERGED
     elif rank < len(names) or condition > CONDITION_LIMIT:
@@ -1253,7 +1487,7 @@ def run_tuning(inputs: AbaqusPlateInputs, request: TuningRequest, fe_elastic=(),
         status = AT_BOUND
     elif others:
         status = STARTS_DISAGREE
-    elif exchange_cut:
+    elif exchange_cut or exchange_inadmissible:
         status = NOT_IDENTIFIABLE
     else:
         status = MIRROR if mirror else SUPPORTED
@@ -1304,6 +1538,8 @@ def run_tuning(inputs: AbaqusPlateInputs, request: TuningRequest, fe_elastic=(),
         status=status, reasons=reasons, label=RESULT_LABEL, warnings=warnings,
         request={"parameterization": request.parameterization, "correspondence": request.correspondence,
                  "search_factor": request.search_factor, "ritz_degree": request.degree,
+                 "initial": {name: float(value) for name, value in request.initial},
+                 "bounds": {name: [float(low), float(high)] for name, low, high in request.bounds},
                  "observations": [asdict(o) for o in request.observations]},
         inputs=asdict(inp), specimen=specimen, assumptions=_assumptions(specimen), parameter_names=names,
         baseline={"E1": inputs.E1, "E2": inputs.E2, "G12": inputs.G12, "nu12": inputs.nu12},
@@ -1323,7 +1559,11 @@ def run_tuning(inputs: AbaqusPlateInputs, request: TuningRequest, fe_elastic=(),
         initialization={"method": note, "reference_mpa": REFERENCE_MPA, "common_factor": common,
                         "start": dict(zip(names, np.exp(x0).tolist())),
                         "bounds": {n: [float(np.exp(lo)), float(np.exp(hi))] for n, lo, hi in zip(names, fit["lower"], fit["upper"])},
-                        "inp_values_used": "no (shown for comparison only)"},
+                        "inp_values_used": "no (shown for comparison only)",
+                        "domain": {"rule": DOMAIN_NOTE if "E1" in names else "", "stated": sorted(n for n, _l, _h in request.bounds),
+                                   "worse_minima_not_listed": fit["left_out"],
+                                   "stated_start": sorted(n for n, _v in request.initial),
+                                   "largest_E2_over_E1": None if inputs.nu12 == 0.0 else ratio_limit(inputs.nu12)}},
         first_mode_check=first_mode,
         assumption_sensitivity=assumption_sensitivity(),
         quantities=quantity_table(inp, names, fe_classification or "unavailable", specimen),
@@ -1549,7 +1789,7 @@ def result_from_export(document: Mapping) -> TuningResult:
 
 __all__ = ["FIT_WITHIN", "HIGH_MISFIT", "FIT_NOT_ASSESSED", "HOLDOUT_WITHIN", "HOLDOUT_DISAGREES", "NO_HOLDOUT", "PROPOSAL",
            "DIAGNOSTIC_ONLY", "NO_CANDIDATE", "NOT_ESTABLISHED", "VALIDITY", "MISFIT_RMS", "HOLDOUT_WARNING",
-           "assess_fit_quality", "candidate_presentation_of", "historical_statements", "correspondence_summary", "default_ranks", "fit_verdict",
+           "DOMAIN_NOTE", "RECIPROCITY", "ratio_limit", "search_problems", "assess_fit_quality", "candidate_presentation_of", "historical_statements", "correspondence_summary", "default_ranks", "fit_verdict",
            "MAX_SURROGATE_RANK", "validate_correspondence", "ACCURACY_STATEMENT", "ASSUMPTIONS", "AbaqusPlateInputs", "DECLARED", "FIT", "FREE", "HOLDOUT", "EXCLUDED",
            "MIRROR", "Observation", "PARAMETERIZATIONS", "RANK_ORDER", "RESULT_LABEL", "SUPPORTED", "Surrogate", "TIED",
            "TuningRefused", "TuningRequest", "TuningResult", "abaqus_elastic_line", "assumption_sensitivity",

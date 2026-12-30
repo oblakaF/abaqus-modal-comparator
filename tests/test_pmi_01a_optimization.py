@@ -109,7 +109,8 @@ class OneDomain(_Case):
         """The fit is interior and exact, the exchanged minimum lies outside the range. Not finding it there is no evidence
         for an axis: no oriented candidate may follow."""
         with start_at(TRUE):
-            request = self.request(search_factor=1.2)
+            # ORTHOTROPIC-ESTIMATION-R2: the default range is common to E1 and E2 and never cuts the exchange off; a stated one can
+            request = self.request(bounds=(("E1", 50000.0, 72000.0), ("E2", 36667.0, 52800.0)))
             result = rft.run_tuning(self.inputs, request)
         self.assertAlmostEqual(result.fitted["E1"] / TRUE[0], 1.0, places=5)
         self.assertEqual(result.active_bounds, [])
