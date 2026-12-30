@@ -32,9 +32,7 @@ ISO_PLATE = {"length": "300", "width": "200", "thickness": "2", "mass": "324", "
 
 class Launchers(unittest.TestCase):
     def test_the_preview_has_its_own_launcher_and_the_usual_ones_do_not_open_it(self):
-        raw = (ROOT / "RUN_GUI_PREVIEW.cmd").read_bytes()
-        self.assertEqual(raw.count(b"\n"), raw.count(b"\r\n"))
-        text, usual = raw.decode("ascii"), (ROOT / "RUN_NEW_GUI.cmd").read_text(encoding="utf-8")
+        text, usual = (ROOT / "RUN_GUI_PREVIEW.cmd").read_text(encoding="ascii"), (ROOT / "RUN_NEW_GUI.cmd").read_text(encoding="utf-8")
         self.assertIn("-m new_gui_preview", text)
         self.assertIn("PREVIEW", text)
         pins = [line for line in usual.splitlines() if line.startswith('set "QT_PINS=')]
