@@ -175,9 +175,28 @@ def plate_shapes(modes: Sequence) -> PlateShapes:
     return PlateShapes(points, components, values, rre._digest(numbers, points, components, values))
 
 
+def repeated_records(pset: PlateModalSet) -> list:
+    """[(record, the earlier record it may repeat, MAC)]: records close in frequency, by the comparator's own close-mode rule,
+    whose measured shapes are one shape at the tracking level. They may be one mode picked twice; nothing is removed."""
+    if pset.shapes is None:
+        return []
+    ordered = sorted(range(len(pset.records)), key=lambda k: (pset.records[k][1], pset.records[k][0]))
+    found = []
+    for group in rre._close_groups([pset.records[k][1] for k in ordered]):
+        members = [ordered[rank - 1] for rank in group]
+        for at, later in enumerate(members):
+            for earlier in members[:at]:
+                value = rre.modal_assurance_criterion(pset.shapes.values[earlier], pset.shapes.values[later])
+                if value is not None and math.isfinite(value) and value >= rre.TRACKING_MINIMUM_MAC:
+                    found.append((pset.records[later][0], pset.records[earlier][0], float(value)))
+                    break
+    return found
+
+
 def modal_set(*, experimental_file: str, experimental_path: str = "", experimental_sha256: str, experimental_size: int = 0,
               modal_set_title: str = "", records: Sequence, other_fitted_sets: Sequence[str] = (),
-              modes: Optional[Sequence] = None, metadata: Optional[Mapping] = None) -> PlateModalSet:
+              modes: Optional[Sequence] = None, metadata: Optional[Mapping] = None,
+              fitted_sets: Sequence[str] = (), fitted_set_index: int = 0) -> PlateModalSet:
     """The records as read. Refused: no record, a repeated record number, a frequency that is not positive and finite,
     a file without a content identity.
 
@@ -204,6 +223,8 @@ def modal_set(*, experimental_file: str, experimental_path: str = "", experiment
     source = {"experimental_file": str(experimental_file), "experimental_path": str(experimental_path),
               "experimental_sha256": str(experimental_sha256), "experimental_size": int(experimental_size),
               "modal_set_title": str(modal_set_title), "other_fitted_sets": [str(title) for title in other_fitted_sets]}
+    if len(fitted_sets) > 1:  # several processings of one test: which one was taken is part of the source
+        source.update(fitted_sets=[str(title) for title in fitted_sets], fitted_set_index=int(fitted_set_index))
     shapes, problem = None, ""
     if modes is not None:
         try:
@@ -427,7 +448,7 @@ def embedded_geometry(modes: Sequence, metadata: Optional[Mapping] = None) -> tu
     xyz = np.asarray(xyz, dtype=float)
     keys = tuple(_point_key(value) for value in ids)
     if xyz.shape != (len(keys), 3) or not np.all(np.isfinite(xyz)):
-        return None, "The coordinates of the measurement points in the file are incomplete."
+        return None, metadata.get("missing_coordinates") or "The coordinates of the measurement points in the file are incomplete."
     if len(set(keys)) != len(keys):
         return None, "The file gives a measurement point more than once."
     local = metadata.get("local_coordinate_system_diagnostics") or {}
@@ -675,15 +696,24 @@ def shape_review(pset: PlateModalSet, mapping: Optional[PointMapping], statement
     groups += [list(group) for group in review["degenerate_groups"] if list(group) not in groups]
     group_of = {rank: index for index, group in enumerate(groups) for rank in group}
     degenerate = {rank for group in review["degenerate_groups"] for rank in group}
-    best = [int(np.argmax(row)) + 1 for row in mac]
+    defined = np.isfinite(mac)  # an undefined MAC (a shape that is zero at every measured DOF) is no MAC of zero
+    ranked = np.where(defined, mac, -1.0)
+    best = [int(np.argmax(row)) + 1 if known.any() else 0 for row, known in zip(ranked, defined)]
+
+    def mac_at(row, rank):
+        return None if rank is None or not defined[row, rank - 1] else float(mac[row, rank - 1])
+
     rows = []
     for index, (record, record_hz) in enumerate(rset.records):
-        order = np.argsort(mac[index])[::-1]
+        order = np.argsort(ranked[index])[::-1]
         first, second = int(order[0]) + 1, (int(order[1]) + 1 if shown > 1 else None)
         nearest = int(np.argmin(np.abs(np.log(hz / record_hz)))) + 1
         sharing = [other for position, (other, _hz) in enumerate(rset.records) if position != index and best[position] == first]
         reasons = []
-        if first in degenerate:
+        if not defined[index].any():
+            reasons.append("its MAC is not defined: the measured shape is zero at every measured DOF")
+            sharing = []
+        elif first in degenerate:
             reasons.append(f"its most alike Ritz mode {first} is exactly degenerate at the reference: that mode's own shape "
                            "is not defined")
         elif first in group_of:
@@ -693,12 +723,11 @@ def shape_review(pset: PlateModalSet, mapping: Optional[PointMapping], statement
             reasons.append("record(s) " + ", ".join(map(str, sharing)) + f" resemble the same Ritz mode {first} most")
         _real, real_share = _displayed(rset.values[index])
         rows.append({"record": record, "hz": record_hz, "best_rank": first, "best_hz": float(hz[first - 1]),
-                     "best_mac": float(mac[index, first - 1]), "second_rank": second,
-                     "second_mac": None if second is None else float(mac[index, second - 1]),
+                     "best_mac": mac_at(index, first), "second_rank": second, "second_mac": mac_at(index, second),
                      "frequency_difference": float(hz[first - 1] / record_hz - 1.0),
                      "nearest_rank": nearest, "nearest_hz": float(hz[nearest - 1]),
-                     "nearest_mac": float(mac[index, nearest - 1]),
-                     "span_share": float(rre.clusters.subspace_mac(ritz, rset.values[index])),
+                     "nearest_mac": mac_at(index, nearest),
+                     "span_share": float(rre.clusters.subspace_mac(ritz, rset.values[index])) if defined[index].any() else None,
                      "real_share": real_share, "group": group_of.get(first), "ambiguous": bool(reasons),
                      "reasons": reasons})
     group_rows = []
@@ -707,7 +736,7 @@ def shape_review(pset: PlateModalSet, mapping: Optional[PointMapping], statement
         if not members:
             continue
         model = ritz[:, [rank - 1 for rank in members]]
-        inside = [row for row in rows if row["best_rank"] in members]
+        inside = [row for row in rows if row["best_rank"] in members and row["best_mac"] is not None]
         item = {"ranks": members, "ritz_hz": [float(hz[rank - 1]) for rank in members],
                 "exactly_degenerate": any(rank in degenerate for rank in members),
                 "records": [[row["record"], row["best_rank"], row["best_mac"],
@@ -787,7 +816,8 @@ def review_from_document(document) -> dict:
         mac = np.asarray(review["mac"], dtype=float)
         if mac.shape != (len(review["records"]), len(review["ranks"])) or len(review["ritz_hz"]) != len(review["ranks"]):
             raise ValueError("the MAC table does not have one row per record and one column per Ritz rank")
-        if not np.all(np.isfinite(mac)) or np.any(mac < 0.0) or np.any(mac > 1.0 + 1.0e-12):
+        given = np.array([[value is not None for value in row] for row in review["mac"]], dtype=bool)
+        if not np.all(np.isfinite(mac[given])) or np.any(mac[given] < 0.0) or np.any(mac[given] > 1.0 + 1.0e-12):
             raise ValueError("a MAC value is not a number between 0 and 1")
         for row in review["records_review"]:
             row["record"], row["hz"], row["best_rank"], row["best_mac"], row["ambiguous"], row["reasons"]
@@ -843,10 +873,10 @@ def tracked_request(pset: PlateModalSet, mapping: Optional[PointMapping], statem
     return replace(request, tracked_spectrum=tracker), rset, frame, inputs
 
 
-def _branches_at(rset, frame, tracker, moduli: Sequence[float], observations) -> tuple:
+def _branches_at(rset, frame, tracker, moduli: Sequence[float], observations, nu12: Optional[float] = None) -> tuple:
     """(the branch report, the record-against-Ritz table) at ``moduli``: the fixed branches followed from the reference,
     and the MAC of each record with the Ritz mode its branch has become (the registered route's own functions)."""
-    report, solution, compared = rre.branch_report(tracker, moduli, observations)
+    report, solution, compared = rre.branch_report(tracker, moduli, observations, nu12)
     shapes = rre._ritz_shapes(solution, rre.observation_set(rset, frame))
     hz = [float(v) for v in solution.frequencies_hz]
     table = rre.correspondence_table(rre._mac_table(rset, shapes, tracker.count), hz, rre._close_groups(hz),
@@ -868,14 +898,15 @@ def tracked_minima_report(result: rft.TuningResult, request: rft.TuningRequest, 
     for number, minimum in enumerate(result.minima, start=1):
         moduli = _minimum_moduli(result, minimum)
         values = (moduli["E1"], moduli["E2"], moduli["G12"])
-        row = {"minimum": number, "E1": moduli["E1"], "E2": moduli["E2"], "G12": moduli["G12"],
+        nu = rft.minimum_nu(minimum, tracker.inputs.nu12)
+        row = {"minimum": number, "E1": moduli["E1"], "E2": moduli["E2"], "G12": moduli["G12"], "nu12": nu,
                "cost": float(minimum["cost"]), "fit_rms_ln": _fit_rms(minimum["cost"], fit_count), "holdout_rms_ln": None,
                "branch_verdict": None, "not_tracked": [], "lowest_fit_mac": None, "contradicting": [], "uncertain": []}
         try:
             if holdout:
-                hz = tracker(None, *values)
+                hz = tracker(rft.Surrogate(replace(tracker.inputs, nu12=nu), tracker.degree, tracker.count), *values)
                 row["holdout_rms_ln"] = float(np.sqrt(np.mean(np.square(rft._residuals(hz, holdout)))))
-            report, table = _branches_at(rset, frame, tracker, values, request.observations)
+            report, table = _branches_at(rset, frame, tracker, values, request.observations, nu)
             fit_mac = [r["mac"] for r in table["rows"] if r["role"] == rft.FIT and r["mac"] is not None]
             row.update(branch_verdict=report["verdict"],
                        not_tracked=[[r["record"], r["role"], r["status"]] for r in report["rows"] if r["status"] != rre.TRACKED],
@@ -1032,7 +1063,8 @@ def identities_report(inputs: rft.AbaqusPlateInputs, result: rft.TuningResult, r
     its rank. It resolves nothing; it says where the frequency-only hypothesis is weakest. One Ritz solve."""
     fitted = result.fitted
     try:
-        solution = _surrogate(inputs, request).solution(fitted["E1"], fitted["E2"], fitted["G12"])
+        solution = _surrogate(replace(inputs, nu12=rft.minimum_nu(fitted, inputs.nu12)), request).solution(
+            fitted["E1"], fitted["E2"], fitted["G12"])
     except PlateForwardRefusal as refusal:
         raise rre.EstimationRefused(rre.MODEL_REFUSED, f"The Ritz model refuses the fitted values: {refusal.reason}") from refusal
     hz = [float(v) for v in solution.frequencies_hz]
@@ -1105,18 +1137,17 @@ def minima_report(inputs: rft.AbaqusPlateInputs, result: rft.TuningResult, reque
     predictions (one Ritz solve each). A list for the reader; nothing is chosen from it."""
     fit_count = len(request.fit_rows())
     holdout = [o for o in request.observations if o.role == rft.HOLDOUT]
-    surrogate = _surrogate(inputs, request)
     rows = []
     for number, minimum in enumerate(result.minima, start=1):
         moduli = _minimum_moduli(result, minimum)
-        holdout_rms = None
+        holdout_rms, nu = None, rft.minimum_nu(minimum, inputs.nu12)
         if holdout:
             try:
-                hz = surrogate.frequencies(moduli["E1"], moduli["E2"], moduli["G12"])
+                hz = _surrogate(replace(inputs, nu12=nu), request).frequencies(moduli["E1"], moduli["E2"], moduli["G12"])
                 holdout_rms = float(np.sqrt(np.mean(np.square(rft._residuals(hz, holdout)))))
             except (PlateForwardRefusal, rft.TuningRefused):
                 holdout_rms = None
-        rows.append({"minimum": number, "E1": moduli["E1"], "E2": moduli["E2"], "G12": moduli["G12"],
+        rows.append({"minimum": number, "E1": moduli["E1"], "E2": moduli["E2"], "G12": moduli["G12"], "nu12": nu,
                      "cost": float(minimum["cost"]), "fit_rms_ln": _fit_rms(minimum["cost"], fit_count),
                      "holdout_rms_ln": holdout_rms})
     return rows
@@ -1131,7 +1162,7 @@ def stiffness_report(result: rft.TuningResult, plate: rre.Plate, minima: Sequenc
     if result.status == rft.STARTS_DISAGREE:
         report["alternatives"] = []
         for row in minima:
-            d = rft.bending_stiffness(row["E1"], row["E2"], plate.nu12, row["G12"], plate.thickness_mm)
+            d = rft.bending_stiffness(row["E1"], row["E2"], rft.minimum_nu(row, plate.nu12), row["G12"], plate.thickness_mm)
             rms = row.get("fit_rms_ln")
             report["alternatives"].append({
                 "alternative": f"minimum {row['minimum']}" + ("" if rms is None else f" (FIT RMS {rms:.2%})"),
@@ -1302,7 +1333,7 @@ def complete(block: dict, result: rft.TuningResult) -> dict:
         raise rft.TuningRefused("The standalone-plate part does not list the minima of its own result.")
     for number, (row, minimum) in enumerate(zip(minima, result.minima), start=1):
         row.update(_minimum_moduli(result, minimum))  # the result's own values; only the HOLDOUT RMS is a saved fact
-        row.update(minimum=number, cost=float(minimum["cost"]),
+        row.update(minimum=number, cost=float(minimum["cost"]), nu12=rft.minimum_nu(minimum, plate.nu12),
                    fit_rms_ln=_fit_rms(minimum["cost"], quality.get("fit_count", 0)))
     block["presentation"] = (tracked_presentation(result.status, quality, block, len(minima)) if is_tracked(block) else
                              presentation_of(result.status, quality, len(minima)))
@@ -1620,7 +1651,8 @@ FITTED_LIMIT = ("The model shapes are those of ONE fitted hypothesis, of a free 
 # form: (the values a solution has, which of them the estimation held)
 FORMS = {"E1_E2_G12": (("E1", "E2", "G12", "nu12"), ("nu12",)), "E_G12": (("E", "G12", "nu12"), ("nu12",)),
          "E_G12_NU12": (("E", "G12", "nu12"), ()), "ISOTROPIC": (("E", "nu"), ()), "ISOTROPIC_NU_HELD": (("E", "nu"), ("nu",))}
-SENSITIVITY_STEP = 1.0e-4  # of ln p, central difference: numerical
+SENSITIVITY_STEP = 1.0e-5  # of ln p or of nu, for the closed-form stiffnesses only: numerical
+NU_PER_UNIT = "d ln f / d nu"  # a comparison of before ABM-PLATE-H-01 holds d ln f / d ln nu, and none for nu <= 0
 
 
 def constants_of(values: Mapping[str, float]) -> tuple:
@@ -1640,6 +1672,26 @@ def _spectrum(plate: rre.Plate, values: Mapping[str, float], degree: int, count:
     return np.asarray(rre._solve(rre.plate_inputs(at), degree, count, at.reference).frequencies_hz, dtype=float)
 
 
+def mode_sensitivity(solution, values: Mapping[str, float], thickness_mm: float) -> dict:
+    """{parameter: d ln f of every mode} from the modes themselves, q^T dK q / (2 lambda q^T M q): by ln p for a modulus, by nu
+    itself for a Poisson ratio. Every number belongs to one mode of this solution, also beside a crossing; inside a cluster of
+    equal frequencies, or in one the window cuts, a single mode is not defined and the value is NaN."""
+    q, out = solution.coefficients, {}
+    parts = {name: np.sum(q * (matrix @ q), axis=0) for name, matrix in solution.matrices.by_name().items()}
+    undefined = sorted({int(k) for cluster in solution.clusters for k in cluster if int(k) < q.shape[1]})
+    for name, value in values.items():
+        poisson = name.startswith("nu")
+        ends = []
+        for sign in (1.0, -1.0):
+            E1, E2, G12, nu = constants_of({**values, name: value + sign * SENSITIVITY_STEP if poisson else
+                                            value * math.exp(sign * SENSITIVITY_STEP)})
+            ends.append(rft.bending_stiffness(E1, E2, nu, G12, thickness_mm))
+        slope = sum((getattr(ends[0], k) - getattr(ends[1], k)) / (2.0 * SENSITIVITY_STEP) * part for k, part in parts.items())
+        out[name] = slope / (2.0 * np.asarray(solution.eigenvalues, dtype=float))
+        out[name][undefined] = math.nan
+    return out
+
+
 def solution_ranks(pset: PlateModalSet, plate: rre.Plate, request: rft.TuningRequest, minima: Sequence[Mapping],
                    review: Optional[Mapping] = None, tracking: Optional[tuple] = None) -> list:
     """[{record: the model rank it is compared with}] for every solution of an E1 / E2 / G12 result: the fixed ranks, or in a
@@ -1652,7 +1704,7 @@ def solution_ranks(pset: PlateModalSet, plate: rre.Plate, request: rft.TuningReq
     found = []
     for minimum in minima:
         report, _table = _branches_at(rset, frame, request.tracked_spectrum, (minimum["E1"], minimum["E2"], minimum["G12"]),
-                                      request.observations)
+                                      request.observations, rft.minimum_nu(minimum, plate.nu12))
         found.append({row["record"]: int(row["fitted_rank"]) for row in report["rows"]})
     return found
 
@@ -1675,32 +1727,23 @@ def compare_solutions(pset: PlateModalSet, plate: rre.Plate, form: str, solution
             problem = str(refusal)
     items, display = [], None
     for solution in solutions:
+        if cancel is not None and cancel.is_set():
+            return None
         values = {name: float(solution["values"][name]) for name in names}
-        hz = _spectrum(plate, values, degree, count)
+        at = _solution_plate(plate, values)
+        solved = rre._solve(rre.plate_inputs(at), degree, count, at.reference)
+        hz = np.asarray(solved.frequencies_hz, dtype=float)
+        slopes = mode_sensitivity(solved, values, float(plate.thickness_mm))
         solves += 1
-        slopes = {}
-        for name in names:
-            if cancel is not None and cancel.is_set():
-                return None
-            if values[name] <= 0.0:  # d ln p is not defined there
-                slopes[name] = None
-                continue
-            try:
-                up, down = (_spectrum(plate, {**values, name: values[name] * math.exp(sign * SENSITIVITY_STEP)}, degree, count)
-                            for sign in (1.0, -1.0))
-                slopes[name] = (np.log(up) - np.log(down)) / (2.0 * SENSITIVITY_STEP)
-            except (rft.TuningRefused, PlateForwardRefusal):  # beside the limit of admissible values
-                slopes[name] = None
-            solves += 2
-            if progress is not None:
-                progress(solves)
+        if progress is not None:
+            progress(solves)
         rows = []
         for record, record_hz in pset.records:
             rank = solution["ranks"].get(record)
             rows.append({"record": int(record), "role": roles.get(record, rft.EXCLUDED), "exp_hz": float(record_hz), "rank": rank,
                          "model_hz": None if rank is None else float(hz[rank - 1]),
                          "sensitivity": None if rank is None else {
-                             name: None if slope is None else float(slope[rank - 1]) for name, slope in slopes.items()}})
+                             name: None if math.isnan(slope[rank - 1]) else float(slope[rank - 1]) for name, slope in slopes.items()}})
         E1, E2, G12, nu = constants_of(values)
         stiffness = rft.bending_stiffness(E1, E2, nu, G12, float(plate.thickness_mm))
         item = {"number": int(solution["number"]), "values": values,
@@ -1717,7 +1760,7 @@ def compare_solutions(pset: PlateModalSet, plate: rre.Plate, form: str, solution
             solves += 2
         items.append(item)
     return rre._plain({"schema": COMPARISON_SCHEMA, "note": COMPARISON_NOTE, "form": form, "parameters": list(names),
-                       "held": list(held), "degree": int(degree), "source": dict(pset.source),
+                       "nu_sensitivity": NU_PER_UNIT, "held": list(held), "degree": int(degree), "source": dict(pset.source),
                        "plate": {key: float(getattr(plate, key)) for key in ("length_mm", "width_mm", "thickness_mm", "mass_g")},
                        "solutions": items, "display": display, "shapes_problem": problem, "input_ranges": {}, "solves": solves})
 

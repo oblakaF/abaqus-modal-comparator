@@ -47,7 +47,7 @@ ALWAYS_OPEN = (
 
 
 def _with_stiffness(item: Mapping, nu12: float, thickness: float) -> dict:
-    d = rft.bending_stiffness(item["E1"], item["E2"], nu12, item["G12"], thickness)
+    d = rft.bending_stiffness(item["E1"], item["E2"], rft.minimum_nu(item, nu12), item["G12"], thickness)
     return {**item, **{name: getattr(d, name) for name in STIFFNESSES}}
 
 
@@ -167,7 +167,7 @@ def _end(result: rft.TuningResult, nominal, name: str, sign: str, value: float, 
               "several competing minima: which belongs to which is not known" if status == rft.STARTS_DISAGREE else
               "the two axis assignments of the fits cannot be told apart")
     return {"quantity": name, "end": sign, "input": value, "status": status, "fit_rms_ln": fit_rms,
-            "fit_quality": rft.fit_verdict(fit_rms), "minima": [dict(m["values"]) for m in minima], "alternatives": found,
+            "fit_quality": rft.fit_verdict(fit_rms), "minima": [dict(m["values"]) for m in minima], "minima_nu12": [m.get("nu12") for m in minima], "alternatives": found,
             "comparison": COMPARED if paired is not None else UNRESOLVED, "reason": reason,
             "changes": [] if paired is None else [_change(n, p) for n, p in zip(nominal, paired)]}
 
@@ -220,7 +220,7 @@ def check_saved(result: rft.TuningResult) -> None:
         ends = saved["dimensions"]["ends"]
         if expected and ends:
             expected["dimensions"].update(status=CALCULATED, ends=[
-                _end(result, expected["nominal"], name, sign, value, e["status"], [{"values": m} for m in e["minima"]],
+                _end(result, expected["nominal"], name, sign, value, e["status"], [{"values": m, "nu12": nu} for m, nu in zip(e["minima"], e.get("minima_nu12") or [None] * len(e["minima"]))],
                      e["fit_rms_ln"]) for (name, sign, value), e in zip(planned_ends(result), ends, strict=True)])
         good = _same(saved, expected)
     except (KeyError, TypeError, ValueError, AttributeError, ZeroDivisionError):

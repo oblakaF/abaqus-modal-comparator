@@ -69,6 +69,11 @@ def stiffness(constants, plate):
     return {"D11": d.D11, "D22": d.D22, "D66": d.D66}
 
 
+def stated(block) -> dict:
+    """The stiffnesses of the lowest minimum, whether it stands alone or beside alternatives."""
+    return (block["stiffness"]["alternatives"] or [block["stiffness"]["values"]])[0]
+
+
 class _Solved(AbaqusForbiddenMixin, unittest.TestCase):
     """One isotropic and one orthotropic fit, shared by the tests that only read them."""
 
@@ -157,7 +162,11 @@ class KnownStiffnessTests(_Solved):
                 costs = [row["cost"] for row in block["minima"]]
                 self.assertEqual(costs, sorted(costs))
                 self.assertIn("none is chosen", " ".join(block["presentation"]["reasons"]))
-        self.assertEqual(self.iso_result.status, rft.STARTS_DISAGREE)  # the situation these plates are in
+        # ABM-PLATE-H-01: the wide search ends every start of these two plates at one solution, the true one. The start that used
+        # to stop far from it is kept as an attempt; competing minima are tested with the low shear modulus below.
+        for result in (self.iso_result, self.ortho_result):
+            self.assertEqual((result.status, len(result.minima)), (rft.SUPPORTED, 1))
+            self.assertGreater(len(result.starts), 1)
 
     def test_rank_and_residuals_are_reported(self):
         statements = {row[0]: row for row in self.ortho_block["statements"]}
@@ -173,7 +182,7 @@ class ScalingTests(_Solved):
     def test_d_does_not_depend_on_the_thickness_and_the_moduli_go_as_its_inverse_cube(self):
         thick = replace(self.iso_plate, thickness_mm=2.5)  # the same measured frequencies, another declared thickness
         _result, block = spe.run_estimation(self.iso_set, thick, self.iso_request)
-        before, after = self.iso_block["stiffness"]["alternatives"][0], block["stiffness"]["alternatives"][0]
+        before, after = stated(self.iso_block), stated(block)
         for name in ("D11", "D22", "D66"):
             self.assertAlmostEqual(after[name] / before[name], 1.0, places=6, msg=name)
         self.assertAlmostEqual(block["minima"][0]["E1"] / self.iso_block["minima"][0]["E1"], (2.5 / 2.0) ** -3, places=6)
@@ -182,7 +191,7 @@ class ScalingTests(_Solved):
     def test_d_and_the_moduli_follow_the_mass(self):
         heavy = replace(self.iso_plate, mass_g=190.0 * 1.2)
         _result, block = spe.run_estimation(self.iso_set, heavy, self.iso_request)
-        before, after = self.iso_block["stiffness"]["alternatives"][0], block["stiffness"]["alternatives"][0]
+        before, after = stated(self.iso_block), stated(block)
         for name in ("D11", "D22", "D66"):
             self.assertAlmostEqual(after[name] / before[name], 1.2, places=6, msg=name)
         self.assertAlmostEqual(block["minima"][0]["E1"] / self.iso_block["minima"][0]["E1"], 1.2, places=6)
@@ -227,7 +236,7 @@ class ScalingTests(_Solved):
 
     def test_the_input_assessment_needs_one_estimate(self):
         with self.assertRaises(rre.EstimationRefused) as refused:
-            spe.run_uncertainty(self.iso_set, self.iso_plate, self.iso_request, self.iso_result, {})
+            spe.run_uncertainty(self.iso_set, self.iso_plate, self.iso_request, replace(self.iso_result, status=rft.STARTS_DISAGREE), {})
         self.assertIn("There is no estimate to assess", str(refused.exception))
 
 
@@ -295,14 +304,22 @@ class CorrespondenceTests(_Solved):
             self.assertEqual(opened["identities"]["ambiguity"],
                              part["standalone_plate_estimation"]["identities"]["ambiguity"])
 
-    def test_a_plate_whose_lowest_minimum_is_not_the_truth_is_still_only_competing_hypotheses(self):
-        """A low shear modulus: the frequency-only fit ends away from the known constants. Nothing verifies it."""
+    def test_a_low_shear_modulus_is_found_and_still_stands_beside_competing_hypotheses(self):
+        """ABM-PLATE-H-01: the earlier search missed the known constants here (G12 wrong by more than half). They are now the
+        lowest minimum; other constants fit within the diagnostic level too, so the result stays a set of hypotheses."""
         plate = declared()
         pset = measured(spectrum(plate, (60000.0, 40000.0, 5000.0), 14))
         result, block = spe.run_estimation(pset, plate, request(pset, rft.FREE, holdout=(13, 14)))
         self.assertEqual(block["presentation"]["verdict"], spe.COMPETING)
         self.assertGreater(len(block["minima"]), 1)
-        self.assertGreater(abs(block["minima"][0]["G12"] / 5000.0 - 1.0), 0.5)  # not the known value
+        for name, true in (("E1", 60000.0), ("E2", 40000.0), ("G12", 5000.0)):
+            self.assertAlmostEqual(block["minima"][0][name] / true, 1.0, places=5, msg=name)
+        self.assertEqual(result.status, rft.STARTS_DISAGREE)
+        self.assertEqual(len(block["minima"]), len(result.minima))
+        self.assertEqual(len(block["stiffness"]["alternatives"]), len(result.minima))
+        costs = [row["cost"] for row in block["minima"]]
+        self.assertEqual(costs, sorted(costs))
+        self.assertIn("none is chosen", " ".join(block["presentation"]["reasons"]))
         self.assertIsNone(result.candidate)
         self.assertFalse(block["presentation"]["numerically_consistent"])
         self.assertTrue(block["identities"]["ambiguity"])
@@ -358,13 +375,20 @@ class RefusalTests(AbaqusForbiddenMixin, unittest.TestCase):
             spe.modal_set(experimental_file="x.unv", experimental_sha256="", records=[(1, 100.0)])
         self.assertIn("no content identity", str(refused.exception))
 
-    def test_a_search_into_inadmissible_values_is_a_refusal_with_its_remedy(self):
+    def test_a_search_that_meets_inadmissible_values_goes_on_and_finds_the_constants(self):
+        """ABM-PLATE-H-01: one refused point ended the whole estimation here before. Inadmissible ratios are now left out of the
+        search range, and the known constants and their exchanged partner are both found; neither is chosen."""
         plate = declared(300.0, 300.0)
         pset = measured(spectrum(plate, (60000.0, 30000.0, 12000.0)))
-        with self.assertRaises(rre.EstimationRefused) as refused:
-            spe.run_estimation(pset, plate, request(pset, rft.FREE))
-        self.assertEqual(refused.exception.code, rre.MODEL_REFUSED)
-        self.assertIn("Use a smaller search range factor", str(refused.exception))
+        result, block = spe.run_estimation(pset, plate, request(pset, rft.FREE))
+        self.assertEqual(result.status, rft.MIRROR)
+        pairs = sorted((round(m["E1"]), round(m["E2"]), round(m["G12"])) for m in block["minima"])
+        self.assertEqual(pairs, [(30000, 60000, 12000), (60000, 30000, 12000)])
+        self.assertIsNone(result.candidate)
+        # with a range that holds inadmissible values only, the refusal and its remedy stay
+        with self.assertRaises(rft.TuningRefused) as refused:
+            spe.run_estimation(pset, plate, request(pset, rft.FREE, bounds=(("E1", 100.0, 200.0), ("E2", 90000.0, 99000.0))))
+        self.assertTrue(str(refused.exception).strip())
 
     def test_cancelling_gives_no_result(self):
         cancel = threading.Event()

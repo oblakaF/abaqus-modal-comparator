@@ -26,9 +26,14 @@ CHECKS = {"origin": "The blue dot is the plate corner used as origin (x = 0, y =
           "dof": "The measured displacement is normal to the plate"}
 
 
+def mac_text(value, digits: int = 3) -> str:
+    """An undefined similarity (a shape of zeros) is not a zero."""
+    return "—" if value is None else f"{value:.{digits}f}"
+
+
 def similarity_rows(review: dict) -> tuple:
-    return tuple((str(r["record"]), f"{r['hz']:.2f}", f"{r['best_rank']} ({r['best_hz']:.2f} Hz)", f"{r['best_mac']:.3f}",
-                  "—" if r.get("second_rank") is None else f"{r['second_rank']} ({r['second_mac']:.3f})",
+    return tuple((str(r["record"]), f"{r['hz']:.2f}", f"{r['best_rank']} ({r['best_hz']:.2f} Hz)", mac_text(r["best_mac"]),
+                  "—" if r.get("second_rank") is None else f"{r['second_rank']} ({mac_text(r['second_mac'])})",
                   "close or ambiguous" if r["ambiguous"] else "—") for r in review["records_review"])
 
 
@@ -163,8 +168,8 @@ class SolutionShapes(QWidget):
             for _s, item in shown:
                 rank = next(r["rank"] for r in item["rows"] if r["record"] == record)
                 mac = item["shapes"]["mac"][k]
-                best = max(range(len(mac)), key=mac.__getitem__) + 1
-                cells.append("—" if rank is None or rank > len(mac) else f"{mac[rank - 1]:.3f}"
+                best = max(range(len(mac)), key=lambda at: -1.0 if mac[at] is None else mac[at]) + 1
+                cells.append("—" if rank is None or rank > len(mac) or mac[rank - 1] is None else f"{mac[rank - 1]:.3f}"
                              + ("" if best == rank else f" (most alike: mode {best}, {mac[best - 1]:.3f})"))
             rows.append(tuple(cells))
         self.box.addWidget(label("Similarity with the assigned mode, solution by solution", "groupTitle"))
@@ -183,7 +188,7 @@ class SolutionShapes(QWidget):
         shapes = self.item["shapes"]
         (record, hz), rank, model = shapes["records"][row], shapes["ranks"][col], shapes["ritz_hz"][col]
         return (f"Record {record}, {hz:.2f} Hz\nMode {rank}, {model:.2f} Hz ({100 * (model / hz - 1):+.2f} %)\nMAC "
-                f"{shapes['mac'][row][col]:.4f}")
+                f"{mac_text(shapes['mac'][row][col], 4)}")
 
     def _pressed(self, row: int, col: int) -> None:
         shapes = self.item["shapes"]
@@ -211,7 +216,7 @@ class SolutionShapes(QWidget):
         how = "your assignment" if self.assigned.get(record) == rank else "not the assigned mode"
         self.caption.setText(f"Experiment {hz:.2f} Hz · Solution {self.view.current.letter}, mode {rank}: {model:.2f} Hz ({how}) · "
                              f"Difference {model - hz:+.2f} Hz ({100 * (model / hz - 1):+.2f} %) · MAC "
-                             f"{shapes['mac'][row][col]:.3f} on {shapes['dof_count']} points")
+                             f"{mac_text(shapes['mac'][row][col])} on {shapes['dof_count']} points")
         review = shapes["records_review"][row]
         said = []
         if review["ambiguous"]:

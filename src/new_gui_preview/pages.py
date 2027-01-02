@@ -7,6 +7,7 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (QBoxLayout, QFrame, QGridLayout, QHBoxLayout, QLineEdit, QPushButton, QScrollArea, QSizePolicy,
                                QVBoxLayout, QWidget)
 
+from new_gui.thickness_widgets import PREVIEW_NAMES, ThicknessEditor
 from new_gui.tuning_widgets import WrapCheck
 from new_gui_preview import results as rs
 from new_gui_preview import session as ss
@@ -14,6 +15,7 @@ from new_gui_preview.shapes import PointsForm, SolutionShapes
 from new_gui_preview.widgets import (ERRORS, FREQUENCIES, Combo, Fold, FrequencyChart, HeatMap, ModeOption, Picture, PlainTable,
                                      Segments, SpanChart, column, label, rename, restyle, rule)
 from services import research_frequency_tuning as rft
+from services import thickness_study as ts
 
 NARROW = 640  # below this width the two columns of a page stand one under the other
 WIDEST = 1120
@@ -99,6 +101,16 @@ class SetupPage(Page):
         grid.addWidget(self.load, 0, 1, 1, 2, Qt.AlignmentFlag.AlignLeft)
         self.file = label("", "muted")
         grid.addWidget(self.file, 0, 3)
+        self.fitted_set = Combo((("", ""),), "previewFittedSet", "Curve-fitted set of the modal file")
+        self.fitted_set.activated.connect(lambda index: session.engine.choose_plate_file(session.engine.plate_path, index))
+        left.addLayout(grid)
+        left.addWidget(self.fitted_set, 0, Qt.AlignmentFlag.AlignLeft)
+        self._sets = ()
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(7)
+        grid.setColumnMinimumWidth(0, 92)
+        grid.setColumnStretch(3, 1)
         self.fields, self.kinds = {}, {}
         for line, (key, caption, unit) in enumerate((*ss.GEOMETRY, ("nu12", "ν12", "")), start=1):
             item = field(f"previewField_{key}", f"{caption}{', ' + unit if unit else ''}")
@@ -238,7 +250,10 @@ class SetupPage(Page):
         self.ranges.inner.addLayout(grid)
         self.box.addSpacing(6)
         folds, line = column(0)
-        for fold in (self.numeric, self.reference, self.ranges):
+        self.thickness = Fold("Thickness distribution", "Thickness distribution (optional)")
+        self.editor = ThicknessEditor(session.engine, PREVIEW_NAMES, "previewThickness")
+        self.thickness.inner.addWidget(self.editor)
+        for fold in (self.thickness, self.numeric, self.reference, self.ranges):
             line.addWidget(fold)
         line.addWidget(rule())
         self.box.addWidget(folds)
@@ -296,6 +311,15 @@ class SetupPage(Page):
         self.file.setToolTip(s.engine.plate_path)
         self.load.setText("Replace…" if count else "Load modal file…")
         self.load.setEnabled(free)
+        titles, place = s.engine.fitted_sets()
+        if titles != self._sets:
+            self._sets = titles
+            self.fitted_set.clear()
+            self.fitted_set.addItems(list(titles))
+        if titles:
+            self.fitted_set.setCurrentIndex(place)
+        self.fitted_set.setVisible(len(titles) > 1)
+        self.fitted_set.setEnabled(free)
         marks, categories = s.marks(), s.categories()
         for key, item in self.fields.items():
             item.setEnabled(free and not (key == "nu12" and with_nu))
@@ -355,6 +379,8 @@ class SetupPage(Page):
     def focus_on(self, key: str) -> None:
         if key == "load":
             self.lead_to(self.load)
+        elif key == "thickness_points":
+            self.lead_to(self.editor.method, self.thickness)
         elif key == "search":
             shown = ss.FITTED.get(self.session.mode, ("G12",))
             self.lead_to(self.search[shown[0]][1], self.numeric)
@@ -398,6 +424,8 @@ class FrequenciesPage(Page):
         self.counts = label("", "muted")
         right.addSpacing(6)
         right.addWidget(self.counts)
+        self.repeated = label("", "warningText")
+        right.addWidget(self.repeated)
         right.addWidget(self.problem)
         self.confirm = WrapCheck(CONFIRM)
         self.confirm.setObjectName("previewConfirm")
@@ -473,6 +501,9 @@ class FrequenciesPage(Page):
                                "when a mode is missing or two are swapped."
                                + (" In this mode the order is read at the reference point under Advanced settings."
                                   if s.mode in (ss.WITH_NU, ss.ISO_NU) else ""))
+        self.repeated.setText((s.engine.repeated_text() + " If one is the same mode, the ranks after it are one too high: correct them.")
+                              if s.engine.repeated else "")
+        self.repeated.setVisible(bool(s.engine.repeated))
         problem = s.assignment_problem()
         self.problem.setText(problem)
         self.problem.setVisible(bool(problem))
@@ -505,6 +536,8 @@ class ResultsPage(Page):
         self.body = None
         self.view = self.shapes = self.switch = None
         self.chosen, self.record = None, None  # the solution and the record on display
+        self.pair = {ts.UNIFORM: 1, ts.VARIABLE: 1}  # of a thickness comparison: the displayed solution of each method
+        self._stay = 0
         self.kind = FREQUENCIES
         self._key = self._result = None
         self.open_folds: set = set()
@@ -515,7 +548,7 @@ class ResultsPage(Page):
         e = self.session.engine
         return (self.session.workflow, e.result, e.block, e.stability, e.uncertainty, e.saved_path, e.nu_block, e.nu_saved_path,
                 e.iso_block, e.iso_saved_path, e.review, e.comparison(), str(self.session.input_ranges()),
-                str(self.session.points_ready()), str(self.session.busy()))
+                str(self.session.points_ready()), str(self.session.busy()), e.thickness_study, e.shown_method, e.mode_counts)
 
     def refresh(self) -> None:
         key = self.key()
@@ -524,16 +557,32 @@ class ResultsPage(Page):
             result = (key[0], key[1], key[2], key[6], key[8])
             if self._result is None or any(a is not b and a != b if isinstance(a, str) else a is not b
                                            for a, b in zip(result, self._result)):
-                self.chosen = self.record = None  # another result: its first solution is shown, from its conclusion on
-                QTimer.singleShot(0, lambda: self.verticalScrollBar().setValue(0))
+                # another result: its first solution is shown, from its conclusion on; the other thickness method of the same
+                # comparison keeps its own solution and the place of the page
+                method, place, self._stay = self.session.engine.shown_method, self._stay, 0
+                if not place:
+                    self.pair = {ts.UNIFORM: 1, ts.VARIABLE: 1}
+                self.chosen, self.record = (self.pair[method] if place and method else None), None
+                QTimer.singleShot(0, lambda: self.verticalScrollBar().setValue(max(place - 1, 0)))
             self._key, self._result = key, result
-            self._show(rs.view_of(self.session.engine, self.session.input_ranges(), self.chosen))
+            self._show(self._view())
         self.empty.setVisible(self.view is None)
         if self.view is None:
             self.empty.setText("Calculating…" if self.session.calculating() else "No result for the current entries. Press "
                                "Calculate, or open a saved result.")
         else:
             self._refresh_checks()
+
+    def _view(self):
+        return rs.view_of(self.session.engine, self.session.input_ranges(), self.chosen,
+                          (self.pair[ts.UNIFORM], self.pair[ts.VARIABLE]))
+
+    def show_method(self, method: str) -> None:
+        """Display the result of the other thickness method; both stay as they were calculated."""
+        if self.view is not None and method != self.view.method:
+            self._stay = self.verticalScrollBar().value() + 1
+            if not self.session.engine.show_method(method):
+                self._stay = 0
 
     def show_solution(self, number: int) -> None:
         """Display another solution; the reader stays at the same place of the page."""
@@ -542,7 +591,9 @@ class ResultsPage(Page):
         self.chosen, place = number, self.verticalScrollBar().value()
         if self.shapes is not None and self.shapes.record is not None:
             self.record = self.shapes.record.currentData()
-        self._show(rs.view_of(self.session.engine, self.session.input_ranges(), number))
+        if self.view.method:
+            self.pair[self.view.method] = number
+        self._show(self._view())
         QTimer.singleShot(0, lambda: self.verticalScrollBar().setValue(place))
         if self.switch is not None and str(number) in self.switch.buttons:
             self.switch.buttons[str(number)].setFocus()
@@ -557,11 +608,14 @@ class ResultsPage(Page):
             self.body.deleteLater()
             self.body = None
         self.splits, self.folds, self.checks, self.shapes, self.switch = [], {}, None, None, None
+        self.count_button = None
         if view is None:
             return
         self.body, box = column(14)
         self.box.insertWidget(1, self.body)
         box.addWidget(self._banner(view))
+        if view.method:
+            box.addWidget(self._methods(view))
         if len(view.solutions) > 1:
             box.addWidget(self._switcher(view))
 
@@ -572,6 +626,7 @@ class ResultsPage(Page):
         line.addWidget(self._errors(view), 0, Qt.AlignmentFlag.AlignTop)
         box.addLayout(line)
         self.splits.append((line, 32))
+        box.addWidget(self._state_line(view))
 
         head = QHBoxLayout()
         head.addWidget(label("Experiment and model", "groupTitle", False))
@@ -627,6 +682,38 @@ class ResultsPage(Page):
                                 + rs.LIMITATION, "note")
         inner.addWidget(self.limitation)
         return banner
+
+    def _methods(self, view) -> QWidget:
+        """Uniform or measured thickness: which of the two results is on display."""
+        study = self.session.engine.thickness_study
+        holder = QWidget()
+        row = QHBoxLayout(holder)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(10)
+        row.addWidget(label("Thickness", "groupTitle", False))
+        self.method = Segments(((ts.UNIFORM, "Uniform (U)"), (ts.VARIABLE, "Measured (V)")), view.method, "previewThicknessShown",
+                               "Result shown")
+        self.method.changed.connect(self.show_method)
+        self.method.buttons[ts.VARIABLE].setEnabled(ts.VARIABLE in study["results"] and not self.session.busy())
+        row.addWidget(self.method)
+        row.addWidget(label("Comparison incomplete. " + study["incomplete"] if study["incomplete"] else
+                            "Both were estimated from the same records. Neither is selected.",
+                            "warningText" if study["incomplete"] else "note"), 1)
+        return holder
+
+    def _state_line(self, view) -> QWidget:
+        """The state of the result in five short entries."""
+        holder = QWidget()
+        holder.setObjectName("previewStatus")
+        grid = QGridLayout(holder)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(18)
+        grid.setVerticalSpacing(0)
+        for place, (name, state) in enumerate(view.status):
+            grid.addWidget(label(name, "columnHead", False), 0, place, Qt.AlignmentFlag.AlignTop)
+            grid.addWidget(label(state, "muted"), 1, place, Qt.AlignmentFlag.AlignTop)
+            grid.setColumnStretch(place, 1)
+        return holder
 
     def _switcher(self, view) -> QWidget:
         """The solutions within the diagnostic level; another one only while it is on display."""
@@ -693,6 +780,10 @@ class ResultsPage(Page):
             fold.inner.addWidget(label(section.note, "muted"))
         if section.picture is not None:
             fold.inner.addWidget(Picture(section.picture, 300, f"previewPicture_{section.key}"))
+        if section.key == "counts" and not self.view.saved:
+            fold.inner.addWidget(self._count_button(), 0, Qt.AlignmentFlag.AlignLeft)
+        if section.shape_records:
+            self._fill_shapes(fold, section)
         holder = fold
         if section.heat and section.tables:  # the picture says it; the numbers are one press away
             holder = Fold(section.tables[0].caption, f"{section.title}: exact numbers")
@@ -710,6 +801,33 @@ class ResultsPage(Page):
             copy.clicked.connect(lambda: QGuiApplication.clipboard().setText("\n".join("\t".join(row) for row in (
                 rs.frequency_table(self.view.rows).headers, *rs.frequency_table(self.view.rows).rows))))
             fold.inner.addWidget(copy, 0, Qt.AlignmentFlag.AlignLeft)
+
+    def _count_button(self) -> QPushButton:
+        button = QPushButton("Estimate again from fewer records")
+        button.setObjectName("previewModeCount")
+        button.clicked.connect(lambda: self.session.engine.run_mode_count())
+        button.setEnabled(self.session.engine.mode_count_button.isEnabled())
+        self.count_button = button
+        return button
+
+    def _fill_shapes(self, fold: Fold, section) -> None:
+        """Experiment, U and V of one record in one colour scale."""
+        row = QHBoxLayout()
+        record = Combo(tuple((str(r), f"Record {r}") for r in section.shape_records), "previewThicknessRecord", "Record of the shapes")
+        row.addWidget(label("Mode shapes", "groupTitle", False))
+        row.addWidget(record)
+        row.addStretch(1)
+        fold.inner.addLayout(row)
+        picture = Picture(section.shape_draw(section.shape_records[0]), 250, "previewThicknessShapes",
+                          "No shapes: no model mode is assigned to this record.")
+
+        def draw(_index: int) -> None:
+            picture.draw = section.shape_draw(int(record.currentData()))
+            picture.setFixedHeight(250)
+            picture.refresh()
+
+        record.currentIndexChanged.connect(draw)
+        fold.inner.addWidget(picture)
 
     def _fill_others(self, fold: Fold) -> None:
         """The way to every solution above the diagnostic level."""
@@ -749,6 +867,8 @@ class ResultsPage(Page):
         return holder
 
     def _refresh_checks(self) -> None:
+        if getattr(self, "count_button", None) is not None:
+            self.count_button.setEnabled(self.session.engine.mode_count_button.isEnabled())
         if getattr(self, "checks", None) is None:
             return
         inputs, stability, why = self.checks

@@ -17,13 +17,14 @@ from services import registered_ritz_estimation as rre
 from services import research_frequency_tuning as rft
 from services import standalone_isotropic_plate as sip
 from services import standalone_plate_estimation as spe
+from services import thickness_study as ts
 
 ORTHOTROPIC, ISOTROPIC = rm.WORKFLOW_ORTHOTROPIC, rm.WORKFLOW_ISOTROPIC
 SETUP, FREQUENCIES, RESULTS = "Setup", "Frequencies", "Results"
 FREE, TIED, WITH_NU, ISO_NU, ISO_HELD = "free", "tied", "with_nu", "iso_nu", "iso_held"
 # value: (title, what is estimated and held)
 MODES = {ORTHOTROPIC: ((FREE, "E1 and E2 independently", "Estimates E1, E2, G12. ν12 is fixed. For most orthotropic plates."),
-                       (TIED, "E1 = E2", "Estimates E and G12. ν12 is fixed. For balanced laminates."),
+                       (TIED, "E1 = E2", "Estimates E and G12. ν12 is fixed. Only for equal bending stiffness along length and width."),
                        (WITH_NU, "E1 = E2 with ν12", "Estimates E, G12 and ν12. Takes a few minutes.")),
          ISOTROPIC: ((ISO_NU, "E and ν", "Estimates both from the frequencies. No value has to be entered."),
                      (ISO_HELD, "E with fixed ν", "Estimates E. ν is fixed at the entered value."))}
@@ -33,10 +34,10 @@ GEOMETRY = (("length", "Length", "mm"), ("width", "Width", "mm"), ("thickness", 
 ORIGINS = (("", "Choose…"), *rm.SOURCE_KINDS, ("other", "Other, described beside"))
 MEASURED, DECLARED = rre.MEASURED, rre.DECLARED
 # the length unit of the points in a modal file: mm in one file unit
-UNITS = (("", "Choose…"), ("1000", "metres"), ("10", "centimetres"), ("1", "millimetres"), ("25.4", "inches"))
+UNITS = (("", "Choose…"), ("1000", "metres"), ("10", "centimetres"), ("1", "millimetres"), ("25.4", "inches"), ("304.8", "feet"))
 NU_KINDS = (("", "This value is…"), (MEASURED, "measured on this plate"), (DECLARED, "a research assumption"))
 POINT_CHECKS = ("origin", "axes", "face", "dof")
-CALCULATIONS = ("registered_fit", "nu_profile", "isotropic")
+CALCULATIONS = ("registered_fit", "nu_profile", "isotropic", "thickness_study")
 SOLVES_PER_NODE = 4.6  # of the ν12 profile, observed: it only scales the progress bar
 
 
@@ -129,10 +130,11 @@ class Session(QObject):
 
     def reset_assignment(self) -> None:
         """The proposal again: the frequency order as ranks, the page's usual roles."""
-        holdout = rm.default_holdout(self.records)
+        repeated = self.engine.repeated
+        holdout = rm.default_holdout([item for item in self.records if item[0] not in repeated])
         self.ranks = {record: str(rank) for record, rank in rft.default_ranks(self.records).items()}
         for record, _hz in self.records:
-            self.engine.set_role(record, rft.HOLDOUT if record in holdout else rft.FIT)
+            self.engine.set_role(record, rft.EXCLUDED if record in repeated else rft.HOLDOUT if record in holdout else rft.FIT)
         self.push()
 
     def _declared(self) -> str:
@@ -332,6 +334,12 @@ class Session(QObject):
             if problems:
                 marked = next(iter(self.marks()), "length")
                 found.append((SETUP, problems[0][:1].lower() + problems[0][1:].rstrip("."), marked))
+            elif self.engine.thickness.method != ts.UNIFORM:
+                found += [(SETUP, text[:1].lower() + text[1:].rstrip("."), "thickness_points")
+                          for text in self.engine.thickness_profile(self.plate()[0])[1][:1]]
+                if self.engine.thickness.method == ts.VARIABLE and any(
+                        self.ranges.get(f"{end}_thickness", "").strip() for end in ("low", "high")):
+                    found.append((SETUP, "clear the thickness range: it belongs to the uniform plate", "thickness_points"))
         if self.workflow == ORTHOTROPIC and self.mode != WITH_NU:
             found += [(SETUP, text, "search") for text in self.stated_search()[2][:1]]
         if self.records:
@@ -408,7 +416,8 @@ class Session(QObject):
         """The page's state while something runs, with the time it has taken."""
         text = {"registered_fit": "Searching for solutions", "nu_profile": "Searching over ν12 and G12 / E",
                 "isotropic": "Searching over ν", "uncertainty": "Assessing the inputs", "review": "Comparing mode shapes",
-                "stability": "Leaving out one record at a time", "comparison": "Comparing the solutions", "plate_read": "Reading the modal file"}.get(
+                "stability": "Leaving out one record at a time",
+                "thickness_study": "Estimating with both thickness methods", "mode_count": "Estimating from fewer records", "comparison": "Comparing the solutions", "plate_read": "Reading the modal file"}.get(
                     self.engine._active or "", "")
         if not text:
             return ""
@@ -453,6 +462,9 @@ class Session(QObject):
             done, name = self.engine.open_isotropic_result(path), ISOTROPIC
         elif rm.is_nu_export(path):
             done, name = self.engine.open_nu_result(path), ORTHOTROPIC
+        elif rm.is_thickness_study(path):
+            done = self.engine.open_thickness_study(path)
+            name = self.engine.workflow if done else self.workflow
         else:
             try:
                 block = rm.open_saved_fe(path)[2]
@@ -496,7 +508,8 @@ class Session(QObject):
                 self.solves = 0
             if before in CALCULATIONS and not now and self.has_result() and not self.is_saved():
                 self.finished.emit()
-                self.engine.run_comparison()
+                if self.engine.comparison() is None:
+                    self.engine.run_comparison()
         self.changed.emit()
 
     def file_name(self) -> str:

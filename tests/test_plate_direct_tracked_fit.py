@@ -124,7 +124,7 @@ class RecoveryTests(_Recovered):
             self.assertIn("neither is chosen", text)
             self.assertNotIn("equally", text)
 
-    def test_a_low_shear_plate_is_recovered_where_the_rank_only_fit_is_not(self):
+    def test_a_low_shear_plate_is_recovered_and_the_rank_only_fit_stays_a_hypothesis(self):
         result, block = self.shear_result, self.shear_block
         self.assertLess(off(result.fitted, self.shear["truth"]), 1.0e-5)
         self.assertEqual(len(result.minima), 1)
@@ -132,8 +132,9 @@ class RecoveryTests(_Recovered):
         plain_result, plain = spe.run_estimation(self.shear["pset"], self.shear["plate"], plain_request)
         self.assertEqual(plain["correspondence"]["kind"], rre.RANK_HYPOTHESIS)  # the frequency-only route, as before
         self.assertIn(plain["presentation"]["verdict"], (spe.FREQUENCY_ONLY, spe.COMPETING))
-        self.assertGreater(off(plain["minima"][0], self.shear["truth"]), 0.25)
-        self.assertGreater(len(plain_result.minima), 1)
+        # ABM-PLATE-H-01: the wide search of the frequency-only fit finds these constants too (it missed them by a quarter)
+        self.assertLess(min(off(m, self.shear["truth"]) for m in plain["minima"]), 1.0e-3)
+        self.assertEqual(plain["minima"][0]["cost"], min(m["cost"] for m in plain_result.minima))
 
     def test_the_fit_minimized_frequencies_only_and_measured_shapes_took_no_part(self):
         """The same frequencies with other measured shapes (records exchanged in content, same declared branches): the

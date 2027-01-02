@@ -61,6 +61,7 @@ import numpy as np
 from scipy.optimize import brentq, minimize_scalar
 from scipy.stats import chi2, f as f_distribution
 
+from domain.plate_thickness import shape_from_document
 from services import plate_ritz_forward as prf
 from services import registered_ritz_estimation as rre
 from services import research_frequency_tuning as rft
@@ -1539,14 +1540,16 @@ def presentation(block: Mapping) -> dict:
 def plate_inputs_document(plate: rre.Plate) -> dict:
     """The entered plate inputs of this route. The nu12 and reference fields of a plate declaration are not inputs
     here (nu12 is estimated, the reference is the numerical reference of the request) and are not saved."""
-    return {"length_mm": plate.length_mm, "width_mm": plate.width_mm, "thickness_mm": plate.thickness_mm,
-            "mass_g": plate.mass_g, "categories": list(plate.categories[:4]), "inputs_source": plate.inputs_source}
+    found = {"length_mm": plate.length_mm, "width_mm": plate.width_mm, "thickness_mm": plate.thickness_mm,
+             "mass_g": plate.mass_g, "categories": list(plate.categories[:4]), "inputs_source": plate.inputs_source}
+    return found if plate.thickness_shape is None else {**found, "thickness_shape": plate.thickness_shape.identity()}
 
 
 def plate_from_inputs(document: Mapping) -> rre.Plate:
     return rre.Plate(document["length_mm"], document["width_mm"], document["thickness_mm"], document["mass_g"], 0.0,
                      categories=tuple(document["categories"]) + (rre.DECLARED,),
-                     inputs_source=document["inputs_source"])
+                     inputs_source=document["inputs_source"],
+                     thickness_shape=shape_from_document(document.get("thickness_shape")))
 
 
 def request_document(request: ProfileRequest) -> dict:
@@ -1891,7 +1894,7 @@ def block_from_export(document: Mapping) -> dict:
     try:
         _finite_everywhere(block)
         plate_doc = block["plate"]
-        _need(isinstance(plate_doc, dict) and set(plate_doc) == {"length_mm", "width_mm", "thickness_mm", "mass_g",
+        _need(isinstance(plate_doc, dict) and set(plate_doc) - {"thickness_shape"} == {"length_mm", "width_mm", "thickness_mm", "mass_g",
                                                                  "categories", "inputs_source"},
               "the plate inputs do not have the expected fields")
         plate = plate_from_inputs(plate_doc)

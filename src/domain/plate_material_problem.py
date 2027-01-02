@@ -17,6 +17,8 @@ import json
 import math
 from typing import Any, Mapping, Optional, Sequence, Tuple
 
+from domain.plate_thickness import ThicknessShape
+
 
 PLATE_FORWARD_CONTRACT_VERSION = "abm/plate-forward-contract/v1"
 PLATE_CENTERED_FRAME = "PLATE_CENTERED_MATERIAL_AXES"
@@ -184,7 +186,11 @@ class QuantityEvidence:
 
 @dataclass(frozen=True)
 class PlateGeometry:
-    """A flat rectangle x in [-a/2,a/2], y in [-b/2,b/2], with uniform surface mass."""
+    """A flat rectangle x in [-a/2,a/2], y in [-b/2,b/2]. ``surface_mass_kg_m2`` is the mass per plan area.
+
+    ``thickness_shape`` (ABM-PLATE-H-01): None is the uniform plate. Otherwise the thickness is ``thickness_m`` times the
+    shape, the volume density is uniform, and a bending stiffness given with this geometry is the one at ``thickness_m``,
+    that is the area mean of D(x, y)."""
 
     a_m: float
     b_m: float
@@ -192,8 +198,11 @@ class PlateGeometry:
     thickness_m: Optional[float] = None
     mass_kg: Optional[float] = None
     evidence: Tuple[QuantityEvidence, ...] = ()
+    thickness_shape: Optional[ThicknessShape] = None
 
     def __post_init__(self) -> None:
+        if self.thickness_shape is not None and not isinstance(self.thickness_shape, ThicknessShape):
+            raise _refuse(RefusalCode.INVALID_INPUT, "thickness_shape must be a ThicknessShape.")
         a = _positive(self.a_m, "a")
         b = _positive(self.b_m, "b")
         mu = _positive(self.surface_mass_kg_m2, "surface mass")
@@ -221,6 +230,7 @@ class PlateGeometry:
         surface_mass_kg_m2: Optional[float] = None,
         thickness: Optional[float] = None,
         evidence: Sequence[QuantityEvidence] = (),
+        thickness_shape: Optional[ThicknessShape] = None,
     ) -> "PlateGeometry":
         """Build from stated units. Exactly one of ``mass`` or ``surface_mass_kg_m2`` is required."""
 
@@ -231,12 +241,15 @@ class PlateGeometry:
         b_m = _positive(b, "b") * to_m
         thickness_m = None if thickness is None else _positive(thickness, "thickness") * to_m
         if mass is None:
-            return cls(a_m, b_m, _positive(surface_mass_kg_m2, "surface mass"), thickness_m, None, tuple(evidence))
+            return cls(a_m, b_m, _positive(surface_mass_kg_m2, "surface mass"), thickness_m, None, tuple(evidence),
+                       thickness_shape)
         mass_kg = _positive(mass, "mass") * _unit_factor(_MASS_TO_KG, mass_unit, "mass")
-        return cls(a_m, b_m, mass_kg / (a_m * b_m), thickness_m, mass_kg, tuple(evidence))
+        return cls(a_m, b_m, mass_kg / (a_m * b_m), thickness_m, mass_kg, tuple(evidence), thickness_shape)
 
     def identity(self) -> Mapping[str, Any]:
+        varying = {} if self.thickness_shape is None else {"thickness_shape": self.thickness_shape.identity()}
         return {
+            **varying,
             "a_m": self.a_m,
             "b_m": self.b_m,
             "surface_mass_kg_m2": self.surface_mass_kg_m2,

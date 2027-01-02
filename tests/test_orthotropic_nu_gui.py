@@ -230,7 +230,14 @@ class RejectedCandidateModelTests(AbaqusForbiddenMixin, unittest.TestCase):
         observations_ = rft.observations_by_rank(cls.pset.records, holdout=(9, 10))
         cls.bound = spe.run_estimation(cls.pset, plate, rft.TuningRequest(observations_, rft.TIED, search_factor=1.001,
                                                                           degree=DEGREE))
-        cls.starts = spe.run_estimation(cls.pset, plate, rft.TuningRequest(observations_, rft.TIED, degree=DEGREE))
+        cls.single = spe.run_estimation(cls.pset, plate, rft.TuningRequest(observations_, rft.TIED, degree=DEGREE))
+        # ABM-PLATE-H-01: the wide search leaves one minimum for the plate above; here different constants really compete
+        other = support.plate_of(300.0, 200.0, (60000.0, 40000.0, 5000.0), nu12=0.3, mass_g=190.0)
+        hz = rft.Surrogate(rre.plate_inputs(other), 8, 16).frequencies(60000.0, 40000.0, 5000.0)[:14]
+        pset = spe.modal_set(experimental_file="other.unv", experimental_sha256=SHA,
+                             records=[(k, float(f)) for k, f in enumerate(hz, start=1)])
+        cls.starts = spe.run_estimation(pset, other, rft.TuningRequest(
+            rft.observations_by_rank(pset.records, holdout=(13, 14)), rft.FREE, degree=8))
 
     def test_candidates_of_a_fit_at_a_bound_are_diagnostic_rows(self):
         from new_gui import research_tuning_model as rm
@@ -265,6 +272,8 @@ class RejectedCandidateModelTests(AbaqusForbiddenMixin, unittest.TestCase):
         from new_gui import research_tuning_model as rm
 
         result, block = self.starts
+        self.assertEqual(self.single[0].status, rft.SUPPORTED)
+        self.assertEqual(rm.rejected_candidate_rows(*self.single), ())
         supported = dataclasses.replace(result, status=rft.SUPPORTED)
         self.assertEqual(rm.rejected_candidate_rows(supported, {"presentation": {"verdict": rre.SUPPORTED_ESTIMATE}}), ())
         self.assertEqual(rm.rejected_candidate_rows(None), ())
@@ -368,9 +377,9 @@ class PageTests(AbaqusForbiddenMixin, unittest.TestCase):
         self.assertIsNotNone(panel.result)  # the fixed-nu12 fit runs as before
         self.assertIsNone(panel.nu_block)
         self.assertFalse(panel.nu_card.isVisibleTo(panel))
-        self.assertEqual(panel.result.status, rft.STARTS_DISAGREE)  # these synthetic records reach two minima
-        self.assertTrue(panel.shown(panel.rejected_title))
-        self.assertEqual([row[0] for row in panel.table_cells("rejected")][:2], ["lowest cost", "further minimum 2"])
+        self.assertEqual(panel.result.status, rft.SUPPORTED)  # ABM-PLATE-H-01: one minimum; a second one was a poor local end
+        self.assertEqual(len(panel.result.minima), 1)
+        self.assertFalse(panel.shown(panel.rejected_title))
         panel.search.setText("1.001")  # a range that cannot hold the minimum
         panel.reg_fixed.setChecked(True)
         self.assertTrue(panel.run(), panel.message.text())

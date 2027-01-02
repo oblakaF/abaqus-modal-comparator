@@ -187,7 +187,8 @@ class OneSolution(_Case):
         self.assertEqual(found["x"][0], near)
         self.assertEqual(len(found["starts"]), 4)  # the diagnostics of every start stay
         failed = rft._collect([start(0.0, 3.0, False), start(1.0, 2.0, False)], np.zeros(2), np.ones(2))
-        self.assertEqual([m["cost"] for m in failed["minima"]], [2.0, 3.0])  # for diagnosis only
+        self.assertEqual(failed["minima"], [])  # ABM-PLATE-H-01: an end point of a failed start is never listed as a minimum
+        self.assertEqual(failed["x"][0], 1.0)  # the lowest end point, for diagnosis only
 
     def test_a_failed_start_with_a_lower_cost_is_not_selected_and_withholds_the_candidate(self):
         real, calls = rft.least_squares, []

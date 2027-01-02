@@ -37,6 +37,9 @@ from services import research_frequency_tuning as rft
 from services import sandwich_trial_candidates as stc
 from services import standalone_isotropic_plate as sip
 from services import standalone_plate_estimation as spe
+from services import mode_count_stability as mcs
+from services import thickness_distribution as td
+from services import thickness_study as ts
 
 LABEL = rft.RESULT_LABEL
 SURROGATE_NOTE = ("Ritz values are frequencies of the Kirchhoff plate surrogate, not Abaqus FE results. A candidate is a "
@@ -178,7 +181,7 @@ def read_fitted_records(unv_path, cancel: threading.Event) -> tuple:
     return read_fitted_set(unv_path, cancel)[:5]
 
 
-def read_fitted_set(unv_path, cancel: threading.Event) -> tuple:
+def read_fitted_set(unv_path, cancel: threading.Event, wanted: int = 0) -> tuple:
     """(modal set title, ((record, Hz), ...), file identity, titles of the further fitted sets, the importer's modes of
     that set, the importer's metadata of the file) of the first curve-fitted modal set of an experimental file, by the program's own importer. FRF peak
     records are refused."""
@@ -190,11 +193,13 @@ def read_fitted_set(unv_path, cancel: threading.Event) -> tuple:
     fitted = [item for item in outcome.preview.sets if item.records and not any(r.provisional for r in item.records)]
     if not fitted:
         raise ReadFailed("The experimental file holds no curve-fitted modal set; FRF peak records are never used as modes.")
-    chosen = fitted[0]
+    if not 0 <= wanted < len(fitted):
+        raise ReadFailed("The file no longer holds the chosen modal set; choose the file again.")
+    chosen = fitted[wanted]
     records = tuple((int(r.number), float(r.frequency_hz)) for r in chosen.records)
     dataset = getattr(chosen, "dataset", None)
     modes = tuple(getattr(dataset, "modes", ()) or ())
-    return (chosen.title, records, outcome.identity or {}, tuple(item.title for item in fitted[1:]), modes,
+    return (chosen.title, records, outcome.identity or {}, tuple(item.title for k, item in enumerate(fitted) if k != wanted), modes,
             getattr(dataset, "metadata", None) or {})
 
 
@@ -722,7 +727,8 @@ def assumption_rows(result: rft.TuningResult) -> tuple:
 
 
 def minima_rows(result: rft.TuningResult) -> tuple:
-    return tuple((str(index + 1), ", ".join(f"{k} {v:.0f}" for k, v in m["values"].items()), f"{m['cost']:.6g}")
+    return tuple((str(index + 1), ", ".join([f"{k} {v:.0f}" for k, v in m["values"].items()]
+                                            + ([] if m.get("nu12") is None else [f"nu12 {m['nu12']:.4g}"])), f"{m['cost']:.6g}")
                  for index, m in enumerate(result.minima))
 
 
@@ -943,10 +949,20 @@ SAVED_NOTE = ("SAVED RESULT, shown as exported from {name}. Its source files wer
               "recalculated. The stability check and export need live inputs: choose the files and run the tuning.")
 
 
+def _read(source) -> dict:
+    """An export as a document: read from its file, or a part of a file that was read already."""
+    return source if isinstance(source, dict) else rft.read_export(source)
+
+
+def _mac(value) -> str:
+    """A MAC with three decimals; an undefined one (a shape of zeros) is not a zero."""
+    return "—" if value is None else f"{value:.3f}"
+
+
 def open_saved(path) -> tuple:
     """(result, stability) of an exported proposal, validated and test-rendered; nothing named in the file is opened and
     nothing is recomputed. Any defect is a rft.TuningRefused, so the page keeps what it shows."""
-    document = rft.read_export(path)
+    document = _read(path)
     result = rft.result_from_export(document)
     stability = rft.restore_record_keys(document.get("stability"))
     if stability is not None and not isinstance(stability, dict):
@@ -1190,7 +1206,7 @@ def review_headers(review: dict) -> tuple:
 
 
 def review_rows(review: dict) -> tuple:
-    return tuple((str(record), f"{hz:.4f}") + tuple(f"{value:.3f}" for value in row)
+    return tuple((str(record), f"{hz:.4f}") + tuple(_mac(value) for value in row)
                  for (record, hz), row in zip(review["records"], review["mac"]))
 
 
@@ -1210,7 +1226,7 @@ def correspondence_table_rows(table: dict) -> tuple:
             "" if r["fe_pair"][1] is None else f" (MAC {r['fe_pair'][1]:.3f})")
         rows.append((str(r["record"]), f"{r['hz']:.4f}", r["role"], fixed,
                      "—" if r["ritz_hz"] is None else f"{r['ritz_hz']:.3f}", "—" if r["mac"] is None else f"{r['mac']:.3f}",
-                     "—" if r["best_rank"] is None else f"rank {r['best_rank']} (MAC {r['best_mac']:.3f})",
+                     "—" if r["best_rank"] is None else f"rank {r['best_rank']} (MAC {_mac(r['best_mac'])})",
                      VERDICT_TEXT.get(r["verdict"], r["verdict"]), pair))
     return tuple(rows)
 
@@ -1224,7 +1240,7 @@ def group_rows(table: dict) -> tuple:
         name = ", ".join(f"rank {rank} ({hz:.2f} Hz)" for rank, hz in zip(g["ranks"], g["ritz_hz"]))
         if g.get("exactly_degenerate"):
             name += " — exactly degenerate: the individual shapes are not defined"
-        individual = "; ".join(f"record {record} with rank {rank}: {mac:.3f}" for record, rank, mac in g["individual"]) or "none"
+        individual = "; ".join(f"record {record} with rank {rank}: {_mac(mac)}" for record, rank, mac in g["individual"]) or "none"
         subspace = (f"{g['subspace_mac']:.3f} — " if g.get("subspace_mac") is not None else "") + g.get("subspace_note", "")
         rows.append((name, individual, subspace))
     return tuple(rows)
@@ -1395,7 +1411,7 @@ def open_saved_fe(path) -> tuple:
     result, stability, block = open_saved_registered(path)
     if block is not None:
         return result, stability, block, {}
-    sources = _saved_sources(rft.read_export(path))
+    sources = _saved_sources(_read(path))
     try:
         if not result.bending:
             result = replace(result, bending=dict(rft.bending_estimates(result), derived_when_opened=True))
@@ -1411,8 +1427,8 @@ def open_saved_fe(path) -> tuple:
 def open_saved_registered(path) -> tuple:
     """(result, stability, block): ``open_saved`` and, when the export holds one, its registered-estimation part with the
     presentation computed again from the saved facts. ``block`` is None for an export of the INP route."""
-    result, stability = open_saved(path)
-    document = rft.read_export(path)
+    document = _read(path)
+    result, stability = open_saved(document)
     block = rre.block_from_export(document, result)
     if block is None:  # PLATE-DIRECT-ESTIMATION-01: or the standalone plate part, checked by its own service
         block = spe.block_from_export(document, result)
@@ -2055,19 +2071,20 @@ def is_standalone(block: Optional[dict]) -> bool:
     return bool(block) and block.get("schema") == spe.SCHEMA
 
 
-def read_standalone(unv_path, cancel: threading.Event) -> spe.PlateModalSet:
-    """The first curve-fitted modal set of an experimental file as the standalone route's modal set: the record
+def read_standalone(unv_path, cancel: threading.Event, wanted: int = 0) -> spe.PlateModalSet:
+    """The first (or the ``wanted``) curve-fitted modal set of an experimental file as the standalone route's modal set: the record
     numbers and frequencies, and the measured shapes at their measured DOFs when the file gives them (for the shape
     review only; a file without usable shapes stays good for the frequency-only route). FRF peak records, an unreadable
     file and a file that changed while it was read are refused."""
-    title, records, identity, others, modes, metadata = read_fitted_set(unv_path, cancel)
+    title, records, identity, others, modes, metadata = read_fitted_set(unv_path, cancel, wanted)
     numbers = {int(record) for record, _hz in records}
     modes = [mode for mode in modes if int(mode.number) in numbers]
     try:
         return spe.modal_set(metadata=metadata, experimental_file=Path(unv_path).name, experimental_path=str(unv_path),
                              experimental_sha256=str(identity.get("sha256", "")),
                              experimental_size=int(identity.get("size", 0) or 0), modal_set_title=title, records=records,
-                             other_fitted_sets=others, modes=modes if len(modes) == len(records) else None)
+                             other_fitted_sets=others, fitted_sets=(*others[:wanted], title, *others[wanted:]),
+                             fitted_set_index=wanted, modes=modes if len(modes) == len(records) else None)
     except rft.TuningRefused as error:
         raise ReadFailed(str(error)) from error
 
@@ -2182,6 +2199,15 @@ def _tracked_confirmation_text(pset, plate, request, ranges, review, table) -> s
                   "not a verified estimate or a material property, it changes no production status, and this confirmation "
                   "is not a scientific approval of any value."]
     return "\n".join(lines)
+
+
+def applicability_text(plate: Mapping) -> str:
+    """ABM-PLATE-H-01: what the plate model leaves out, with the slenderness of this plate. No limit is judged here."""
+    thickness, side = float(plate["thickness_mm"]), min(float(plate["length_mm"]), float(plate["width_mm"]))
+    return (f"Thin-plate model (Kirchhoff): no shear deformation, no rotary inertia, no surrounding air and no supports; shorter side / "
+            f"thickness = {side / thickness:.0f}. The lower this ratio and the higher the mode, the larger the model error; it is not "
+            "estimated here. One homogeneous material with its axes along the edges: the D values hold for the plate as a whole, and "
+            "E1, E2, G12 are effective bending constants of a laminate, not ply values. Not for a sandwich plate.")
 
 
 def _standalone_unchanged(pset: spe.PlateModalSet) -> None:
@@ -2448,16 +2474,16 @@ def shape_review_summary(review: dict) -> str:
 def shape_record_rows(review: dict) -> tuple:
     rows = []
     for r in review["records_review"]:
-        second = "—" if r.get("second_rank") is None else f"rank {r['second_rank']} (MAC {r['second_mac']:.3f})"
+        second = "—" if r.get("second_rank") is None else f"rank {r['second_rank']} (MAC {_mac(r['second_mac'])})"
         rows.append((str(r["record"]), f"{r['hz']:.4f}", f"rank {r['best_rank']}", f"{r['best_hz']:.3f}",
-                     f"{round(r['frequency_difference'], 4) + 0.0:+.1%}", f"{r['best_mac']:.3f}", second,
-                     f"rank {r['nearest_rank']} ({r['nearest_hz']:.3f} Hz, MAC {r['nearest_mac']:.3f})",
-                     f"{r['span_share']:.3f}", f"{r['real_share']:.3f}", "AMBIGUOUS" if r["ambiguous"] else "—"))
+                     f"{round(r['frequency_difference'], 4) + 0.0:+.1%}", _mac(r["best_mac"]), second,
+                     f"rank {r['nearest_rank']} ({r['nearest_hz']:.3f} Hz, MAC {_mac(r['nearest_mac'])})",
+                     _mac(r["span_share"]), f"{r['real_share']:.3f}", "AMBIGUOUS" if r["ambiguous"] else "—"))
     return tuple(rows)
 
 
 def shape_ambiguous_rows(review: dict) -> tuple:
-    return tuple((str(r["record"]), f"{r['hz']:.4f}", f"rank {r['best_rank']} (MAC {r['best_mac']:.3f})",
+    return tuple((str(r["record"]), f"{r['hz']:.4f}", f"rank {r['best_rank']} (MAC {_mac(r['best_mac'])})",
                   "; ".join(r["reasons"])) for r in review["records_review"] if r["ambiguous"])
 
 
@@ -2534,7 +2560,7 @@ def shape_plot(review: dict, record: int, rank: int, width: int = 900, height: i
     size = float(np.clip(9000.0 / max(len(x), 1), 6.0, 60.0))
     mac = review["mac"][row][column]
     titles = (f"EXP record {record}, {review['records'][row][1]:.2f} Hz (measured, real part)",
-              f"Ritz mode {rank}, {review['ritz_hz'][column]:.2f} Hz (reference constants); MAC {mac:.3f}")
+              f"Ritz mode {rank}, {review['ritz_hz'][column]:.2f} Hz (reference constants); MAC {_mac(mac)}")
     mesh = None
     for axis, values, title in zip(axes, (measured, ritz), titles):
         mesh = axis.scatter(x, y, c=values, s=size, cmap="RdBu_r", vmin=-1.0, vmax=1.0, linewidths=0)
@@ -3209,8 +3235,9 @@ def comparison_subject(block: dict, result: Optional[rft.TuningResult] = None) -
     observations = tuple(rft.Observation(int(o["record"]), float(o["hz"]), o["role"], int(o["surrogate_rank"] or 0))
                          for o in result.request["observations"])
     ranks = {o.record: o.surrogate_rank for o in observations if o.role != rft.EXCLUDED}
-    solutions = [{"number": int(m["minimum"]), "values": ({"E": m["E1"], "G12": m["G12"], "nu12": plate.nu12} if tied else
-                                                          {"E1": m["E1"], "E2": m["E2"], "G12": m["G12"], "nu12": plate.nu12}),
+    solutions = [{"number": int(m["minimum"]), "values": {
+                     **({"E": m["E1"]} if tied else {"E1": m["E1"], "E2": m["E2"]}), "G12": m["G12"],
+                     "nu12": rft.minimum_nu(m, plate.nu12)},  # of this solution's own direction 1
                   "ranks": dict(ranks)} for m in block["minima"]]
     return "E_G12" if tied else "E1_E2_G12", plate, solutions, observations, int(result.request["ritz_degree"])
 
@@ -3235,17 +3262,78 @@ def saved_comparison(document: dict, block: dict, result: Optional[rft.TuningRes
     return None if part is None else spe.comparison_from_document(part, comparison_subject(block, result)[2])
 
 
+MODE_COUNT_KEY = "mode_count_stability"
+
+
+def thickness_extras(profile, entered_mm: Optional[float], counts: Optional[dict]) -> dict:
+    """What an export keeps beside a result: the thickness measurements of a variable-thickness result and the mode-count check."""
+    extras = {} if profile is None else {td.EXPORT_KEY: td.document(profile, entered_mm)}
+    return extras if counts is None else {**extras, MODE_COUNT_KEY: counts}
+
+
+def saved_extras(document, block: dict) -> tuple:
+    """(thickness profile or None, mode-count check or None) of an export; the profile must be the one of the result."""
+    document = _read(document)
+    plate = (onp.plate_from_inputs if block.get("schema") == onp.SCHEMA else rre.plate_from_document)(block["plate"])
+    counts = document.get(MODE_COUNT_KEY)
+    return td.profile_of_export(document, plate), None if counts is None else mcs.from_document(rft.restore_record_keys(counts))
+
+
+def is_thickness_study(path) -> bool:
+    try:
+        return rft.read_export(path).get("schema") == ts.SCHEMA
+    except rft.TuningRefused:
+        return False
+
+
+def study_export_part(study: dict, method: str) -> dict:
+    """The ordinary export of one result of a study, with the further checks the page made for it."""
+    payload, extras = study["results"][method], study["extras"].get(method) or {}
+    if study["form"] == ts.FIXED_FORM:
+        block = payload[1] if extras.get("uncertainty") is None else dict(payload[1], uncertainty=extras["uncertainty"])
+        part = spe.export_document(payload[0], block, extras.get("stability"))
+    else:
+        part = nu_export_document(payload, study["nu_source"]) if study["form"] == ts.NU_FORM else sip.export_document(payload)
+    return part if extras.get("mode_counts") is None else {**part, MODE_COUNT_KEY: extras["mode_counts"]}
+
+
+def study_open_part(form: str, part: dict) -> tuple:
+    """(payload, comparison, extras) of one result of a saved study, by the ordinary checks of its kind."""
+    extras, result = {}, None
+    if form == ts.FIXED_FORM:
+        result, extras["stability"], block, _sources = open_saved_fe(part)
+        if block is None or not is_standalone(block):
+            raise rft.TuningRefused("The thickness comparison holds a result of another kind; it is not opened.")
+        extras["uncertainty"], payload = block.get("uncertainty"), (result, block)
+    elif form == ts.NU_FORM:
+        block, extras["nu_source"] = open_nu(part)
+        payload = block
+    else:
+        block = payload = open_isotropic(part)
+    counts = part.get(MODE_COUNT_KEY)
+    extras["mode_counts"] = None if counts is None else mcs.from_document(rft.restore_record_keys(counts))
+    return payload, saved_comparison(part, block, result), extras
+
+
+def open_study(path) -> dict:
+    study = ts.study_from_document(_read(path), study_open_part)
+    if study["form"] == ts.NU_FORM:
+        study["nu_source"] = study["extras"][ts.UNIFORM]["nu_source"]
+    return study
+
+
 def with_comparison(document: dict, comparison: Optional[dict]) -> dict:
     return document if comparison is None else dict(document, **{spe.COMPARISON_KEY: comparison})
 
 
-def write_isotropic(block: dict, path, protected=(), overwrite=(), comparison: Optional[dict] = None) -> tuple:
-    return rft.write_pair(with_comparison(sip.export_document(block), comparison), isotropic_summary_text(block), path, protected, overwrite)
+def write_isotropic(block: dict, path, protected=(), overwrite=(), comparison: Optional[dict] = None,
+                    extras: Optional[dict] = None) -> tuple:
+    return rft.write_pair({**with_comparison(sip.export_document(block), comparison), **(extras or {})}, isotropic_summary_text(block), path, protected, overwrite)
 
 
 def open_isotropic(path) -> dict:
     """The block of a saved isotropic estimation, checked, completed from its saved profile and test-rendered."""
-    block = sip.block_from_export(rft.read_export(path))
+    block = sip.block_from_export(_read(path))
     try:
         isotropic_summary_text(block), isotropic_profile_plot(block, 400, 200)
     except (KeyError, IndexError, TypeError, ValueError, AttributeError) as error:
@@ -4319,7 +4407,7 @@ def mac_plot(row_labels, column_labels, matrix, title: str, width: int = 900, he
              x_label: str = "", y_label: str = "EXP record") -> Optional[bytes]:
     """A MAC matrix as a picture: one hue, light to dark, every value written in its cell. A drawing of the table; a MAC
     is a diagnostic and names no mode."""
-    values = np.asarray(matrix, dtype=float)
+    values = np.asarray(matrix, dtype=float)  # None, an undefined MAC, becomes NaN: an empty cell with a dash
     if values.ndim != 2 or not values.size:
         return None
     figure = Figure(figsize=(width / DPI, height / DPI), dpi=DPI * scale, layout="constrained", facecolor="#ffffff")
@@ -4328,7 +4416,7 @@ def mac_plot(row_labels, column_labels, matrix, title: str, width: int = 900, he
     size = 8 if values.shape[1] <= 12 else 6
     if values.size <= 400:
         for (row, column), value in np.ndenumerate(values):
-            axis.text(column, row, f"{value:.2f}", ha="center", va="center", fontsize=size,
+            axis.text(column, row, "—" if math.isnan(value) else f"{value:.2f}", ha="center", va="center", fontsize=size,
                       color="#ffffff" if value > 0.6 else "#1f2933")
     axis.set_xticks(range(values.shape[1]), [str(label) for label in column_labels], fontsize=8)
     axis.set_yticks(range(values.shape[0]), [str(label) for label in row_labels], fontsize=8)
@@ -5023,18 +5111,19 @@ def _source_problems(source, block: dict) -> list:
     return problems
 
 
-def write_nu(block: dict, source: dict, path, protected=(), overwrite=(), comparison: Optional[dict] = None) -> tuple:
-    return rft.write_pair(with_comparison(nu_export_document(block, source), comparison), nu_summary_text(block, source), path, protected, overwrite)
+def write_nu(block: dict, source: dict, path, protected=(), overwrite=(), comparison: Optional[dict] = None,
+             extras: Optional[dict] = None) -> tuple:
+    return rft.write_pair({**with_comparison(nu_export_document(block, source), comparison), **(extras or {})}, nu_summary_text(block, source), path, protected, overwrite)
 
 
 def open_nu(path) -> tuple:
     """(block, source) of a saved estimated-nu12 result. The envelope is checked; the service checks its own document
     and computes every verdict again; the source is checked against the saved observations; the result is test-rendered.
     Nothing is solved and no file named in it is read."""
-    document = rft.read_export(path)
+    document = _read(path)
     if document.get("schema") != NU_GUI_SCHEMA or document.get("label") != onp.LABEL:
         raise rft.TuningRefused("The file is not an estimated-nu12 result of this version; it is not opened.")
-    if set(document) - {spe.COMPARISON_KEY} != {"schema", "label", "source", "profile"}:
+    if set(document) - {spe.COMPARISON_KEY, td.EXPORT_KEY, MODE_COUNT_KEY} != {"schema", "label", "source", "profile"}:
         raise rft.TuningRefused("The file has unexpected or missing parts; it is not opened.")
     block = onp.block_from_export(document["profile"])
     problems = _source_problems(document["source"], block)

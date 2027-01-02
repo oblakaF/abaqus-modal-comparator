@@ -5,8 +5,12 @@ The transverse deflection is expanded in a hierarchical tensor-product Legendre 
 no term restricts the basis at the boundary. NumPy and SciPy compute frequencies and shapes. No
 Abaqus installation, ODB or exported matrix is involved, and this module imports no process tools.
 
-Scope: Kirchhoff-Love bending, constant D, negligible B, D16 and D26, small linear motion. Results
+Scope: Kirchhoff-Love bending, constant elastic properties, negligible B, D16 and D26, small linear motion. Results
 are forward predictions, never a material identification.
+
+ABM-PLATE-H-01: with ``PlateGeometry.thickness_shape`` the thickness varies over the plate. The same basis is used, the
+stiffness matrices are weighted with h^3 and the mass matrix with h, and the rigid motions are removed by a mass-orthogonal
+projection, because {1, x, y} are then not orthogonal to the other basis functions.
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ import numpy as np
 from numpy.polynomial import legendre as np_legendre
 from scipy import linalg as dense_linalg
 
+from domain.plate_thickness import FIELD_ALGORITHM, ThicknessShape
 from domain.plate_material_problem import (
     CoordinateObservationSet,
     MixedCoordinateReference,
@@ -42,6 +47,7 @@ ENERGY_FRACTION_NAMES = ("J11", "J22", "J12", "J66")
 
 # Dense float64 n-by-n arrays held at once: K11, K22, K12, K66, M, K, and eigensolver work space.
 _DENSE_ARRAY_COUNT = 10
+_FIELD_ARRAY_COUNT = 7  # held in addition for a variable thickness: the projection, its four stiffness blocks, two work arrays
 _MIN_DEGREE = 2
 
 
@@ -167,6 +173,8 @@ class RitzGeometryMatrices:
     K66: np.ndarray
     M_area: np.ndarray
     labels: Tuple[Tuple[int, int], ...]
+    projection: Optional[np.ndarray] = None  # variable thickness: P with P^T M_area P = I and R^T M_area P = 0
+    reduced: Tuple[np.ndarray, ...] = ()  # P^T K P for K11, K22, K12 and K66
 
     def by_name(self) -> Mapping[str, np.ndarray]:
         return {"D11": self.K11, "D22": self.K22, "D12": self.K12, "D66": self.K66}
@@ -191,10 +199,80 @@ def _assemble_cached(a_m: float, b_m: float, degree_x: int, degree_y: int) -> Ri
     return RitzGeometryMatrices(a_m, b_m, degree_x, degree_y, k11, k22, k12, k66, m_area, labels)
 
 
+def _varies(geometry: PlateGeometry) -> bool:
+    shape = geometry.thickness_shape
+    return shape is not None and (shape.general or not shape.is_constant)
+
+
+@lru_cache(maxsize=8)
+def _assemble_field(a_m: float, b_m: float, degree_x: int, degree_y: int, shape: ThicknessShape, algorithm: str,
+                    extra_points: int = 0) -> RitzGeometryMatrices:
+    """The weighted matrices: K with s^3, M with s / mean(s), so the plate keeps its mass whatever the shape is. Gauss
+    rule per axis: 2 n - 1 >= 2 degree + 3 order of s, exact for these polynomials. The mass and the moduli are not in the
+    key: they are factors outside the integrals."""
+    def axis(degree):
+        count = degree + (3 * shape.order + 1) // 2 + 1 + extra_points
+        nodes, weights = np_legendre.leggauss(count)
+        return nodes, weights, [_legendre_values(degree, nodes, k) for k in range(3)]
+
+    x, wx, px = axis(degree_x)
+    y, wy, py = axis(degree_y)
+    s = shape.values(x[:, None], y[None, :]).ravel()
+    weight = np.outer(wx, wy).ravel() * (a_m * b_m / 4.0)
+    dx, dy = 2.0 / a_m, 2.0 / b_m
+
+    def basis(i, j):
+        return np.einsum("ip,jq->ijpq", px[i], py[j]).reshape(x.size * y.size, -1) * dx ** i * dy ** j
+
+    plain, xx, yy, xy = basis(0, 0), basis(2, 0), basis(0, 2), basis(1, 1)
+    cubic = (weight * s ** 3)[:, None]
+    k11, k22, k66 = xx.T @ (cubic * xx), yy.T @ (cubic * yy), 4.0 * (xy.T @ (cubic * xy))
+    k12 = xx.T @ (cubic * yy)
+    k12 = k12 + k12.T
+    m_area = plain.T @ ((weight * s / shape.mean)[:, None] * plain)
+    k11, k22, k66, m_area = (0.5 * (m + m.T) for m in (k11, k22, k66, m_area))
+    labels = tuple((p, q) for p in range(degree_x + 1) for q in range(degree_y + 1))
+    matrices = RitzGeometryMatrices(a_m, b_m, degree_x, degree_y, k11, k22, k12, k66, m_area, labels)
+    try:
+        lower = dense_linalg.cholesky(m_area, lower=True, check_finite=False)
+    except dense_linalg.LinAlgError as exc:
+        raise _refuse(RefusalCode.MASS_NOT_POSITIVE_DEFINITE, "M is not positive definite.") from exc
+    # Z: orthonormal complement of L^T R; P = L^-T Z then satisfies P^T M P = I and R^T M P = 0
+    complete, _triangle = dense_linalg.qr(lower.T @ rigid_coefficients(matrices), mode="full")
+    projection = dense_linalg.solve_triangular(lower, complete[:, 3:], trans="T", lower=True, check_finite=False)
+    reduced = []
+    for matrix in (k11, k22, k12, k66):
+        block = projection.T @ matrix @ projection
+        reduced.append(0.5 * (block + block.T))
+    for array in (k11, k22, k12, k66, m_area, projection, *reduced):
+        array.setflags(write=False)
+    return RitzGeometryMatrices(a_m, b_m, degree_x, degree_y, k11, k22, k12, k66, m_area, labels, projection, tuple(reduced))
+
+
+def _verify_projection(matrices: RitzGeometryMatrices, stiffness: np.ndarray, mass: np.ndarray, surface_mass: float,
+                       tolerance: float) -> tuple[np.ndarray, RigidSubspaceDiagnostics]:
+    """K R = 0, R^T M P = 0 and P^T M P = I for the variable-thickness model, each within the solver's own tolerance."""
+    rigid, projection, tiny = rigid_coefficients(matrices), matrices.projection, np.finfo(float).tiny
+    k_residual = float(np.max(np.abs(stiffness @ rigid))) / max(float(np.max(np.abs(stiffness))), tiny)
+    scale = np.sqrt(np.diag(rigid.T @ mass @ rigid))
+    coupling = float(np.max(np.abs((rigid / scale).T @ mass @ projection))) / math.sqrt(surface_mass)
+    identity = float(np.max(np.abs(projection.T @ mass @ projection / surface_mass - np.eye(projection.shape[1]))))
+    if max(k_residual, coupling, identity) > tolerance:
+        raise _refuse(RefusalCode.RIGID_SUBSPACE_NOT_VERIFIED, "span{1,x,y} failed verification for the variable thickness "
+                      f"(|K R|={k_residual:.3g}, |R^T M P|={coupling:.3g}, |P^T M P - I|={identity:.3g}).")
+    return rigid, RigidSubspaceDiagnostics(k_residual, coupling, identity)
+
+
 def assemble_ritz_matrices(geometry: PlateGeometry, config: RitzNumericalConfig, limits: ResourceLimits) -> RitzGeometryMatrices:
-    """Return the read-only matrices; the cache key holds the exact a, b and basis degrees."""
+    """Return the read-only matrices; the cache key holds the exact a, b, basis degrees and thickness shape."""
 
     preflight_ritz(config, limits)
+    if _varies(geometry):
+        size = (_DENSE_ARRAY_COUNT + _FIELD_ARRAY_COUNT) * config.dof_count ** 2 * 8
+        if size > limits.max_allocation_bytes:
+            raise _refuse(RefusalCode.RESOURCE_LIMIT, f"The variable-thickness model needs about {size} bytes.")
+        return _assemble_field(geometry.a_m, geometry.b_m, config.degree_x, config.degree_y, geometry.thickness_shape,
+                               FIELD_ALGORITHM)
     return _assemble_cached(geometry.a_m, geometry.b_m, config.degree_x, config.degree_y)
 
 
@@ -410,11 +488,16 @@ def solve_ritz(
     except dense_linalg.LinAlgError as exc:
         raise _refuse(RefusalCode.MASS_NOT_POSITIVE_DEFINITE, "M is not positive definite.") from exc
 
-    rigid, complement, rigid_diagnostics = _separate_rigid_subspace(matrices, stiffness, mass, tolerance)
-    values, reduced = _solve_elastic_block(
-        stiffness[np.ix_(complement, complement)],
-        mass[np.ix_(complement, complement)],
-    )
+    if matrices.projection is None:
+        rigid, complement, rigid_diagnostics = _separate_rigid_subspace(matrices, stiffness, mass, tolerance)
+        values, reduced = _solve_elastic_block(
+            stiffness[np.ix_(complement, complement)],
+            mass[np.ix_(complement, complement)],
+        )
+    else:
+        rigid, rigid_diagnostics = _verify_projection(matrices, stiffness, mass, geometry.surface_mass_kg_m2, tolerance)
+        block = sum(getattr(parameters, name) * part for name, part in zip(RITZ_STIFFNESS_NAMES, matrices.reduced))
+        values, reduced = _solve_elastic_block(block, geometry.surface_mass_kg_m2 * np.eye(block.shape[0]))
 
     all_frequencies = np.sqrt(values) / (2.0 * math.pi)
     all_clusters = _find_clusters(all_frequencies, config.degeneracy_relative_gap)
@@ -429,7 +512,10 @@ def solve_ritz(
             window_clusters.append(inside)
 
     coefficients = np.zeros((config.dof_count, count), dtype=float)
-    coefficients[complement, :] = reduced[:, :count]
+    if matrices.projection is None:
+        coefficients[complement, :] = reduced[:, :count]
+    else:
+        coefficients[:, :] = matrices.projection @ reduced[:, :count]
     for column in range(count):
         # A fixed sign makes repeated solves identical; the physical sign of a mode is arbitrary.
         pivot = int(np.argmax(np.abs(coefficients[:, column])))

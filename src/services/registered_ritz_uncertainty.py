@@ -64,6 +64,8 @@ NOT_QUANTIFIED = (
     "inferred from the frequencies.",
     "Model form: the difference between this Kirchhoff-Ritz plate and an FE model (Abaqus) or the real plate - "
     "transverse shear, rotary inertia, thickness and density variation, layup coupling - is not quantified.",
+    "The surrounding air: it vibrates with a thin light plate and lowers its frequencies, so moduli fitted without it come out "
+    "low. No correction is made, because none was verified here.",
     "The correspondence and the registration: a wrong mode pairing or a wrong placement of the measurement is not "
     "covered by any range below.",
     "The measured frequencies and shapes: their own errors are not propagated.",
@@ -135,7 +137,9 @@ class _Follower:
     lie in each other's basin. The step counts only when the way through its middle ends at the same y; otherwise it is
     halved, down to the smallest step of the branch tracker. Costs of other minima take no part."""
 
-    def __init__(self, plate: rre.Plate, request: rft.TuningRequest, result, tracked: bool, gate: bool, cancel):
+    def __init__(self, plate: rre.Plate, request: rft.TuningRequest, result, tracked: bool, gate: bool, cancel,
+                 rotated: bool = False):
+        self.rotated = rotated  # ABM-PLATE-H-01: the followed minimum has nu12 along y (the axes turned by 90 degrees)
         self.plate, self.request, self.tracked, self.gate, self.cancel = plate, request, tracked, gate, cancel
         self.names = rft.PARAMETERIZATIONS[request.parameterization]
         self.lower, self.upper = _bounds(result, self.names)
@@ -150,7 +154,7 @@ class _Follower:
             tracker = rre.BranchTracker(inputs, plate.reference, max(o.surrogate_rank for o in included),
                                         self.request.degree, [o.surrogate_rank for o in included if o.role == rft.FIT])
         rows = tuple(o for o in observations if o.role == rft.FIT)
-        return _Case(rft._Problem(inputs, self.names, rows, self.request.degree, self.cancel, None, tracker),
+        return _Case(rft._Problem(inputs, self.names, rows, self.request.degree, self.cancel, None, tracker, self.rotated),
                      observations, tracker)
 
     def between(self, plate: rre.Plate, end: _Case) -> _Case:
@@ -195,6 +199,12 @@ class _Follower:
         back = None if there is None else self.local(start, there, *bounds)
         return there if back is not None and rft._same_point(back, x) else None
 
+    def turned_at(self, x: np.ndarray) -> bool:
+        """Whether nu12 along x differs from the stated one at a point of the followed minimum."""
+        nu = self.nominal.problem
+        return nu.rotated and abs(math.expm1(float(x[self.names.index("E1")] - x[self.names.index("E2")]))) * abs(
+            nu.inputs.nu12) > 1.0e-9 * max(1.0, abs(nu.inputs.nu12))
+
     def path(self, at: Callable, x: np.ndarray, low: float, high: float, bounds: tuple) -> np.ndarray:
         middle = 0.5 * (low + high)
         direct = self.step(at(low), x, at(high), bounds)
@@ -214,7 +224,7 @@ class _Follower:
             return None
         moduli = rft._moduli(self.names, np.exp(x), None)
         report, _solution, _compared = rre.branch_report(case.tracker, (moduli["E1"], moduli["E2"], moduli["G12"]),
-                                                         case.observations)
+                                                         case.observations, case.problem.nu12(x))
         return {"verdict": report["verdict"], "failed_fit_records": [row["record"] for row in report["rows"] if
                                                                      row["role"] == rft.FIT and row["status"] != rre.TRACKED]}
 
@@ -259,7 +269,8 @@ class _Follower:
 
         found = self.path(at, x, 0.0, 1.0, wide)
         listed = [k for k, m in enumerate(result.minima)
-                  if rft._same_point(found, np.log([m["values"][name] for name in self.names]))]
+                  if rft._same_point(found, np.log([m["values"][name] for name in self.names]))
+                  and rft.is_turned(m, changed.nu12) == self.turned_at(found)]
         if len(listed) > 1:
             raise _Lost("the followed minimum is not told apart from another minimum of the refit")
         reason = _limits(end, found, self.names, lower, upper)
@@ -312,7 +323,7 @@ def quantities(result: rft.TuningResult, plate: rre.Plate) -> dict:
 
 
 def _quantities(fitted: Mapping[str, float], plate: rre.Plate) -> dict:
-    d = rft.bending_stiffness(fitted["E1"], fitted["E2"], plate.nu12, fitted["G12"], plate.thickness_mm)
+    d = rft.bending_stiffness(fitted["E1"], fitted["E2"], rft.minimum_nu(fitted, plate.nu12), fitted["G12"], plate.thickness_mm)
     return {"D11": d.D11, "D22": d.D22, "D66": d.D66, "E_x": fitted["E1"], "E_y": fitted["E2"], "G12": fitted["G12"]}
 
 
@@ -436,10 +447,12 @@ def run_uncertainty(rset: rre.RegisteredSet, plate: rre.Plate, request: rft.Tuni
     names = rft.PARAMETERIZATIONS[request.parameterization] if request is not None else ()
     fitted = {"A": result.fitted}  # {hypothesis: E1, E2, G12}: A is the reported estimate, B the exchanged minimum
     if result.status == rft.MIRROR:
-        fitted["B"] = rft._moduli(names, [result.minima[1]["values"][n] for n in names], None)
+        fitted["B"] = {**rft._moduli(names, [result.minima[1]["values"][n] for n in names], None),
+                       "nu12": rft.minimum_nu(result.minima[1], plate.nu12)}
+    turned = {label: rft.is_turned(values, plate.nu12) for label, values in fitted.items()}
     nominals = {label: _quantities(values, plate) for label, values in fitted.items()}
     categories = dict(zip(rre.INPUT_NAMES, plate.categories))
-    refits, continuations, followers = {}, [], []
+    refits, continuations, followers = {}, [], {}
 
     def at(label: str, name: str, value: float) -> dict:
         """The minimum ``label`` of the nominal fit at a changed input: its quantities, or why there are none. The
@@ -461,13 +474,15 @@ def run_uncertainty(rset: rre.RegisteredSet, plate: rre.Plate, request: rft.Tuni
             if request is None:
                 values, note["reason"] = found.fitted, NO_SEARCH
             else:
-                if not followers:
-                    followers.append(_Follower(plate, request, result, refit["tracked"],
-                                               refit["tracked"] and estimate is not None, cancel))
+                if turned[label] not in followers:
+                    followers[turned[label]] = _Follower(plate, request, result, refit["tracked"],
+                                                         refit["tracked"] and estimate is not None, cancel, turned[label])
                 values = rft._moduli(names, [fitted[label]["E1" if n == "E" else n] for n in names], None)
-                values = followers[0].follow({n: values["E1" if n == "E" else n] for n in names}, attribute,
+                values = followers[turned[label]].follow({n: values["E1" if n == "E" else n] for n in names}, attribute,
                                              refit["plate"], found, note)
                 values = rft._moduli(names, [values[n] for n in names], None)
+                if turned[label]:
+                    values["nu12"] = refit["plate"].nu12 * values["E1"] / values["E2"]
             note["status"] = ASSESSED
             return {"done": True, "values": _quantities(values, refit["plate"]), "presentation": refit["presentation"]}
         except rft._Cancelled:

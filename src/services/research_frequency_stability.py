@@ -130,7 +130,7 @@ def influence(baseline: rft.TuningResult) -> dict:
 # ---------------------------------------------------------------------------------------------- leave one out
 
 
-def _refit(inputs, request, names, x_full, bounds, left_out, counter, cancel) -> dict:
+def _refit(inputs, request, names, x_full, bounds, left_out, counter, cancel, rotated=False) -> dict:
     observations = tuple(o if o.record != left_out.record else rft.Observation(o.record, o.hz, rft.EXCLUDED, 0)
                          for o in request.observations)
     fit_rows = tuple(o for o in observations if o.role == rft.FIT)
@@ -139,15 +139,19 @@ def _refit(inputs, request, names, x_full, bounds, left_out, counter, cancel) ->
                 "reason": f"{len(fit_rows)} FIT records remain for {len(names)} parameters"}
     problem = rft._Problem(inputs, names, fit_rows, request.degree, cancel, counter)
     problem.tracked = request.tracked_spectrum  # ABM-AUD-5: a refit follows the same fixed branches as the fit
-    fit = rft._with_exchanged_search(problem, rft._solve(problem, x_full, request.search_factor, bounds=bounds),
-                                     request.search_factor)  # one selection rule for the baseline and every refit
-    fit = rft._with_wide_search(problem, fit, x_full)  # ORTHOTROPIC-ESTIMATION-R2: and one way to search the range
+    # one selection rule and one way to search the range, for the baseline and every refit
+    fit = rft._with_wide_search(problem, rft._solve(problem, x_full, request.search_factor, bounds=bounds), x_full)
     minima = fit["minima"]
+    if not minima:
+        return {"record": left_out.record, "hz": left_out.hz, "rank": left_out.surrogate_rank, "done": False,
+                "reason": "no start of this refit converged"}
     best = minima[0]
     # the refit's minimum with the full fit's axis assignment: the change it shows is the record's own influence; the
     # lowest-cost minimum may lie in the exchanged assignment, whose small asymmetry is reported separately
-    same = min(minima, key=lambda m: float(np.max(np.abs(m["x"] - x_full))))
+    same = min(minima, key=lambda m: (m["rotated"] != rotated, float(np.max(np.abs(m["x"] - x_full)))))
     x = same["x"]
+    if same["rotated"]:
+        problem = problem.turned()
     J = problem.jacobian(x)
     singular = np.linalg.svd(J, compute_uv=False)
     rank = int(np.sum(singular > rft.PRACTICAL_RANK_RATIO * singular[0])) if singular.size else 0
@@ -158,7 +162,7 @@ def _refit(inputs, request, names, x_full, bounds, left_out, counter, cancel) ->
     switched = same is not best
     kept = tuple(o for o in observations if o.role != rft.EXCLUDED) + (left_out,)
     whole = rft._Problem(inputs, names, kept, request.degree, cancel, counter)
-    whole.tracked = request.tracked_spectrum
+    whole.tracked, whole.rotated = request.tracked_spectrum, problem.rotated
     spectrum = whole.spectrum(x)
 
     def ln(o):
@@ -179,7 +183,7 @@ def _refit(inputs, request, names, x_full, bounds, left_out, counter, cancel) ->
         "left_out_residual_ln": ln(left_out),
         "holdout_rms_ln": float(np.sqrt(np.mean(np.square(holdout_ln)))) if holdout_ln else None,
         "practical_rank": rank, "condition_number": condition,
-        "converged": all(s["success"] for s in fit["starts"]),
+        "converged": all(s["success"] for s in fit["starts"][:fit["required"]]),
         "active_bounds": active, "mirror": mirror,
         "competing_minima": [{"estimates": _axis_free(names, m["values"]), "cost": m["cost"],
                               "cost_ratio_to_lowest": m["cost"] / best["cost"] if best["cost"] > 0 else None}
@@ -203,6 +207,7 @@ def fixed_input_dependence(inputs: rft.AbaqusPlateInputs, baseline: rft.TuningRe
     names = tuple(baseline.parameter_names)
     full = baseline.minima[0]["values"]
     moduli = rft._moduli(names, [full[n] for n in names], inputs)
+    inputs = replace(inputs, nu12=rft.minimum_nu(baseline.minima[0], inputs.nu12))
     surrogate = rft.Surrogate(inputs, degree, 12)
     reference = surrogate.frequencies(moduli["E1"], moduli["E2"], moduli["G12"])
     factor = VERIFICATION_FACTOR
@@ -271,7 +276,8 @@ def run_stability(inputs: rft.AbaqusPlateInputs, request: rft.TuningRequest, bas
     refits = []
     try:
         for left_out in request.fit_rows():
-            item = _refit(inputs, request, names, x_full, bounds, left_out, counter, cancel)
+            item = _refit(inputs, request, names, x_full, bounds, left_out, counter, cancel,
+                          rft.is_turned(baseline.minima[0], rft.specimen_inputs(inputs, request.specimen).nu12))
             if item.get("done"):
                 item["change"] = {q: item["estimates"][q] / reference[q] - 1.0 for q in reference}
                 item["lowest_cost_change"] = {q: item["lowest_cost_estimates"][q] / reference[q] - 1.0 for q in reference}

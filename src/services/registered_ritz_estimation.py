@@ -37,6 +37,7 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 from domain.plate_material_problem import CoordinateObservationSet, ObservationPoint, PlateForwardRefusal
+from domain.plate_thickness import ThicknessShape, shape_from_document
 from modal_core import modal_assurance_criterion
 from quality_control import _close_mode_groups
 from reviewed_core import _explicit_measurement_mask, _vectors_on_nodes
@@ -215,6 +216,9 @@ class Plate:
     material_axis_evidence: str = ""
     suspension: str = ""  # an optional note; the model stays free-free
     reference: tuple = ()  # (E1, E2, G12) in MPa in the fit frame: for the shape review and the "before" column only
+    # ABM-PLATE-H-01: None is the uniform plate. Otherwise h(x, y) = thickness_mm * shape, x along the length and y along the
+    # width, and ``thickness_mm`` is the cube root of the area mean of h^3 (``domain.plate_thickness``).
+    thickness_shape: Optional[ThicknessShape] = None
 
     @property
     def x_is_length(self) -> bool:
@@ -225,7 +229,10 @@ class Plate:
         return ("length a", "width b") if self.x_is_length else ("width b", "length a")
 
     def identity(self) -> str:
-        return _digest({key: getattr(self, key) for key in self.__dataclass_fields__})
+        values = {key: getattr(self, key) for key in self.__dataclass_fields__ if key != "thickness_shape"}
+        if self.thickness_shape is not None:  # a uniform plate keeps the identity it had before
+            values["thickness_shape"] = self.thickness_shape.identity()
+        return _digest(values)
 
 
 def plate_problems(plate: Plate, need_link: bool = False) -> list:
@@ -254,6 +261,9 @@ def plate_problems(plate: Plate, need_link: bool = False) -> list:
         problems.append("These constants are not admissible: 1 - nu12^2 E2 / E1 must be positive (the stiffness is not "
                         "positive definite).")
     if need_link:
+        if plate.thickness_shape is not None:
+            problems.append("A measured thickness distribution is available for the standalone plate only, not for a plate "
+                            "registered to an FE body.")
         if plate.length_axis not in AXES or plate.width_axis not in AXES or plate.length_axis == plate.width_axis:
             problems.append("State two different FE axes for the plate length and width.")
     return problems
@@ -273,7 +283,9 @@ def plate_inputs(plate: Plate) -> rft.AbaqusPlateInputs:
     density = plate.mass_g * 1.0e-6 / (a * b * plate.thickness_mm)  # t/mm^3
     E1, E2, G12 = (float(v) for v in plate.reference)
     return rft.AbaqusPlateInputs("", "", "declared plate (no INP)", "DECLARED", E1, E2, None, float(plate.nu12), None, None,
-                                 G12, None, None, density, float(plate.thickness_mm), float(a), float(b), False)
+                                 G12, None, None, density, float(plate.thickness_mm), float(a), float(b), False,
+                                 plate.thickness_shape if plate.thickness_shape is None or plate.x_is_length else
+                                 plate.thickness_shape.exchanged())
 
 
 # ---------------------------------------------------------------------------------------------- the plate frame
@@ -416,8 +428,10 @@ def _ritz_shapes(solution, observations) -> np.ndarray:
 
 
 def _mac_table(rset: RegisteredSet, shapes: np.ndarray, count: int) -> list:
-    return [[float(modal_assurance_criterion(rset.values[row], shapes[:, column]) or 0.0) for column in range(count)]
-            for row in range(len(rset.records))]
+    """None where the MAC is not defined (a shape that is zero at every measured DOF); a calculated zero stays 0.0."""
+    table = [[modal_assurance_criterion(rset.values[row], shapes[:, column]) for column in range(count)]
+             for row in range(len(rset.records))]
+    return [[None if value is None or not math.isfinite(value) else float(value) for value in row] for row in table]
 
 
 def _close_groups(frequencies: Sequence[float]) -> list:
@@ -486,10 +500,14 @@ def correspondence_table(mac: Sequence[Sequence[float]], ritz_hz: Sequence[float
                "verdict": NOT_COMPARED, "fe_pair": None if o.record not in pairs else list(pairs[o.record]), "group": None}
         if o.role != rft.EXCLUDED and o.record in position and 1 <= column_of[o.record] <= width:
             column = column_of[o.record]
-            values = mac[position[o.record]]
+            values = [-1.0 if v is None else v for v in mac[position[o.record]]]
+            if mac[position[o.record]][column - 1] is None:  # not defined: no verdict, and never a MAC of zero
+                row.update(compared_rank=column, ritz_hz=float(ritz_hz[column - 1]), group=group_of.get(column))
+                rows.append(row)
+                continue
             best = int(np.argmax(values)) + 1
-            rivals = [mac[position[other.record]][column - 1] for other in included
-                      if other.record != o.record and other.record in position]
+            rivals = [v for v in (mac[position[other.record]][column - 1] for other in included
+                                  if other.record != o.record and other.record in position) if v is not None]
             mutual = best == column and all(values[column - 1] >= rival for rival in rivals)
             same_group = column in group_of and group_of.get(best) == group_of[column]
             verdict = AGREES if mutual and column not in degenerate else (
@@ -502,7 +520,7 @@ def correspondence_table(mac: Sequence[Sequence[float]], ritz_hz: Sequence[float
         members = [o for o in included if column_of[o.record] in group and o.record in position]
         item = {"ranks": list(group), "ritz_hz": [float(ritz_hz[rank - 1]) for rank in group if rank <= width],
                 "records": [o.record for o in members], "exactly_degenerate": any(rank in degenerate for rank in group),
-                "individual": [[o.record, column_of[o.record], float(mac[position[o.record]][column_of[o.record] - 1])]
+                "individual": [[o.record, column_of[o.record], mac[position[o.record]][column_of[o.record] - 1]]
                                for o in members],
                 "subspace_mac": None, "subspace_note": ""}
         groups.append(item)
@@ -565,9 +583,10 @@ class BranchTracker:
         self.reference = _solve(inputs, self.degree, self.count, self.reference_moduli)
         self.solves = 1
 
-    def solve(self, moduli: Sequence[float]):
+    def solve(self, moduli: Sequence[float], nu12: Optional[float] = None):
         self.solves += 1
-        return _solve(self.inputs, self.degree, self.count, moduli)
+        inputs = self.inputs if nu12 is None or nu12 == self.inputs.nu12 else replace(self.inputs, nu12=float(nu12))
+        return _solve(inputs, self.degree, self.count, moduli)
 
     def assign(self, solution, start=None, index=None) -> tuple:
         """(the current mode index of every fixed branch, its MAC), from ``start`` (by default the reference)."""
@@ -586,14 +605,14 @@ class BranchTracker:
             columns[rest[rows]] = free[found]
         return columns, mac[np.arange(self.top), columns]
 
-    def __call__(self, _surrogate, E1: float, E2: float, G12: float) -> np.ndarray:
-        solution = self.solve((E1, E2, G12))
+    def __call__(self, surrogate, E1: float, E2: float, G12: float) -> np.ndarray:
+        solution = self.solve((E1, E2, G12), None if surrogate is None else surrogate.inputs.nu12)
         columns, _mac = self.assign(solution)
         frequencies = np.array(solution.frequencies_hz, dtype=float)
         frequencies[:self.top] = np.asarray(solution.frequencies_hz, dtype=float)[columns]
         return frequencies
 
-    def follow(self, moduli: Sequence[float]) -> dict:
+    def follow(self, moduli: Sequence[float], nu12: Optional[float] = None) -> dict:
         """The fixed branches followed along the straight path (in ln p) from the reference to ``moduli``: a step is
         taken only when every branch is found again at the Ritz service's tracking level; otherwise it is halved, down
         to the smallest step, below which the branch is reported as ambiguous at that place."""
@@ -604,7 +623,9 @@ class BranchTracker:
         solution = current
         while place < 1.0:
             step = min(step, 1.0 - place)
-            solution = self.solve(np.exp(start + (place + step) * (end - start)))
+            at = place + step
+            solution = self.solve(np.exp(start + at * (end - start)),
+                                  None if nu12 is None else self.inputs.nu12 + at * (nu12 - self.inputs.nu12))
             columns, mac = self.assign(solution, current, index)
             clear = bool(np.all(mac >= TRACKING_MINIMUM_MAC))
             if not clear and step > SMALLEST_PATH_STEP:
@@ -619,11 +640,12 @@ class BranchTracker:
                 "steps": steps, "solution": solution}
 
 
-def branch_report(tracker: BranchTracker, fitted: Sequence[float], observations: Sequence[rft.Observation]) -> tuple:
+def branch_report(tracker: BranchTracker, fitted: Sequence[float], observations: Sequence[rft.Observation],
+                  nu12: Optional[float] = None) -> tuple:
     """(report, the fitted solution, {record: the fitted mode column that stood for it}). Each fixed branch at the fitted
     values: the mode the fit compared (direct recognition from the reference) and the mode the followed path arrives at.
     They must be the same mode, found without an ambiguous step."""
-    path = tracker.follow(fitted)
+    path = tracker.follow(fitted, nu12)
     solution = path.pop("solution")
     direct, direct_mac = tracker.assign(solution)
     frequencies = np.asarray(solution.frequencies_hz, dtype=float)
@@ -668,17 +690,18 @@ def stiffness_report(fitted: Mapping[str, float], plate: Plate, status: str, min
     """D11, D22, D66 and D12 in the fit frame (N m) from the fitted values, by the tuning service's own conversion."""
     names = plate.direction_names()
 
-    def bending(E1, E2, G12) -> dict:
-        d = rft.bending_stiffness(E1, E2, plate.nu12, G12, plate.thickness_mm)
+    def bending(E1, E2, G12, nu12=None) -> dict:
+        d = rft.bending_stiffness(E1, E2, plate.nu12 if nu12 is None else nu12, G12, plate.thickness_mm)
         return {"D11": d.D11, "D22": d.D22, "D66": d.D66, "D12": d.D12}
 
-    values = bending(fitted["E1"], fitted["E2"], fitted["G12"])
+    values = bending(fitted["E1"], fitted["E2"], fitted["G12"], fitted.get("nu12"))
     alternatives = []
     if status == rft.MIRROR:
         for label, minimum in zip(("alternative A", "alternative B"), minima[:2]):
             m = rft._moduli(parameter_names, [minimum["values"][n] for n in parameter_names], None)
-            alternatives.append({"alternative": label, **bending(m["E1"], m["E2"], m["G12"]), "E1": m["E1"], "E2": m["E2"],
-                                 "G12": m["G12"], "cost": minimum["cost"]})
+            alternatives.append({"alternative": label, **bending(m["E1"], m["E2"], m["G12"], minimum.get("nu12")),
+                                 "E1": m["E1"], "E2": m["E2"], "G12": m["G12"], "cost": minimum["cost"],
+                                 **({} if minimum.get("nu12") is None else {"nu12": minimum["nu12"]})})
     return {"unit": "N m", "frame": {"x": names[0], "y": names[1]}, "values": values, "alternatives": alternatives,
             "D12_note": f"D12 = nu12 x D22 with nu12 = {plate.nu12:g} held fixed: a constitutive assumption, not an estimate",
             "surface_mass_kg_m2": plate.mass_g * 1.0e-3 / (plate.length_mm * plate.width_mm * 1.0e-6),
@@ -847,14 +870,19 @@ def _plain(value):
 
 
 def plate_document(plate: Plate) -> dict:
-    return {key: (list(value) if isinstance(value, tuple) else value)
-            for key, value in ((key, getattr(plate, key)) for key in plate.__dataclass_fields__)}
+    document = {key: (list(value) if isinstance(value, tuple) else value)
+                for key, value in ((key, getattr(plate, key)) for key in plate.__dataclass_fields__)}
+    shape = document.pop("thickness_shape")
+    return document if shape is None else {**document, "thickness_shape": shape.identity()}
 
 
 def plate_from_document(document: Mapping) -> Plate:
     try:
-        return Plate(**{key: (tuple(value) if isinstance(value, list) else value) for key, value in document.items()})
-    except TypeError as error:
+        values = {key: (tuple(value) if isinstance(value, list) else value) for key, value in document.items()}
+        if values.get("thickness_shape") is not None:
+            values["thickness_shape"] = shape_from_document(values["thickness_shape"])
+        return Plate(**values)
+    except (TypeError, KeyError, ValueError) as error:
         raise EstimationRefused(INVALID_INPUT, f"The saved plate declaration is damaged ({error}).") from None
 
 

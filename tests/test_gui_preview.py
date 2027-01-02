@@ -340,7 +340,14 @@ class Preview(unittest.TestCase):
         self.calculate()
         self.wait()
         view = self.results.view
-        self.assertIn("2 solutions reproduce the frequencies", view.headline)
+        # ABM-PLATE-H-01: with the Poisson ratio turned together with the axes the two solutions fit exactly alike on a square
+        # plate, so the result says which direction is stiff stays open (before, a held nu12 made them look merely similar)
+        self.assertIn("two assignments of the stiff direction fit", view.headline)
+        errors = [s.rms_estimate for s in view.primary]
+        self.assertAlmostEqual(errors[0], errors[1], delta=1e-6)
+        nu = sorted(s.values["nu12"] if "nu12" in s.values else rft.minimum_nu(m, 0.1)
+                    for s, m in zip(view.primary, self.session.engine.block["minima"]))
+        self.assertAlmostEqual(nu[1] / nu[0], 52.0 / 38.0, delta=1e-3)
         self.assertEqual([s.letter for s in view.primary], ["A", "B"])
         self.assertEqual(list(self.results.switch.buttons), ["1", "2"])
         shapes = {item["number"]: item["shapes"]["mac"] for item in view.comparison["solutions"]}
@@ -361,9 +368,10 @@ class Preview(unittest.TestCase):
         self.assertIn("not statistical confidence intervals", effects.note)
         # an uncertainty that was not stated is not made up: the effect of one percent stands in its place, named as that
         self.assertEqual(effects.tables[0].headers[3:], ("Mass +1 %", "Thickness 1.95 to 2.05 mm"))
-        self.results.show_solution(3)  # one above the diagnostic level, only when it is asked for
-        self.go()
-        self.assertIn("above the 2% diagnostic level", self.results.switch_note.text())
+        # a poor local minimum is no longer listed as a solution beside them; it is counted under the diagnostics
+        self.assertEqual(len(other.solutions), 2)
+        facts = dict(row[:2] for table in other.sections[-1].tables for row in table.rows if len(row) == 2)
+        self.assertGreater(int(facts["Further local solutions, worse than all listed"]), 0)
 
         saved = self.folder / "square.json"
         self.assertTrue(self.session.export(str(saved)))
