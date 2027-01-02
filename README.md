@@ -38,17 +38,24 @@ Double-click:
 RUN_PROGRAM.cmd
 ```
 
-The launcher creates a local `.venv` environment and installs the required packages. The first launch can take several minutes.
+This opens the program (the PySide6 window). The launcher creates a local `.venv` environment and installs the required
+packages; the first launch can take several minutes.
 
-### New interface preview (NEW-GUI)
+The legacy interface is still available from a command prompt in this folder:
 
-A separate PySide6 (Qt) window is being built next to the existing program. Start it with:
+```text
+RUN_PROGRAM.cmd legacy
+```
+
+### The program window (NEW-GUI)
+
+`RUN_PROGRAM.cmd` starts it through `RUN_NEW_GUI.cmd`, which can also be run directly:
 
 ```text
 RUN_NEW_GUI.cmd
 ```
 
-The launcher uses the same `.venv` and also installs PySide6 from `requirements-new-gui.txt`, which the existing program
+The launcher uses the same `.venv` and also installs PySide6 from `requirements-new-gui.txt`, which the legacy interface
 does not need. Without the launcher, run `python -m pip install -r requirements-new-gui.txt`, then
 `python -m new_gui` with `src` on `PYTHONPATH`.
 
@@ -107,7 +114,7 @@ delivery. They are checked against `docs/experimental/new_exp_20261029/SOURCE_PR
 - **FE input.** The new interface views an extracted FE package: choose its `manifest.json`, with the CSV files
   beside it.
   - An Abaqus `.odb` cannot be viewed in this version of the new interface, and choosing one starts no Abaqus.
-  - `RUN_PROGRAM.cmd` keeps its own ODB route.
+  - The legacy interface (`RUN_PROGRAM.cmd legacy`) keeps its own ODB route.
 
 **Research Results** (PRIORITY-5A, `docs/gui/PRIORITY5_RESEARCH_RESULTS.md`) shows the archived research results of
 PRIORITY-1–4 for PLATE (261027), SP-13 (261028) and SP-10 (261029). It reads them only; nothing is computed or started.
@@ -154,6 +161,15 @@ To start:
 
 `docs/examples/generic_single_plate_demo/DEMO_STUDY.json` (**Open study...**) is a SYNTHETIC demonstration of another
 plate (420 × 260 mm) that goes through every step, the offline study included. It is never a physical experiment.
+
+**Portable Windows build RC6** (`docs/gui/WINDOWS_PORTABLE_RC6.md`): RC5 plus the direct import of an Abaqus `.odb`
+in the new interface (Extract modal results...: the packaged extractor runs through Abaqus Python only after the
+user's confirmation, read-only, into a results folder; the package then becomes the FE file). Built by
+`packaging/portable_rc6/build_portable.py`. RC1 to RC5 are unchanged.
+
+**Portable Windows build RC5** (`docs/gui/WINDOWS_PORTABLE_RC5.md`): the folder `AbaqusModalComparator_RC5`, a
+WORKING RESEARCH PREVIEW of the single-plate workbench (Plate Study A–D) built from `main` after PR #122 by
+`packaging/portable_rc5/build_portable.py`. It identifies no material value. RC1 to RC4-F1 are unchanged.
 
 **Portable Windows build RC3** (`docs/gui/WINDOWS_PORTABLE_RC3.md`): the folder `AbaqusModalComparator_RC3`, built by
 `packaging/portable_rc3/build_portable.py`. RC1 and RC2 are unchanged.

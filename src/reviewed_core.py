@@ -256,6 +256,9 @@ def geometry_alignment_candidates(
     else:
         subset_to_full = np.asarray(fe_node_indices, dtype=int).reshape(-1)
     abaqus = full_abaqus[subset_to_full]
+    if not np.all(np.isfinite(experimental)):
+        raise ValueError("The experimental file gives no single position for some measured nodes: the shapes cannot be placed "
+                         "on the model, so there is no registration and no MAC. The frequencies can still be used.")
     if len(abaqus) < 3 or len(experimental) < 3:
         raise ValueError("At least three coordinates are required in both geometries.")
 

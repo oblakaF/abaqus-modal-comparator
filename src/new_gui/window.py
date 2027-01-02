@@ -46,12 +46,13 @@ import time
 from typing import Callable, Optional
 
 from PySide6.QtCore import QObject, Qt, Signal
-from PySide6.QtGui import QAction, QColor, QGuiApplication, QKeySequence, QPalette
+from PySide6.QtGui import QAction, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (QApplication, QBoxLayout, QButtonGroup, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
                                QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
                                QStackedWidget, QTabWidget, QVBoxLayout, QWidget)
 
 from new_gui import APP_NAME, STAGE
+from new_gui.analyze_panel import AnalyzePanel, SUBTITLE as ANALYZE_SUBTITLE
 from new_gui.archive_dialog import ArchiveDialog
 from new_gui.comparison_panel import WIDE_CONTENT, ComparisonPanel
 from new_gui.diagnostic_panel import DiagnosticPanel
@@ -66,90 +67,22 @@ from new_gui.preview_panel import PreviewPanel
 from new_gui.registration_check_panel import RegistrationCheckPanel
 from new_gui.research_results_panel import ResearchResultsPanel
 from new_gui.shape_panel import ShapePanel
-from new_gui.workspace_state import (ANALYSIS_NOT_RUN, CHOSEN_NOTE, DIALOG_FILTERS, EMPTY_TEXT, EXPERIMENTAL, FE,
-                                     KIND_HELP, KIND_TITLE, KINDS, LABEL_HINT, ODB_NOTE, Workspace, scientific_status)
+from new_gui.theme import create_application, light_palette  # noqa: F401  (kept importable here)
+from new_gui.workspace_state import (ANALYSIS_NOT_RUN, CHECK_ODB_SOURCE, CHOSEN_NOTE, DIALOG_FILTERS, EMPTY_TEXT,
+                                     EXPERIMENTAL, EXTRACT_ODB, FE, KIND_HELP, KIND_TITLE, KINDS, LABEL_HINT, ODB_NOTE,
+                                     Workspace, has_odb_source, scientific_status)
 
-PAGES = ("Workspace", "Analysis", "Status", "Materials", "Plate Study", "Research Results")
+PAGES = ("Workspace", "Analysis", "Status", "Materials", "Plate Study", "Research Results", "Analyze")
 MATERIALS_PAGE = 3
 PLATE_PAGE = 4
 RESEARCH_PAGE = 5  # PRIORITY-5A: archived research results, read on the page's first show
+ANALYZE_PAGE = 6  # UNIVERSAL-UI-1: the primary workflow; the program starts here
+NAV_PRIMARY = (ANALYZE_PAGE, MATERIALS_PAGE)
+NAV_HISTORY = (0, 1, 2, PLATE_PAGE, RESEARCH_PAGE)  # the earlier pages and the research history, unchanged
 KNOWN_SOURCES = "Choose a known new experimental source..."
 DIALOG_TITLES = {FE: "Choose the FE results file", EXPERIMENTAL: "Choose the experimental data file"}
 OPEN_ARCHIVE = "Open research archive..."
 NARROW_WIDTH = 760  # below this content width the two source cards are stacked
-STYLE = """
-QWidget { color: #1f2933; font-size: 10pt; }
-QMainWindow, #content, QScrollArea, QScrollArea > QWidget > QWidget { background: #f4f6f9; }
-QScrollArea { border: none; }
-#sidebar { background: #1f2a37; }
-#sidebar QLabel { color: #e4e7eb; }
-#appName { font-size: 11pt; font-weight: 600; }
-#stage { color: #9aa5b1; font-size: 9pt; }
-#sidebar QPushButton { color: #e4e7eb; background: transparent; border: none; border-radius: 6px;
-                       padding: 8px 12px; text-align: left; }
-#sidebar QPushButton:hover { background: #323f4b; }
-#sidebar QPushButton:checked { background: #3e4c59; font-weight: 600; }
-#sidebar QPushButton#archiveButton { border: 1px solid #52606d; text-align: center; }
-#pageTitle { font-size: 16pt; font-weight: 600; }
-#subtitle, #hint { color: #52606d; }
-#card, #emptyState { background: #ffffff; border: 1px solid #d9dee5; border-radius: 8px; }
-#emptyState { background: #eef4ff; border-color: #bcd0f7; }
-#cardTitle { font-size: 12pt; font-weight: 600; }
-#badge { border-radius: 10px; padding: 2px 10px; background: #e4e7eb; color: #3e4c59; }
-#badge[state="chosen"] { background: #fff4d6; color: #7a5200; }
-#badge[state="blocked"] { background: #fde8e8; color: #9b1c1c; }
-#badge[state="read"] { background: #e3f4e8; color: #1e6b37; }
-#sectionTitle { font-weight: 600; }
-#warnings { color: #7a4b00; }
-QTableWidget { background: #ffffff; border: 1px solid #d9dee5; gridline-color: #e4e7eb; }
-QHeaderView::section { background: #eef1f5; border: none; border-right: 1px solid #d9dee5; padding: 4px 6px; }
-#error { color: #b42318; }
-#fileName { font-weight: 600; }
-QLineEdit { background: #ffffff; border: 1px solid #c4cdd5; border-radius: 4px; padding: 4px 6px; }
-QLineEdit[readOnly="true"] { background: #f8f9fb; }
-QPushButton { background: #ffffff; border: 1px solid #c4cdd5; border-radius: 4px; padding: 5px 12px; }
-QPushButton:hover { border-color: #2563eb; }
-QPushButton:disabled { color: #9aa5b1; border-color: #e4e7eb; }
-QPushButton#primary { background: #2563eb; border-color: #2563eb; color: #ffffff; }
-QPushButton#primary:hover { background: #1d4ed8; }
-QPushButton#primary:disabled { background: #e4e7eb; border-color: #e4e7eb; color: #9aa5b1; }
-QStatusBar { background: #e9edf2; color: #3e4c59; }
-QMenuBar { background: #ffffff; border-bottom: 1px solid #d9dee5; }
-QMenuBar::item:selected, QMenu::item:selected { background: #2563eb; color: #ffffff; }
-QMenu { background: #ffffff; border: 1px solid #d9dee5; }
-QDialog { background: #f4f6f9; }
-"""
-
-
-PALETTE = {  # one light theme, whatever the Windows colour mode (a dark system palette would hide dark text)
-    QPalette.ColorRole.Window: "#f4f6f9", QPalette.ColorRole.WindowText: "#1f2933",
-    QPalette.ColorRole.Base: "#ffffff", QPalette.ColorRole.AlternateBase: "#f8f9fb",
-    QPalette.ColorRole.Text: "#1f2933", QPalette.ColorRole.Button: "#ffffff",
-    QPalette.ColorRole.ButtonText: "#1f2933", QPalette.ColorRole.Highlight: "#2563eb",
-    QPalette.ColorRole.HighlightedText: "#ffffff", QPalette.ColorRole.ToolTipBase: "#ffffff",
-    QPalette.ColorRole.ToolTipText: "#1f2933", QPalette.ColorRole.PlaceholderText: "#7b8794",
-    QPalette.ColorRole.Link: "#2563eb", QPalette.ColorRole.BrightText: "#ffffff",
-}
-
-
-def light_palette() -> QPalette:
-    palette = QPalette()
-    for role, colour in PALETTE.items():
-        palette.setColor(role, QColor(colour))
-    for role in (QPalette.ColorRole.WindowText, QPalette.ColorRole.Text, QPalette.ColorRole.ButtonText):
-        palette.setColor(QPalette.ColorGroup.Disabled, role, QColor("#9aa5b1"))
-    return palette
-
-
-def create_application(argv: list[str]) -> QApplication:
-    app = QApplication(argv)
-    app.setApplicationName(APP_NAME)
-    if hasattr(app.styleHints(), "setColorScheme"):  # Qt 6.8+
-        app.styleHints().setColorScheme(Qt.ColorScheme.Light)
-    app.setStyle("Fusion")  # the same look under any Windows theme; the colours are set by PALETTE and STYLE
-    app.setPalette(light_palette())
-    app.setStyleSheet(STYLE)
-    return app
 
 
 def _label(text: str = "", name: str = "", wrap: bool = True) -> QLabel:
@@ -210,8 +143,23 @@ class SourceCard(QFrame):
         layout.addLayout(grid)
         self.note = _label(CHOSEN_NOTE, "hint")
         layout.addWidget(self.note)
-        self.odb_note = _label(ODB_NOTE, "warnings")  # WINDOWS-RC1-A: an .odb is not viewable here; nothing starts
+        self.odb_note = _label(ODB_NOTE, "warnings")  # RC6: an .odb is extracted on the user's command only
         layout.addWidget(self.odb_note)
+        self.extract_button = QPushButton(EXTRACT_ODB)  # RC6: opens the extraction dialog; nothing runs until confirmed
+        self.extract_button.setObjectName("extractOdb")
+        self.extract_button.setToolTip("Check the .odb and the Abaqus installation, then extract its frequencies, "
+                                       "geometry and mode shapes with Abaqus Python into a folder you choose. "
+                                       "Abaqus starts only after your explicit confirmation.")
+        self.extract_button.clicked.connect(lambda: window.open_odb_import())
+        layout.addWidget(self.extract_button, 0, Qt.AlignmentFlag.AlignLeft)
+        self.source_button = QPushButton(CHECK_ODB_SOURCE)  # RC6: the package's ODB hashed again, on command only
+        self.source_button.setObjectName("checkOdbSource")
+        self.source_button.setToolTip("Hash the ODB this package was extracted from and compare its content (SHA-256) "
+                                      "with the content recorded at the extraction. Abaqus is not started.")
+        self.source_button.clicked.connect(lambda: window.check_odb_source())
+        layout.addWidget(self.source_button, 0, Qt.AlignmentFlag.AlignLeft)
+        self.source_status = _label("", "hint")
+        layout.addWidget(self.source_status)
         self.error = _label("", "error")
         layout.addWidget(self.error)
         buttons = QHBoxLayout()
@@ -245,7 +193,12 @@ class SourceCard(QFrame):
         self.path.setCursorPosition(len(self.path.text()))  # a long path shows its end: folder and file name
         self.file_type.setText(choice.file_type if choice.chosen else "—")
         self.note.setVisible(choice.chosen and state == IDLE)
-        self.odb_note.setVisible(self.kind == FE and choice.chosen and choice.path.suffix.lower() == ".odb")
+        is_odb = self.kind == FE and choice.chosen and choice.path.suffix.lower() == ".odb"
+        self.odb_note.setVisible(is_odb)
+        self.extract_button.setVisible(is_odb)
+        extracted = self.kind == FE and has_odb_source(choice.path)
+        self.source_button.setVisible(extracted)
+        self.source_status.setVisible(extracted and bool(self.source_status.text()))
         self.error.setText(message)
         self.error.setVisible(bool(message))
         self.choose_button.setText("Replace file..." if choice.chosen else "Choose file...")
@@ -258,6 +211,7 @@ class _ReadBridge(QObject):
     """Carries a read's outcome from its worker thread to the window's thread (a queued signal)."""
 
     done = Signal(object)
+    source_checked = Signal(int, str, str)  # RC6: token, status, text of the ODB source check
 
 
 class MainWindow(QMainWindow):
@@ -266,7 +220,8 @@ class MainWindow(QMainWindow):
     def __init__(self, *, ask_path: Optional[Callable[[str, str], str]] = None,
                  archive_path: Optional[Path] = None, status_path: Optional[Path] = None,
                  ask_folder: Optional[Callable[[], str]] = None, known_root: Optional[Path] = None,
-                 plate_family_root: Optional[Path] = None):
+                 plate_family_root: Optional[Path] = None, odb_import_options: Optional[dict] = None,
+                 analyze_options: Optional[dict] = None, start_page: int = 0):
         super().__init__()
         self.setWindowTitle(f"{APP_NAME} — {STAGE}")
         self.workspace = Workspace()
@@ -276,6 +231,14 @@ class MainWindow(QMainWindow):
         self._ask_folder = ask_folder
         self._known_root = known_root
         self._plate_family_root = plate_family_root
+        # RC6: the extraction dialog's hooks (results_folder, ask_folder, ask_launcher, runner, confirm, discover);
+        # tests replace the launcher and the confirmation, the program uses the dialogs and the real bridge
+        self._odb_import_options = dict(odb_import_options or {})
+        self._analyze_options = dict(analyze_options or {})  # UNIVERSAL-UI-1: AnalyzePanel's hooks (tests)
+        self.odb_dialog = None  # the open OdbImportDialog, if any
+        self._source_token = 0  # RC6: the running ODB source check; a newer token discards its outcome
+        self._source_cancel: Optional[threading.Event] = None
+        self.source_check_status = ""
         self.known_dialog: Optional[KnownSourcesDialog] = None
         self.archive_dialog: Optional[ArchiveDialog] = None
         self.status_rows = scientific_status(status_path)
@@ -284,6 +247,7 @@ class MainWindow(QMainWindow):
         self._threads: list[threading.Thread] = []
         self._bridge = _ReadBridge(self)
         self._bridge.done.connect(self._read_done)
+        self._bridge.source_checked.connect(self._source_checked)
 
         central = QWidget()
         root = QHBoxLayout(central)
@@ -299,6 +263,7 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self._scroll(self._build_materials_page()))
         self.stack.addWidget(self._scroll(self._build_plate_page()))
         self.stack.addWidget(self._scroll(self._build_research_page()))
+        self.stack.addWidget(self._scroll(self._build_analyze_page()))
         root.addWidget(self.stack, 1)
         self.setCentralWidget(central)
         self._build_menu()
@@ -310,7 +275,7 @@ class MainWindow(QMainWindow):
         self.comparison.changed.connect(self._analysis_changed)
         self.setMinimumSize(560, 420)
         self._fit_to_screen()
-        self.show_page(0)
+        self.show_page(start_page)
         self.refresh()
 
     # ---------------------------------------------------------------------------------------------- building
@@ -328,12 +293,16 @@ class MainWindow(QMainWindow):
         layout.addSpacing(16)
         self.nav = QButtonGroup(self)
         self.nav.setExclusive(True)
-        for index, name in enumerate(PAGES):
-            button = QPushButton(name)
-            button.setCheckable(True)
-            button.setObjectName(f"nav{name}")
-            self.nav.addButton(button, index)
-            layout.addWidget(button)
+        for group, caption in ((NAV_PRIMARY, ""), (NAV_HISTORY, "Earlier pages and research")):
+            if caption:
+                layout.addSpacing(16)
+                layout.addWidget(_label(caption, "stage"))
+            for index in group:
+                button = QPushButton(PAGES[index])
+                button.setCheckable(True)
+                button.setObjectName(f"nav{PAGES[index]}")
+                self.nav.addButton(button, index)
+                layout.addWidget(button)
         self.nav.idClicked.connect(self.show_page)
         layout.addStretch(1)
         self.archive_button = QPushButton(OPEN_ARCHIVE)
@@ -361,6 +330,13 @@ class MainWindow(QMainWindow):
         layout.addWidget(_label(title, "pageTitle"))
         layout.addWidget(_label(subtitle, "subtitle"))
         return page, layout
+
+    def _build_analyze_page(self) -> QWidget:
+        page, layout = self._page("Analyze", ANALYZE_SUBTITLE)
+        self.analyze = AnalyzePanel(**self._analyze_options)
+        layout.addWidget(self.analyze)
+        layout.addStretch(1)
+        return page
 
     def _build_workspace_page(self) -> QWidget:
         page, layout = self._page("Workspace", "Your own FE results and experimental data. No laboratory archive "
@@ -492,7 +468,6 @@ class MainWindow(QMainWindow):
         menu = self.menuBar().addMenu("&File")
         for text, shortcut, slot in (("Choose FE file...", "Ctrl+1", lambda: self.choose_file(FE)),
                                      ("Choose experimental file...", "Ctrl+2", lambda: self.choose_file(EXPERIMENTAL)),
-                                     (KNOWN_SOURCES, "Ctrl+3", self.open_known_sources),
                                      ("Inspect FE file", "Ctrl+Shift+1", lambda: self.inspect_file(FE)),
                                      ("Inspect experimental file", "Ctrl+Shift+2",
                                       lambda: self.inspect_file(EXPERIMENTAL))):
@@ -509,6 +484,10 @@ class MainWindow(QMainWindow):
         close.setShortcut(QKeySequence.StandardKey.Quit)
         close.triggered.connect(self.close)
         menu.addAction(close)
+        known = QAction(KNOWN_SOURCES, self)
+        known.setShortcut(QKeySequence("Ctrl+3"))
+        known.triggered.connect(self.open_known_sources)
+        self.menuBar().addMenu("&Research").addAction(known)
         about = QAction("About", self)
         about.triggered.connect(self._about)
         self.menuBar().addMenu("&Help").addAction(about)
@@ -548,6 +527,8 @@ class MainWindow(QMainWindow):
         self.messages[kind] = message
         if self.workspace is not before and not message:  # a new or replaced file: the old preview is gone
             self.slots[kind].reset()
+            if kind == FE:
+                self._reset_source_check()
         self.refresh()
         if message:
             self.statusBar().showMessage("File not accepted.", 8000)
@@ -557,7 +538,65 @@ class MainWindow(QMainWindow):
         self.workspace = self.workspace.clear(kind)
         self.messages[kind] = ""
         self.slots[kind].reset()
+        if kind == FE:
+            self._reset_source_check()
         self.refresh()
+
+    def _reset_source_check(self) -> None:
+        """Another FE file: a running source check is cancelled and its outcome discarded; its text goes."""
+        if self._source_cancel is not None:
+            self._source_cancel.set()
+        self._source_cancel, self.source_check_status = None, ""
+        self._source_token += 1
+        self.cards[FE].source_status.setText("")
+        self.cards[FE].source_button.setEnabled(True)
+
+    def check_odb_source(self) -> bool:
+        """RC6: hash the source ODB of the chosen package again (background thread); never starts Abaqus."""
+        choice = self.workspace.choice(FE)
+        if not has_odb_source(choice.path) or self._source_cancel is not None:
+            return False
+        self._source_token += 1
+        self._source_cancel = threading.Event()
+        token, cancel, folder = self._source_token, self._source_cancel, choice.path.parent
+        card = self.cards[FE]
+        card.source_button.setEnabled(False)
+        card.source_status.setObjectName("hint")
+        card.source_status.setText("Identifying the ODB content...")
+        _restyle(card.source_status)
+        card.source_status.setVisible(True)
+
+        def work() -> None:
+            from services import odb_import_service as svc
+
+            try:
+                found = svc.verify_source(folder, cancel_event=cancel)
+                status, text = found.status, found.text
+            except svc.OdbImportCancelled:
+                status, text = "CANCELLED", ""
+            except (svc.OdbImportRefused, OSError) as error:
+                status, text = "NOT_CHECKED", f"The ODB could not be checked: {error}"
+            try:
+                self._bridge.source_checked.emit(token, status, text)
+            except RuntimeError:  # the window is already gone
+                pass
+
+        worker = threading.Thread(target=work, name="new-gui-odb-source", daemon=True)
+        self._threads = [thread for thread in self._threads if thread.is_alive()] + [worker]
+        worker.start()
+        return True
+
+    def _source_checked(self, token: int, status: str, text: str) -> None:
+        if token != self._source_token:
+            self.discarded += 1
+            return
+        self._source_cancel, self.source_check_status = None, status
+        card = self.cards[FE]
+        card.source_button.setEnabled(True)
+        card.source_status.setObjectName("hint" if status == "SOURCE_UNCHANGED" else "error")
+        card.source_status.setText(text)
+        _restyle(card.source_status)
+        card.source_status.setVisible(bool(text))
 
     def inspect_file(self, kind: str) -> bool:
         """Read the chosen file of ``kind`` in a background thread; returns False when nothing is started."""
@@ -595,9 +634,10 @@ class MainWindow(QMainWindow):
 
     def busy(self) -> bool:
         """A read, a shape drawing, the frequency diagnostic or the registration check is still running."""
-        return (self.reading() or any(panel.busy() for panel in self.shape_panels.values())
+        return (self.reading() or (self.odb_dialog is not None and self.odb_dialog.busy())
+                or any(panel.busy() for panel in self.shape_panels.values())
                 or self.diagnostic.busy() or self.registration.busy() or self.comparison.busy()
-                or self.plate.busy() or self.workbench.busy() or self.review.busy()
+                or self.analyze.busy() or self.plate.busy() or self.workbench.busy() or self.review.busy()
                 or self.fe_response.busy())
 
     def wait_for_reads(self, timeout: float = 120.0) -> bool:
@@ -610,6 +650,11 @@ class MainWindow(QMainWindow):
         return not self.busy()
 
     def closeEvent(self, event) -> None:
+        if self.odb_dialog is not None:  # RC6: a running extraction is cancelled (its owned process stopped)
+            self.odb_dialog.cancel_extraction()
+            self.odb_dialog.slot.reset()
+        self.analyze.shutdown()  # UNIVERSAL-UI-1: the running step, its owned Abaqus process and its drawings
+        self._reset_source_check()
         for slot in self.slots.values():  # running reads are cancelled and their outcomes discarded
             slot.reset()
         for panel in self.shape_panels.values():  # and so are running drawings
@@ -683,17 +728,46 @@ class MainWindow(QMainWindow):
             self.choose_file(EXPERIMENTAL, str(self.known_dialog.chosen_path))
             self.show_page(0)
 
+    def open_odb_import(self):
+        """RC6: the extraction dialog for the chosen .odb. Nothing runs until the user confirms there; a finished
+        extraction's manifest.json replaces the .odb as the FE file and is read with Inspect file."""
+        from new_gui.odb_import_dialog import OdbImportDialog
+
+        choice = self.workspace.choice(FE)
+        if not choice.chosen or choice.path.suffix.lower() != ".odb":
+            return None
+        if self.odb_dialog is not None and self.odb_dialog.isVisible():
+            self.odb_dialog.raise_()
+            self.odb_dialog.activateWindow()
+            return self.odb_dialog
+        options = dict(self._odb_import_options)
+        folder = options.pop("results_folder", None) or (self._odb_results_folder if self._odb_results_folder else None)
+        self.odb_dialog = OdbImportDialog(choice.path, self, results_folder=folder, **options)
+        self.odb_dialog.accepted.connect(self._odb_package_extracted)
+        self.odb_dialog.finished.connect(self._odb_folder_kept)
+        self.odb_dialog.open()
+        return self.odb_dialog
+
+    _odb_results_folder: Optional[str] = None  # the results folder the user chose last, offered again
+
+    def _odb_folder_kept(self, _result=0) -> None:
+        if self.odb_dialog is not None and self.odb_dialog.folder.text().strip():
+            self._odb_results_folder = self.odb_dialog.folder.text().strip()
+
+    def _odb_package_extracted(self) -> None:
+        """The extracted package becomes the FE file (the existing route) and is read at once."""
+        if self.odb_dialog is None or self.odb_dialog.manifest_path is None:
+            return
+        manifest = self.odb_dialog.manifest_path
+        if self.choose_file(FE, str(manifest)) == "":
+            self.show_page(0)
+            self.inspect_file(FE)
+
     def _about(self) -> None:
-        QMessageBox.about(self, APP_NAME, f"{APP_NAME}\n{STAGE}\n\nChoose your FE results and experimental data, read "
-                                          "them with Inspect file and view single mode shapes. On the Analysis page, "
-                                          "Run frequency diagnostic compares the frequencies of one experimental "
-                                          "modal set with the FE frequencies, only when you click it. The nearest "
-                                          "FE frequencies are not established mode pairs. Check reference "
-                                          "registration only checks whether an accepted archived physical "
-                                          "registration applies to the read data. Only when it is verified, Run "
-                                          "verified modal comparison runs the scientific comparator with it (MAC "
-                                          "and mode pairs). The Materials page shows existing records only. No "
-                                          "Auto-ID is run.")
+        QMessageBox.about(self, APP_NAME, f"{APP_NAME}\n{STAGE}\n\nChoose an Abaqus .odb and an experimental .unv or "
+                                          ".uff, then click Analyze. Mode pairs and MAC appear only with a verified "
+                                          "physical registration; otherwise the result is a frequency-only "
+                                          "diagnostic. No FE analysis is solved and no Auto-ID is run.")
 
     # ---------------------------------------------------------------------------------------------- display
 

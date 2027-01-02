@@ -11,6 +11,8 @@ UNIT_TO_METRES = {
     "m": 1.0,
     "cm": 1.0e-2,
     "µm": 1.0e-6,
+    "in": 0.0254,
+    "ft": 0.3048,
 }
 
 CALIBRATED_PHYSICAL = "calibrated_physical"

@@ -155,6 +155,8 @@ UNIT_TO_METRES = {
     "m": 1.0,
     "cm": 1.0e-2,
     "\u00b5m": 1.0e-6,
+    "in": 0.0254,
+    "ft": 0.3048,
 }
 
 
@@ -315,7 +317,30 @@ def coordinate_scale_from_units(
 
 
 def experimental_unit_from_metadata(metadata: Mapping[str, object]) -> tuple[str, str]:
-    description = str(metadata.get("units_description") or "").lower()
+    """(unit, where it comes from). Dataset 164 gives the factor by which a value of the file is DIVIDED to reach metres:
+    1000 in a file in millimetres. A description that names another unit than the factor is reported, not resolved."""
+    named = _unit_named_in(str(metadata.get("units_description") or "").lower())
+    try:
+        factor = float(metadata.get("length_scale"))
+    except (TypeError, ValueError):
+        factor = 0.0
+    by_factor = None
+    if factor > 0.0:
+        for unit, metres in UNIT_TO_METRES.items():
+            if abs(factor * metres - 1.0) <= 1.0e-4:
+                by_factor = unit
+                break
+    if by_factor is not None:
+        if named is not None and named != by_factor:
+            return by_factor, f"by the unit factor of the UNV file; its description names {named}: verify"
+        return by_factor, "detected from UNV metadata"
+    if named is not None:
+        return named, "detected from UNV metadata" if factor <= 0.0 else (
+            f"by the description of the UNV file; its unit factor {factor:g} is another one: verify")
+    return "m", "inferred; verify for this test setup"
+
+
+def _unit_named_in(description: str) -> str | None:
     descriptions = (
         ("millimet", "mm"),
         ("millimeter", "mm"),
@@ -324,20 +349,15 @@ def experimental_unit_from_metadata(metadata: Mapping[str, object]) -> tuple[str
         ("centimeter", "cm"),
         ("metre", "m"),
         ("meter", "m"),
+        ("inch", "in"),
+        ("foot", "ft"),
+        ("feet", "ft"),
     )
     for token, unit in descriptions:
         if token in description:
-            return unit, "detected from UNV metadata"
-
-    length_scale = metadata.get("length_scale")
-    try:
-        numeric = float(length_scale)
-    except (TypeError, ValueError):
-        numeric = 0.0
-    for unit, scale in UNIT_TO_METRES.items():
-        if abs(numeric - scale) <= max(1.0e-12, abs(scale) * 1.0e-9):
-            return unit, "inferred from UNV length scale"
-    return "m", "inferred; verify for this test setup"
+            return unit
+    first = description.replace("(", " ").split()
+    return first[0] if first and first[0] in ("mm", "cm", "in", "ft", "m") else None
 
 
 @dataclass(frozen=True)

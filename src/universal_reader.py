@@ -77,6 +77,8 @@ def _dataset_type(dataset: Dict[str, Any]) -> Optional[int]:
 def _read_geometry(datasets: Iterable[Dict[str, Any]]) -> Tuple[Dict[int, np.ndarray], Dict[str, Any]]:
     geometry: Dict[int, np.ndarray] = {}
     metadata: Dict[str, Any] = {}
+    repeated: set = set()
+    contradicting: Dict[int, list] = {}
 
     for dataset in datasets:
         dataset_type = _dataset_type(dataset)
@@ -101,21 +103,49 @@ def _read_geometry(datasets: Iterable[Dict[str, Any]]) -> Tuple[Dict[int, np.nda
         z = _as_array(dataset.get("z"), len(node_numbers), float)
 
         for node, coordinate in zip(node_numbers, np.column_stack((x, y, z))):
-            geometry[int(node)] = np.asarray(coordinate, dtype=float)
+            node, coordinate = int(node), np.asarray(coordinate, dtype=float)
+            earlier = geometry.get(node)
+            if earlier is not None:
+                repeated.add(node)
+                if not np.allclose(earlier, coordinate, rtol=1e-9, atol=0.0):  # two positions for one node: neither is taken
+                    contradicting.setdefault(node, [earlier.tolist()]).append(coordinate.tolist())
+                continue
+            geometry[node] = coordinate
 
+    for node in contradicting:
+        geometry[node] = np.full(3, np.nan)
+    if repeated:
+        metadata["repeated_node_ids"] = sorted(repeated)
+    if contradicting:
+        metadata["contradicting_node_coordinates"] = {str(node): places for node, places in sorted(contradicting.items())}
     return geometry, metadata
 
 
 def _coordinates_for_nodes(node_numbers: np.ndarray, geometry: Dict[int, np.ndarray]) -> np.ndarray:
-    missing = [int(node) for node in node_numbers if int(node) not in geometry]
-    if missing:
-        sample = ", ".join(str(value) for value in missing[:8])
-        raise ValueError(
-            "The UNV/UFF file contains vectors but no coordinates for "
-            f"{len(missing)} nodes (for example: {sample}). "
-            "Export geometry together with the measurement data from Simcenter Testlab."
-        )
-    return np.vstack([geometry[int(node)] for node in node_numbers])
+    """(nodes, 3). A node without a (single) position in the file gets NaN: its record keeps its frequency and its
+    vector, and everything that needs positions refuses it (``MISSING_COORDINATES``)."""
+    nowhere = np.full(3, np.nan)
+    return np.vstack([geometry.get(int(node), nowhere) for node in node_numbers])
+
+
+MISSING_COORDINATES = (
+    "The UNV/UFF file gives no single position for {count} of {total} measured nodes (for example: {sample}). The frequencies "
+    "can be used; a comparison of shapes (MAC) and a registration cannot. Export the geometry together with the measurement "
+    "data from Simcenter Testlab."
+)
+
+
+def missing_coordinates_note(modes: Sequence[ModeShape]) -> str:
+    """The reason why the shapes of these modes have no place on a structure, or ""."""
+    lost: Dict[Any, None] = {}
+    total: Dict[Any, None] = {}
+    for mode in modes:
+        bad = ~np.all(np.isfinite(np.asarray(mode.coordinates, dtype=float)), axis=1)
+        total.update(dict.fromkeys(mode.node_ids))
+        lost.update(dict.fromkeys(np.asarray(mode.node_ids, dtype=object)[bad]))
+    if not lost:
+        return ""
+    return MISSING_COORDINATES.format(count=len(lost), total=len(total), sample=", ".join(str(v) for v in list(lost)[:8]))
 
 
 def _text(value: Any) -> str:
@@ -1111,6 +1141,14 @@ def load_universal_modal_file(
 
     modes.sort(key=lambda mode: mode.number)
     metadata["mode_count"] = len(modes)
+    note = missing_coordinates_note(modes)
+    if note:
+        metadata["missing_coordinates"] = note
+        errors.append(note)
+    if metadata.get("contradicting_node_coordinates"):
+        errors.append("The file gives two different positions for node(s) "
+                      + ", ".join(list(metadata["contradicting_node_coordinates"])[:8])
+                      + ". Neither was taken: their positions count as missing.")
     metadata["import_warnings"] = errors
 
     return ModalDataset(
