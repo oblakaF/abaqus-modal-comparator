@@ -120,6 +120,12 @@ class PlateModalSet:
     geometry: Optional["EmbeddedGeometry"] = None  # GUI-PREVIEW-R2: the measurement points of the file, in its own frame
     geometry_problem: str = ""  # what is missing, when the file gives none that can be used
 
+    @property
+    def ambiguous(self) -> dict:
+        """{record: reason} of the records the importer could not classify as modes for certain. They stay in the set; no one of
+        them enters a FIT unless the user puts it there."""
+        return {int(record): str(reason) for record, kind, _identity, reason in self.source.get("records_read", ()) if kind == AMBIGUOUS_RECORD}
+
     registration = {}  # no physical registration exists in this route
     pairs = ()
     labels = ()
@@ -175,6 +181,24 @@ def plate_shapes(modes: Sequence) -> PlateShapes:
     return PlateShapes(points, components, values, rre._digest(numbers, points, components, values))
 
 
+PHYSICAL_RECORD, AMBIGUOUS_RECORD = "physical", "ambiguous"  # the importer's own classes of a record that is kept
+
+
+def _records_read(modes: Sequence) -> list:
+    """[[record, class, source identity, reason]] as the importer classified them; [] when it did not. An unconfirmed FRF peak is
+    no mode and refuses the set."""
+    rows = []
+    for mode in modes:
+        facts = getattr(mode, "metadata", None) or {}
+        if "frf" in f"{facts.get('source', '')} {facts.get('mode_source', '')}".lower() or facts.get("provisional"):
+            raise rre.EstimationRefused(rre.INVALID_INPUT, f"Record {mode.number} is an unconfirmed FRF peak, not a curve-fitted mode. "
+                                                           "Peaks are never used in an estimation.")
+        if facts.get("record_classification"):
+            rows.append([int(mode.number), str(facts["record_classification"]), str(facts.get("dataset_55_record_id", "")),
+                         str(facts.get("record_classification_reason", ""))])
+    return rows
+
+
 def repeated_records(pset: PlateModalSet) -> list:
     """[(record, the earlier record it may repeat, MAC)]: records close in frequency, by the comparator's own close-mode rule,
     whose measured shapes are one shape at the tracking level. They may be one mode picked twice; nothing is removed."""
@@ -225,6 +249,10 @@ def modal_set(*, experimental_file: str, experimental_path: str = "", experiment
               "modal_set_title": str(modal_set_title), "other_fitted_sets": [str(title) for title in other_fitted_sets]}
     if len(fitted_sets) > 1:  # several processings of one test: which one was taken is part of the source
         source.update(fitted_sets=[str(title) for title in fitted_sets], fitted_set_index=int(fitted_set_index))
+    identity = rre._digest(source, rows)  # the numbers and the file; how a record was classified is kept beside it
+    read = _records_read(modes or ())
+    if read:
+        source["records_read"] = read
     shapes, problem = None, ""
     if modes is not None:
         try:
@@ -239,7 +267,7 @@ def modal_set(*, experimental_file: str, experimental_path: str = "", experiment
         geometry, missing = embedded_geometry(modes or (), metadata)
     except (AttributeError, TypeError, ValueError, IndexError) as error:
         geometry, missing = None, f"The measurement points of the file could not be read ({type(error).__name__}: {error})."
-    return PlateModalSet(source, rows, rre._digest(source, rows), shapes, problem, geometry, missing)
+    return PlateModalSet(source, rows, identity, shapes, problem, geometry, missing)
 
 
 def plate_problems(plate: rre.Plate) -> list:
@@ -1333,6 +1361,7 @@ def complete(block: dict, result: rft.TuningResult) -> dict:
         raise rft.TuningRefused("The standalone-plate part does not list the minima of its own result.")
     for number, (row, minimum) in enumerate(zip(minima, result.minima), start=1):
         row.update(_minimum_moduli(result, minimum))  # the result's own values; only the HOLDOUT RMS is a saved fact
+        row.update({key: minimum[key] for key in ("orientation", "nu12_material") if key in minimum})
         row.update(minimum=number, cost=float(minimum["cost"]), nu12=rft.minimum_nu(minimum, plate.nu12),
                    fit_rms_ln=_fit_rms(minimum["cost"], quality.get("fit_count", 0)))
     block["presentation"] = (tracked_presentation(result.status, quality, block, len(minima)) if is_tracked(block) else
@@ -1692,6 +1721,15 @@ def mode_sensitivity(solution, values: Mapping[str, float], thickness_mm: float)
     return out
 
 
+def material_sensitivity(slopes: Mapping[str, np.ndarray], values: Mapping[str, float]) -> dict:
+    """``mode_sensitivity`` of a solution with the material turned by 90 degrees, along the parameters the material itself has. In plate
+    axes nu12 along x is held when E1 or E2 changes; the material holds ITS nu12 (the one of the direction along y), and
+    nu_xy = nu12 E1 / E2 then moves with both moduli. Parameters: E1 and E2 along x and y, G12, and the material's own nu12."""
+    nu, ratio = float(values["nu12"]), float(values["E1"]) / float(values["E2"])
+    return {"E1": slopes["E1"] + nu * slopes["nu12"], "E2": slopes["E2"] - nu * slopes["nu12"], "G12": slopes["G12"],
+            "nu12": slopes["nu12"] * ratio}
+
+
 def solution_ranks(pset: PlateModalSet, plate: rre.Plate, request: rft.TuningRequest, minima: Sequence[Mapping],
                    review: Optional[Mapping] = None, tracking: Optional[tuple] = None) -> list:
     """[{record: the model rank it is compared with}] for every solution of an E1 / E2 / G12 result: the fixed ranks, or in a
@@ -1702,10 +1740,11 @@ def solution_ranks(pset: PlateModalSet, plate: rre.Plate, request: rft.TuningReq
         return [dict(fixed) for _minimum in minima]
     request, rset, frame, _inputs = tracked_request(pset, tracking[0], tracking[1], plate, request, review)
     found = []
-    for minimum in minima:
+    for minimum in minima:  # a branch that was not followed there has no rank: it is never given the one it once had
         report, _table = _branches_at(rset, frame, request.tracked_spectrum, (minimum["E1"], minimum["E2"], minimum["G12"]),
                                       request.observations, rft.minimum_nu(minimum, plate.nu12))
-        found.append({row["record"]: int(row["fitted_rank"]) for row in report["rows"]})
+        found.append({row["record"]: int(row["fitted_rank"]) for row in report["rows"]
+                      if row["status"] == rre.TRACKED and row["fitted_rank"] is not None})
     return found
 
 
@@ -1734,6 +1773,7 @@ def compare_solutions(pset: PlateModalSet, plate: rre.Plate, form: str, solution
         solved = rre._solve(rre.plate_inputs(at), degree, count, at.reference)
         hz = np.asarray(solved.frequencies_hz, dtype=float)
         slopes = mode_sensitivity(solved, values, float(plate.thickness_mm))
+        along = material_sensitivity(slopes, values) if solution.get("turned") and form == "E1_E2_G12" else None
         solves += 1
         if progress is not None:
             progress(solves)
@@ -1744,12 +1784,19 @@ def compare_solutions(pset: PlateModalSet, plate: rre.Plate, form: str, solution
                          "model_hz": None if rank is None else float(hz[rank - 1]),
                          "sensitivity": None if rank is None else {
                              name: None if math.isnan(slope[rank - 1]) else float(slope[rank - 1]) for name, slope in slopes.items()}})
+            if along is not None and rank is not None:
+                rows[-1]["material_sensitivity"] = {name: None if math.isnan(slope[rank - 1]) else float(slope[rank - 1])
+                                                    for name, slope in along.items()}
         E1, E2, G12, nu = constants_of(values)
         stiffness = rft.bending_stiffness(E1, E2, nu, G12, float(plate.thickness_mm))
         item = {"number": int(solution["number"]), "values": values,
                 "stiffness": {name: float(getattr(stiffness, name)) for name in ("D11", "D22", "D12", "D66")}, "rows": rows,
                 "spectrum_hz": [float(v) for v in hz], "shapes": None, "ritz": None}
+        if along is not None:
+            item["turned"] = True
         if facts is not None:
+            if cancel is not None and cancel.is_set():
+                return None
             review = shape_review(pset, mapping, statement, _solution_plate(plate, values), degree)
             item["shapes"] = fitted_review(review_document(review))
             item["ritz"] = [[round(float(v), 4) for v in _unit(shape)] for shape in review["display"]["ritz"]]
@@ -1817,8 +1864,10 @@ def comparison_from_document(document, solutions: Sequence[Mapping]) -> dict:
                 row["record"], row["role"], float(row["exp_hz"]), row["rank"]
                 if row["rank"] is not None and not float(row["model_hz"]) > 0.0:
                     raise ValueError("a model frequency is not positive")
-                if row["sensitivity"] is not None and set(row["sensitivity"]) != set(names):
-                    raise ValueError("a sensitivity is incomplete")
+                for key in ("sensitivity", "material_sensitivity"):
+                    if row.get(key) is not None and (set(row[key]) != set(names) or any(
+                            v is not None and not math.isfinite(float(v)) for v in row[key].values())):
+                        raise ValueError("a sensitivity is incomplete")
             if item["shapes"] is not None:
                 item["shapes"] = fitted_review(review_from_document(item["shapes"]))
                 ritz = np.asarray(item["ritz"], dtype=float)

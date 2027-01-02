@@ -99,20 +99,23 @@ class SwitchTests(_Two):
         self.assertEqual([(h["hypothesis"], h["cost"]) for h in recorded], [("A", a["cost"]), ("B", b["cost"])])
 
     def test_the_search_itself_switches_from_a_to_b(self):
-        """The defect: the lowest minimum of the refit at nu12 - 0.003 is B, and the old difference mixed A and B."""
+        """The defect: the lowest minimum of the refit at nu12 - 0.010 is B, and the old difference mixed A and B. (With the nu12
+        of a turned material, ABM-PLATE-H-01, B is the lower one from 0.030 down; at 0.037 the lowest is the turned twin of A.)"""
         values = {}
-        for nu in (0.037, 0.043):
+        for nu in (0.030, 0.043):
             result, _block = spe.run_estimation(self.pset, replace(PLATE, nu12=nu), self.request)
             values[nu] = result.fitted["E1"]
-        self.assertLess(values[0.037], 45000.0)
+        self.assertLess(values[0.030], 45000.0)
         self.assertGreater(values[0.043], 55000.0)
-        self.assertGreater(math.log(values[0.043] / values[0.037]) / 0.006, 50.0)
+        self.assertGreater(math.log(values[0.043] / values[0.030]) / 0.013, 30.0)  # the true derivative is -0.1
 
     def test_a_is_continued_although_b_became_the_lower_one(self):
         low, high = self.notes("A")[0.037], self.notes("A")[0.043]
-        self.assertEqual((low["status"], low["place_in_refit"]), (rru.ASSESSED, 2))
+        self.assertEqual((low["status"], low["place_in_refit"]), (rru.ASSESSED, None))  # the refit lists A only with the axes turned
         self.assertEqual((high["status"], high["place_in_refit"]), (rru.ASSESSED, 1))
-        self.assertGreater(low["cost"], self.notes("B")[0.037]["cost"])
+        changed, _block = spe.run_estimation(self.pset, replace(PLATE, nu12=0.037), self.request)
+        self.assertEqual(changed.minima[0]["orientation"], rft.TURNED)  # the other orientation became the lower one ...
+        self.assertGreater(low["cost"], 2.0 * changed.minima[0]["cost"])  # ... and its values are not taken for A
 
     def test_the_derivatives_of_each_minimum_agree_with_the_implicit_function_theorem(self):
         """At a minimum g(x, nu) = J^T r = 0, so dx / d nu = - (dg / dx)^-1 dg / d nu, by differences of g alone: no fit."""
@@ -120,6 +123,7 @@ class SwitchTests(_Two):
 
         def gradient(x, nu):
             problem = rft._Problem(rre.plate_inputs(replace(PLATE, nu12=nu)), ("E1", "E2", "G12"), rows, DEGREE, None, None)
+            problem = problem.turned() if minimum["orientation"] == rft.TURNED else problem
             return problem.jacobian(x).T @ problem.residual(x)
 
         for part, minimum in ((self.found, self.result.minima[0]), (self.other, self.result.minima[1])):
@@ -267,8 +271,8 @@ class RegisteredRouteTests(_Two):
     def test_lost_modal_branches_are_recorded_and_do_not_decide_the_minimum(self):
         report = rre.branch_report
 
-        def lost(tracker, fitted, observations):
-            found, solution, compared = report(tracker, fitted, observations)
+        def lost(tracker, fitted, observations, *nu):
+            found, solution, compared = report(tracker, fitted, observations, *nu)
             row = next(row for row in found["rows"] if row["role"] == rft.FIT)
             row["status"] = rre.LOST
             return dict(found, verdict=rre.BRANCH_NOT_IDENTIFIABLE), solution, compared

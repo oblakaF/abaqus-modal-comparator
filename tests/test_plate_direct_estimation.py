@@ -583,7 +583,10 @@ class PageTests(AbaqusForbiddenMixin, unittest.TestCase):
         self.assertIn("D11", cells[0][0])
         self.assertAlmostEqual(float(cells[0][1]), truth["D11"], places=3)
         self.assertAlmostEqual(float(cells[2][1]), truth["D66"], places=3)
-        self.assertTrue(all("FREQUENCY-ONLY" in row[2] for row in cells))
+        self.assertTrue(all("FREQUENCY-ONLY" in row[2] for row in cells[:3]))
+        self.assertIn("D12", cells[3][0])  # not independent: it follows from nu12 and is named so
+        self.assertIn("FIXED RELATION", cells[3][2])
+        self.assertEqual(len(cells), 4)
         constants = panel.table_cells("reg_constants")
         self.assertIn("Ex = Ey", constants[0][0])
         self.assertTrue(constants[0][1].startswith("70000 MPa"))

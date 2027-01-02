@@ -122,6 +122,13 @@ class Values(unittest.TestCase):
                 rm.parse_specimen({"thickness": line})
 
 
+def as_read(inputs) -> dict:
+    """The INP values as a result holds them: a uniform plate is written as it always was, without a thickness field."""
+    values = asdict(inputs)
+    assert values.pop("thickness_shape") is None
+    return values
+
+
 class Fit(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -150,14 +157,14 @@ class Fit(unittest.TestCase):
     def test_the_default_result_is_the_one_of_a_request_without_the_field(self):
         self.assertEqual(self.default.specimen, {})
         self.assertEqual(self.default.assumptions, rft.ASSUMPTIONS)
-        self.assertEqual(self.default.inputs, asdict(self.inputs))
+        self.assertEqual(self.default.inputs, as_read(self.inputs))
         self.assertIsNotNone(rft.export_document(self.default, self.inputs, {})["abaqus_elastic_candidate"])
         self.assertIs(rm.frequency_headers(self.default), rm.FREQUENCY_HEADERS)
         self.assertIn("ASSUMED (INP), FIXED", [q["category"] for q in self.default.quantities])
         self.assertNotIn("Specimen", " ".join(self.default.warnings))
 
     def test_inp_entered_and_derived_values_stay_apart(self):
-        self.assertEqual(self.result.inputs, asdict(self.inputs))  # the INP as read
+        self.assertEqual(self.result.inputs, as_read(self.inputs))  # the INP as read
         rows = {row[0]: row for row in rm.specimen_rows(self.result.specimen)}
         self.assertEqual(rows["Thickness"][1:5], ("0.875 mm", "0.93 mm", "0.93 mm", M))
         self.assertEqual(rows["Density"][2], "not entered")

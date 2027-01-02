@@ -213,8 +213,9 @@ class BendingAndReport(unittest.TestCase):
             self.assertEqual(result.bending["thickness_mm"], THICKNESS)  # the entered value, not the INP one
             for item, minimum in zip(result.bending["alternatives"], result.minima):
                 E1, E2 = (minimum["values"].get(n, minimum["values"].get("E")) for n in ("E1", "E2"))
-                factor = THICKNESS ** 3 / 12.0e3 / (1.0 - self.inputs.nu12 ** 2 * E2 / E1)
-                for name, value in (("D11", E1 * factor), ("D22", E2 * factor), ("D12", self.inputs.nu12 * E2 * factor),
+                nu = rft.minimum_nu(minimum, self.inputs.nu12)  # along x: of a turned material it is nu12 E1 / E2
+                factor = THICKNESS ** 3 / 12.0e3 / (1.0 - nu ** 2 * E2 / E1)
+                for name, value in (("D11", E1 * factor), ("D22", E2 * factor), ("D12", nu * E2 * factor),
                                     ("D66", minimum["values"]["G12"] * THICKNESS ** 3 / 12.0e3)):
                     self.assertAlmostEqual(item[name] / value, 1.0, places=12)
         self.assertEqual([row[0] for row in rm.bending_rows(self.mirror)], ["assignment A", "assignment B"])

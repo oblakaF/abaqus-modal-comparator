@@ -752,7 +752,9 @@ class AuditFit(unittest.TestCase):
         signed = [r["ln_after"] for r in result.rows if r["role"] == rft.FIT]
         self.assertTrue(min(signed) < 0 < max(signed))  # signed residuals per record are kept
         self.assertEqual(result.correspondence["declared"], shifted)
-        self.assertEqual(len(result.starts), 3)
+        usual = [start for start in result.starts if start["source"] != "survey minimum"]
+        self.assertEqual(len(usual), 3)  # the three usual starts; the survey of ABM-PLATE-H-01 adds its own
+        self.assertEqual(len(result.minima) + len(result.initialization["domain"]["worse_minima_not_listed"]), 2)  # both end points are kept
         self.assertTrue(result.minima and result.singular_values and result.practical_rank == 2)
         document = rft.export_document(result, self.inputs, {"inp": "plate.inp"})
         self.assertIsNone(document["abaqus_elastic_candidate"])  # no ready *Elastic block for a HIGH MISFIT
@@ -824,13 +826,20 @@ class AuditFit(unittest.TestCase):
         def second_start_elsewhere(*args, **kwargs):
             solution = real(*args, **kwargs)
             calls.append(1)
-            if len(calls) == 2:  # the second start of the main fit ends at another, worse minimum
+            if len(calls) == 2:  # the second start of the main fit ends at another minimum within the misfit level
                 solution.x = solution.x + math.log(1.25)
-                solution.cost = solution.cost + 1.0
+                solution.cost = solution.cost + added
             return solution
 
+        added = 0.5 * 7 * (0.5 * rft.MISFIT_RMS) ** 2  # seven FIT records at half the level
         with mock.patch.object(rft, "least_squares", side_effect=second_start_elsewhere):
             result = self.fit()
+        calls.clear()
+        added = 1.0  # far above the level: kept as an attempt and named, but no competing solution
+        with mock.patch.object(rft, "least_squares", side_effect=second_start_elsewhere):
+            poor = self.fit()
+        self.assertEqual((poor.status, len(poor.minima)), (rft.SUPPORTED, 1))
+        self.assertIn(1.0, [round(m["cost"], 9) for m in poor.initialization["domain"]["worse_minima_not_listed"]])
         self.assertEqual(result.status, rft.STARTS_DISAGREE)
         self.assertEqual(len(result.minima), 2)
         self.assertIsNone(result.candidate)

@@ -207,7 +207,8 @@ class RangesAndStatusTests(_Estimate):
         self.assertIn("not combined into one accuracy", text)
         self.assertIn("No range stated for: Width b (NOT_ASSESSED)", text)
         self.assertIn("E goes as h^-3 with the measured mass held, as h^-2 if the density were held instead", text)
-        self.assertEqual(len(self.uncertainty["not_quantified"]), 4)
+        self.assertEqual(len(self.uncertainty["not_quantified"]), 5)
+        self.assertTrue(any("air" in text.lower() for text in self.uncertainty["not_quantified"]))  # ABM-PLATE-H-01: stated, not corrected
         self.assertIn("suspension", self.uncertainty["not_quantified"][0])
         self.assertIn("none is inferred from the frequencies", self.uncertainty["not_quantified"][0])
         self.assertIn("Model form", self.uncertainty["not_quantified"][1])

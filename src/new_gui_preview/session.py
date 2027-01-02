@@ -417,7 +417,7 @@ class Session(QObject):
         text = {"registered_fit": "Searching for solutions", "nu_profile": "Searching over ν12 and G12 / E",
                 "isotropic": "Searching over ν", "uncertainty": "Assessing the inputs", "review": "Comparing mode shapes",
                 "stability": "Leaving out one record at a time",
-                "thickness_study": "Estimating with both thickness methods", "mode_count": "Estimating from fewer records", "comparison": "Comparing the solutions", "plate_read": "Reading the modal file"}.get(
+                "thickness_study": "Estimating with both thickness methods", "mode_count": "Estimating from fewer records", "comparison": "Comparing the solutions", "solution_check": "Checking this solution", "plate_read": "Reading the modal file"}.get(
                     self.engine._active or "", "")
         if not text:
             return ""

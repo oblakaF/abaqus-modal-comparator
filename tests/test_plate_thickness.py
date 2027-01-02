@@ -231,7 +231,7 @@ class Estimation(unittest.TestCase):
         rows = ts.summary(ts.method_rows(found))
         self.assertGreater(rows[rft.HOLDOUT]["u_rms"], 0.01)
         self.assertLess(rows[rft.HOLDOUT]["v_rms"], 1e-6)
-        self.assertEqual(rows[rft.HOLDOUT]["count"], 2)
+        self.assertEqual([rows[rft.HOLDOUT][k] for k in ("count_u", "count_v", "count_common")], [2, 2, 2])
         for item in found["direct"]:  # the same constants: a frequency change comes from the thickness only
             self.assertTrue(all(r["link"] == ts.FOLLOWED for r in item["rows"]))
         self.assertIn("No method is selected", ts.NO_WINNER)
@@ -512,6 +512,35 @@ class Window(unittest.TestCase):
         self.assertIsNone(self.engine.thickness_study)
         self.assertEqual(self.engine.result.fitted["E1"] < 50000.0, True)  # the uniform result, which does not depend on them
         self.assertIn("only the uniform result", self.engine.state.text())
+
+    def test_f1_the_checks_of_the_displayed_solution_are_kept_and_an_answer_for_other_entries_is_dropped(self):
+        self.compare()
+        self.wait()
+        results = self.window.pages["Results"]
+        results.method.buttons[ts.VARIABLE].click()
+        self.go()
+        self.assertTrue(self.engine.run_solution_check())
+        self.assertTrue(self.session.cancel())  # a check is cancelled; the result stays
+        self.wait()
+        self.assertEqual(self.engine.basis_checks, {})
+        self.assertIsNotNone(self.engine.thickness_study)
+        self.assertTrue(self.engine.run_solution_check())
+        self.wait()
+        self.assertEqual(list(self.engine.basis_checks), [1])
+        path = self.folder / "checked.json"
+        self.assertTrue(self.session.export(str(path)), self.session.message())
+        with mock.patch.object(prf, "solve_ritz", side_effect=AssertionError("solved")):
+            self.assertEqual(self.session.open_saved(str(path)), "")
+            self.go()
+        self.assertEqual(list(self.engine.thickness_study["convergence"][ts.VARIABLE]), [1])
+
+    def test_f1_a_result_of_other_entries_is_never_shown_as_theirs(self):
+        self.compare()
+        self.engine.search_bounds = {"E": ("40000", "60000")}  # changed while it runs: the fields themselves are locked
+        self.wait()
+        self.assertIsNone(self.engine.thickness_study)
+        self.assertIsNone(self.engine.result)
+        self.assertEqual(self.engine.state.text(), rm.STALE_TEXT)
 
 
 if __name__ == "__main__":

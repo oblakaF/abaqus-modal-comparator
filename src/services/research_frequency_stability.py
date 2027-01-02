@@ -149,6 +149,9 @@ def _refit(inputs, request, names, x_full, bounds, left_out, counter, cancel, ro
     # the refit's minimum with the full fit's axis assignment: the change it shows is the record's own influence; the
     # lowest-cost minimum may lie in the exchanged assignment, whose small asymmetry is reported separately
     same = min(minima, key=lambda m: (m["rotated"] != rotated, float(np.max(np.abs(m["x"] - x_full)))))
+    if same["rotated"] != rotated:  # never another material orientation in the place of this one
+        return {"record": left_out.record, "hz": left_out.hz, "rank": left_out.surrogate_rank, "done": False,
+                "reason": "this refit found no solution with the material orientation of the full fit"}
     x = same["x"]
     if same["rotated"]:
         problem = problem.turned()
@@ -174,7 +177,8 @@ def _refit(inputs, request, names, x_full, bounds, left_out, counter, cancel, ro
     return {
         "record": left_out.record, "hz": left_out.hz, "rank": left_out.surrogate_rank, "done": True,
         "ranks_kept": {o.record: o.surrogate_rank for o in fit_rows},
-        "values": values, "estimates": _axis_free(names, values),
+        "values": values, "nu12": problem.nu12(x), "orientation": rft.TURNED if same["rotated"] else rft.AS_STATED,
+        "estimates": _axis_free(names, values),
         "lowest_cost_in_other_assignment": switched,
         "lowest_cost_estimates": _axis_free(names, best["values"]),
         "cost": same["cost"], "lowest_cost": best["cost"],
@@ -188,7 +192,8 @@ def _refit(inputs, request, names, x_full, bounds, left_out, counter, cancel, ro
         "competing_minima": [{"estimates": _axis_free(names, m["values"]), "cost": m["cost"],
                               "cost_ratio_to_lowest": m["cost"] / best["cost"] if best["cost"] > 0 else None}
                              for m in competing],
-        "minima": [{"values": dict(m["values"]), "cost": m["cost"]} for m in minima],
+        "minima": [{"values": dict(m["values"]), "cost": m["cost"], "nu12": m["nu12"]} for m in minima],
+        "attempts_failed": [{"source": a["source"], "message": a["message"]} for a in fit["starts"] if not a["success"]],
     }
 
 

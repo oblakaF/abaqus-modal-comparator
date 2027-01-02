@@ -256,9 +256,12 @@ class Preview(unittest.TestCase):
         self.assertEqual((values["E1"][1], values["E2"][1], values["G12"][1]), ("60.00 GPa", "20.00 GPa", "4.000 GPa"))
         self.assertEqual(values["ν12"][1:3], ("0.3", "Fixed"))
         self.assertEqual(view.tone, "warn")  # competing solutions and an unverified assignment are never shown as settled
-        self.assertIn("Not unique", view.headline)
+        self.assertEqual(view.headline, "Unresolved: two assignments of the stiff direction fit")
         self.assertIn("Not a validated or accepted material property", self.results.limitation.text())
-        self.assertGreater(len(view.solutions), len(view.primary))  # the others stay within reach
+        self.assertEqual(len(view.solutions), 2)  # one for each material orientation; poor local minima are counted, not listed
+        self.assertEqual({m["orientation"] for m in self.session.engine.block["minima"]}, {rft.AS_STATED, rft.TURNED})
+        facts = dict(row[:2] for table in view.sections[-1].tables for row in table.rows if len(row) == 2)
+        self.assertGreater(int(facts["Further local solutions, worse than all listed"]), 0)
         self.assertEqual(self.results.metrics["Estimate"].text(), "0.00%")
         self.results.chart_kind.buttons["errors"].click()
         self.assertEqual(self.results.chart.kind, "errors")

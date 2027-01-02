@@ -548,7 +548,7 @@ class ResultsPage(Page):
         e = self.session.engine
         return (self.session.workflow, e.result, e.block, e.stability, e.uncertainty, e.saved_path, e.nu_block, e.nu_saved_path,
                 e.iso_block, e.iso_saved_path, e.review, e.comparison(), str(self.session.input_ranges()),
-                str(self.session.points_ready()), str(self.session.busy()), e.thickness_study, e.shown_method, e.mode_counts)
+                str(self.session.points_ready()), str(self.session.busy()), e.thickness_study, e.shown_method, e.mode_counts, e.basis_checks)
 
     def refresh(self) -> None:
         key = self.key()
@@ -593,6 +593,7 @@ class ResultsPage(Page):
             self.record = self.shapes.record.currentData()
         if self.view.method:
             self.pair[self.view.method] = number
+        self.session.engine.show_solution(number)  # the further checks belong to the displayed solution
         self._show(self._view())
         QTimer.singleShot(0, lambda: self.verticalScrollBar().setValue(place))
         if self.switch is not None and str(number) in self.switch.buttons:
@@ -608,7 +609,7 @@ class ResultsPage(Page):
             self.body.deleteLater()
             self.body = None
         self.splits, self.folds, self.checks, self.shapes, self.switch = [], {}, None, None, None
-        self.count_button = None
+        self.count_button = self.basis_button = None
         if view is None:
             return
         self.body, box = column(14)
@@ -782,6 +783,8 @@ class ResultsPage(Page):
             fold.inner.addWidget(Picture(section.picture, 300, f"previewPicture_{section.key}"))
         if section.key == "counts" and not self.view.saved:
             fold.inner.addWidget(self._count_button(), 0, Qt.AlignmentFlag.AlignLeft)
+        if section.key == "basis" and not self.view.saved:
+            fold.inner.addWidget(self._basis_button(), 0, Qt.AlignmentFlag.AlignLeft)
         if section.shape_records:
             self._fill_shapes(fold, section)
         holder = fold
@@ -805,10 +808,24 @@ class ResultsPage(Page):
     def _count_button(self) -> QPushButton:
         button = QPushButton("Estimate again from fewer records")
         button.setObjectName("previewModeCount")
-        button.clicked.connect(lambda: self.session.engine.run_mode_count())
+        button.clicked.connect(lambda: self.session.engine.run_mode_count(self.view.current.number))
         button.setEnabled(self.session.engine.mode_count_button.isEnabled())
         self.count_button = button
         return button
+
+    def _basis_button(self) -> QPushButton:
+        button = QPushButton("Check this solution")
+        button.setObjectName("previewSolutionCheck")
+        button.clicked.connect(lambda: self.session.engine.run_solution_check(self.view.current.number))
+        self.basis_button = button
+        self._refresh_basis()
+        return button
+
+    def _refresh_basis(self) -> None:
+        if getattr(self, "basis_button", None) is not None and self.view is not None:
+            why = self.session.engine.check_problem(self.view.current.number)
+            self.basis_button.setEnabled(not why)
+            self.basis_button.setToolTip(why)
 
     def _fill_shapes(self, fold: Fold, section) -> None:
         """Experiment, U and V of one record in one colour scale."""
@@ -869,6 +886,7 @@ class ResultsPage(Page):
     def _refresh_checks(self) -> None:
         if getattr(self, "count_button", None) is not None:
             self.count_button.setEnabled(self.session.engine.mode_count_button.isEnabled())
+        self._refresh_basis()
         if getattr(self, "checks", None) is None:
             return
         inputs, stability, why = self.checks

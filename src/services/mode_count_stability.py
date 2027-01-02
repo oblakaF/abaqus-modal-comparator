@@ -10,6 +10,7 @@ from dataclasses import replace
 import math
 from typing import Optional
 
+from services import orthotropic_nu_profile as onp
 from services import registered_ritz_estimation as rre
 from services import research_frequency_tuning as rft
 from services import standalone_isotropic_plate as sip
@@ -33,16 +34,76 @@ def subsets(observations) -> list:
 
 
 def _distance(a: dict, b: dict) -> float:
-    return math.sqrt(sum((math.log(a[k] / b[k]) if a[k] > 0.0 < b[k] else a[k] - b[k]) ** 2 for k in a))
+    """Moduli by their logarithm, a Poisson ratio by its own difference (it can be zero or negative)."""
+    return math.sqrt(sum((a[k] - b[k] if k.startswith("nu") else math.log(a[k] / b[k])) ** 2 for k in a))
 
 
 def _blank(count: int, reason: str) -> dict:
     return {"fit_records": count, "status": NOT_ASSESSED, "reason": reason, "candidate": None, "best": None, "rank": None,
-            "condition": None, "at_bound": [], "solutions": 0}
+            "condition": None, "at_bound": [], "solutions": 0, "attempts": []}
 
 
 def _rms(hz, rows) -> Optional[float]:
     return math.sqrt(sum(math.log(hz[o.surrogate_rank - 1] / o.hz) ** 2 for o in rows) / len(rows)) if rows else None
+
+
+def _attempts(result) -> list:
+    """Every attempt of this row's search, the unsuccessful ones with their reason."""
+    return [{"source": str(a.get("source", "")), "orientation": rft.TURNED if a.get("rotated") else rft.AS_STATED, "start": dict(a["start"]),
+             "values": dict(a["values"]), "nu12": a.get("nu12"), "cost": a["cost"] if math.isfinite(a["cost"]) else None,
+             "success": bool(a["success"]), "message": str(a["message"])} for a in result.starts]
+
+
+def run_nu(request: onp.ProfileRequest, candidate: dict, cancel=None, progress=None) -> Optional[dict]:
+    """The form that estimates E, G12 and nu12. The branches are followed over the grid of (nu12, G12 / E) once; every set of records
+    is then estimated on that one field by the form's own rules. ``candidate``: {"E", "G12", "nu"}; None when cancelled."""
+    onp.check_request(request)
+    names = ("E", "G12", "nu12")
+    target = {"E": float(candidate["E"]), "G12": float(candidate["G12"]), "nu12": float(candidate["nu"])}
+    included = [o for o in request.observations if o.role != rft.EXCLUDED]
+    top, thickness = max(o.surrogate_rank for o in included), request.plate.thickness_mm
+    nu_grid, ln_grid = onp.grids(request)
+    fit_ranks = [o.surrogate_rank for o in included if o.role == rft.FIT]
+    rows = []
+    try:
+        fields = []
+        for order in onp.PATHS if request.tracking_check else onp.PATHS[:1]:
+            fields.append(onp.Field(request.plate, request.reference_nu, request.reference_ratio, top, request.degree, fit_ranks, nu_grid,
+                                    ln_grid, cancel, progress, order))
+            fields[-1].solves += fields[0].solves if len(fields) > 1 else 0
+            fields[-1].build()
+        field = fields[0]
+        for count, observations in subsets(request.observations):
+            if count < onp.MINIMUM_FIT:
+                rows.append(_blank(count, f"{count} frequencies cannot determine {len(names)} parameters with one to spare."))
+                continue
+            field.fit_branches = onp.np.array(sorted({o.surrogate_rank - 1 for o in observations if o.role == rft.FIT}), dtype=int)
+            if len(fields) > 1:
+                field.compare(fields[1])
+            minima, rejected = onp.local_minima(field, observations, thickness, onp.cost_grid(field, observations, thickness))
+            if not minima:
+                rows.append(_blank(count, "No admissible solution: a fitted branch is lost" + (" at every local minimum." if rejected else ".")))
+                continue
+
+            def described(m) -> dict:
+                return {"values": {"E": float(m["E"]), "G12": float(m["G12"]), "nu12": float(m["nu"])}, "fit_rms_ln": m["fit_rms_ln"],
+                        "holdout_rms_ln": m.get("holdout_rms_ln")}
+
+            nearest = min(minima, key=lambda m: _distance(described(m)["values"], target))
+            facts = onp.identifiability(onp.jacobian(field.solution_at(nearest["state"]), nearest["state"], nearest, observations))
+            rank = facts["practical_rank"] or 0
+            row = {**_blank(count, ""), "rank": rank, "condition": facts["condition_number"], "at_bound": list(nearest["boundary"]),
+                   "solutions": len(minima), "best": described(minima[0]), "candidate": described(nearest),
+                   "candidate_is_best": nearest is minima[0]}
+            if rank < len(names):
+                row["reason"] = f"Practical rank {rank} of {len(names)}: the parameters cannot be separated."
+            else:
+                row["status"] = ASSESSED
+            rows.append(row)
+    except onp._Cancelled:
+        return None
+    return {"schema": SCHEMA, "note": NOTE, "parameters": list(names), "holdout_records": [o.record for o in included if o.role == rft.HOLDOUT],
+            "rows": rows, "solves": max(f.solves for f in fields)}
 
 
 def run_fixed(plate: rre.Plate, request: rft.TuningRequest, candidate: dict, ranges, cancel=None, progress=None) -> Optional[dict]:
@@ -66,10 +127,9 @@ def run_fixed(plate: rre.Plate, request: rft.TuningRequest, candidate: dict, ran
             return None
         solves += result.evaluations
         if not result.minima:
-            rows.append(_blank(count, "No start converged."))
+            rows.append({**_blank(count, "No start converged."), "attempts": _attempts(result)})
             continue
-        row = {**_blank(count, ""), "rank": result.practical_rank, "condition": result.condition_number,
-               "at_bound": list(result.active_bounds), "solutions": len(result.minima)}
+        row = {**_blank(count, ""), "solutions": len(result.minima), "attempts": _attempts(result)}
 
         def described(minimum) -> dict:
             nu = rft.minimum_nu(minimum, plate.nu12)
@@ -84,11 +144,20 @@ def run_fixed(plate: rre.Plate, request: rft.TuningRequest, candidate: dict, ran
             return {"values": {**{n: float(minimum["values"][n]) for n in names}, "nu12": float(nu)},
                     "fit_rms_ln": math.sqrt(2.0 * minimum["cost"] / count), "holdout_rms_ln": error}
 
-        nearest = min(result.minima, key=lambda m: _distance({n: float(m["values"][n]) for n in names}, target))
-        row["best"], row["candidate"] = described(result.minima[0]), described(nearest)
-        row["candidate_is_best"] = nearest is result.minima[0]
-        if result.practical_rank < len(names):
-            row["reason"] = f"Practical rank {result.practical_rank} of {len(names)}: the parameters cannot be separated."
+        turned = rft.is_turned(candidate, plate.nu12)
+        alike = [m for m in result.minima if rft.is_turned(m, plate.nu12) == turned]
+        row["best"] = described(result.minima[0])
+        if not alike:  # never another material orientation in the place of this solution
+            row["reason"] = "No solution with the material orientation of this one was found."
+            rows.append(row)
+            continue
+        nearest = min(alike, key=lambda m: _distance({n: float(m["values"][n]) for n in names}, target))
+        facts = nearest.get("diagnostics") or {}
+        rank = facts.get("practical_rank", 0)
+        row["candidate"], row["candidate_is_best"] = described(nearest), nearest is result.minima[0]
+        row.update(rank=rank, condition=facts.get("condition_number"), at_bound=list(facts.get("active_bounds") or ()))
+        if rank < len(names):
+            row["reason"] = f"Practical rank {rank} of {len(names)}: the parameters cannot be separated."
         else:
             row["status"] = ASSESSED
         rows.append(row)
@@ -143,14 +212,17 @@ def from_document(saved) -> dict:
         for row in found["rows"]:
             if row["status"] not in (ASSESSED, NOT_ASSESSED) or int(row["fit_records"]) < 1:
                 raise ValueError("a row is not admissible")
+            row.setdefault("attempts", [])
             for key in ("candidate", "best"):
                 if row[key] is None and row["status"] == ASSESSED:
                     raise ValueError("a row has no values")
                 if row[key] is not None:
-                    [float(row[key]["values"][n]) for n in found["parameters"]], float(row[key]["fit_rms_ln"])
+                    numbers = [float(row[key]["values"][n]) for n in found["parameters"]] + [float(row[key]["fit_rms_ln"])]
+                    if not all(math.isfinite(v) for v in numbers):
+                        raise ValueError("a number is not finite")
         return found
     except (KeyError, TypeError, ValueError, AttributeError) as error:
         raise rft.TuningRefused(f"The saved mode-count check is damaged ({error}).") from None
 
 
-__all__ = ["ASSESSED", "NOT_ASSESSED", "from_document", "run_fixed", "run_isotropic", "subsets"]
+__all__ = ["ASSESSED", "NOT_ASSESSED", "from_document", "run_fixed", "run_nu", "run_isotropic", "subsets"]

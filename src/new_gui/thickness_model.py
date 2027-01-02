@@ -138,7 +138,7 @@ def residual_rows(facts: Mapping) -> tuple:
 
 USE = {rft.FIT: "Estimate", rft.HOLDOUT: "Check", rft.EXCLUDED: "Ignore"}
 METHOD_HEADERS = ("Record", "Use", "Rank U", "Rank V", "Experiment, Hz", "U, Hz", "V, Hz", "U error, %", "V error, %", "MAC U", "MAC V")
-LINKS = {ts.FOLLOWED: "followed", ts.AMBIGUOUS: "ambiguous", ts.CLUSTERED: "close group only"}
+LINKS = {ts.FOLLOWED: "followed", ts.AMBIGUOUS: "ambiguous", ts.CLUSTERED: "close group only", ts.LOST: "lost"}
 
 
 def _hz(value) -> str:
@@ -160,7 +160,8 @@ def method_rows(study: Mapping, u: int = 1, v: int = 1) -> tuple:
                  for r in ts.method_rows(study, u, v))
 
 
-SUMMARY_HEADERS = ("Records", "Number", "U: RMS", "V: RMS", "U: largest error", "V: largest error")
+SUMMARY_HEADERS = ("Records", "In U, in V, in both", "U: RMS", "V: RMS", "U: largest error", "V: largest error")
+SUMMARY_NOTE = "Both errors are taken over the records that have a frequency in both. U_A has exactly the errors of U."
 
 
 def summary_rows(study: Mapping, u: int = 1, v: int = 1) -> tuple:
@@ -171,15 +172,15 @@ def summary_rows(study: Mapping, u: int = 1, v: int = 1) -> tuple:
 
     for role, caption in ((rft.FIT, "Used for the estimate"), (rft.HOLDOUT, "Kept back (HOLDOUT)")):
         item = found[role]
-        if not item["count"]:
+        if not item["count_u"] and not item["count_v"]:
             rows.append((caption, "0", ts.NO_HOLDOUT, "—", "—", "—"))
             continue
-        rows.append((caption, str(item["count"]), text(item["u_rms"], "{:.3%}"), text(item["v_rms"], "{:.3%}"),
-                     text(item["u_max"], "{:.2f} %"), text(item["v_max"], "{:.2f} %")))
+        rows.append((caption, f"{item['count_u']}, {item['count_v']}, {item['count_common']}", text(item["u_rms"], "{:.3%}"),
+                     text(item["v_rms"], "{:.3%}"), text(item["u_max"], "{:.2f} %"), text(item["v_max"], "{:.2f} %")))
     return tuple(rows)
 
 
-PARAMETER_HEADERS = ("Quantity", "Unit", "Status", "U", "V", "V − U", "Change, %")
+PARAMETER_HEADERS = ("Quantity", "Unit", "Status", "U", "U_A", "V", "V − U", "Change, %")
 NAMES = {"E": "E1 = E2", "nu12": "ν12", "nu": "ν", "D11": "D11, area mean in V", "D22": "D22, area mean in V",
          "D12": "D12, area mean in V", "D66": "D66, area mean in V"}
 
@@ -190,17 +191,38 @@ def parameter_rows(study: Mapping, u: int = 1, v: int = 1) -> tuple:
     def text(value: float, signed: bool = False) -> str:
         return f"{value + 0.0:{'+' if signed else ''}.5g}"
 
-    return tuple((names.get(r["name"], r["name"]), r["unit"] or "—", r["kind"], text(r["u"]), text(r["v"]), text(r["change"], True),
+    return tuple((names.get(r["name"], r["name"]), r["unit"] or "—", r["kind"], text(r["u"]),
+                  "—" if r["u_a"] is None else text(r["u_a"]), text(r["v"]), text(r["change"], True),
                   "—" if r["percent"] is None else f"{round(r['percent'], 2) + 0.0:+.2f}") for r in ts.parameter_rows(study, u, v))
+
+
+def control_text(study: Mapping, u: int = 1) -> str:
+    """What U_A is, or why it is not available for this solution."""
+    own = ts.control(study, u)
+    if own is None:
+        return ""
+    return ts.CONTROL_NOTE if own["available"] else f"U_A is not available for this solution: {own['reason']}."
 
 
 DIRECT_HEADERS = ("Record", "Use", "Rank U → V", "U, Hz", "U, area mean, Hz", "V, Hz", "V / U − 1, %", "V / area mean − 1, %", "Mode link")
 
 
 def direct_rows(item: Mapping) -> tuple:
-    return tuple((str(r["record"]), USE[r["role"]], f"{r['rank_u']} → {r['rank_v']}", _hz(r["u_hz"]), _hz(r["u_a_hz"]), _hz(r["v_hz"]),
-                  _percent(100.0 * (r["v_hz"] / r["u_hz"] - 1.0)), _percent(100.0 * (r["v_hz"] / r["u_a_hz"] - 1.0)),
-                  f"{LINKS[r['link']]} ({r['link_mac']:.2f})") for r in item["rows"])
+    """A difference stands only where one mode was followed; a group shows its frequencies as a range."""
+    def mode(r, key) -> str:
+        group = r.get(f"group_{key}") or ()
+        return str(r[f"rank_{key}"]) if r[f"rank_{key}"] is not None else "{" + ", ".join(map(str, group)) + "}" if group else "—"
+
+    def hertz(r, key) -> str:
+        span = r.get(f"{key}_range_hz")
+        return _hz(r[f"{key}_hz"]) if r[f"{key}_hz"] is not None else f"{span[0]:.3f} to {span[1]:.3f}" if span else "—"
+
+    def change(r, base) -> str:
+        return "—" if r["v_hz"] is None or r[base] is None or r["link"] != ts.FOLLOWED else _percent(100.0 * (r["v_hz"] / r[base] - 1.0))
+
+    return tuple((str(r["record"]), USE[r["role"]], f"{mode(r, 'u')} → {mode(r, 'v')}", hertz(r, "u"), _hz(r["u_a_hz"]), hertz(r, "v"),
+                  change(r, "u_hz"), change(r, "u_a_hz"), f"{LINKS[r['link']]} ({r['link_mac']:.2f})"
+                  + (f", {r['why']}" if r.get("why") else "")) for r in item["rows"])
 
 
 def values_text(values: Mapping) -> str:
@@ -211,14 +233,54 @@ def values_text(values: Mapping) -> str:
 INFLUENCE_HEADERS = ("Thickness points", "Area mean, mm", "Largest frequency change", "Constants then", "Calculation")
 
 
-def influence_rows(study: Mapping) -> tuple:
+def influence_rows(study: Mapping, number: int = 1) -> tuple:
     return tuple((r["scenario"], "—" if r["area_mean_mm"] is None else f"{r['area_mean_mm']:.4f}",
-                  "—" if r["frequency_change"] is None else f"{r['frequency_change']:.3%}",
-                  "—" if r["values"] is None else values_text(r["values"]), r["status"]) for r in study["influence"])
+                  ("—" if r["frequency_change"] is None else f"{r['frequency_change']:.3%}")
+                  + (f"; not followed: record {', '.join(map(str, r['unresolved_records']))}" if r.get("unresolved_records") else ""),
+                  "—" if r["values"] is None else values_text(r["values"]), r["status"])
+                 for r in (study["influence"] or {}).get(number, ()))
+
+
+BASIS_HEADERS = ("Record", "Mode", "Frequency, Hz", "Finer basis, Hz", "Change, %", "Mode link")
+
+
+def basis_rows(check: Optional[Mapping]) -> tuple:
+    return () if not check else tuple((str(r["record"]), str(r["rank"]), _hz(r["hz"]), _hz(r["finer_hz"]), "—" if r["change"] is None else
+                                       f"{100.0 * r['change']:+.4f}", LINKS[r["link"]]) for r in check["rows"])
+
+
+def basis_text(check: Optional[Mapping]) -> str:
+    return "" if not check else (f"Ritz basis degree {check['degrees'][0]} against {check['degrees'][1]}: " + (
+        "no mode was followed. " if check["largest_change"] is None else f"largest change {check['largest_change']:.3%}. ") + check["note"])
+
+
+DIAGNOSTIC_HEADERS = ("Diagnostic", "This solution")
+
+
+def diagnostic_rows(minimum: Mapping, names) -> tuple:
+    """What a solution's own Jacobian, residuals and range say; () for a result saved without them."""
+    d = minimum.get("diagnostics") or {}
+    if d.get("problem"):
+        return (("Not evaluated", d["problem"]),)
+    if not d:
+        return ()
+    turned = minimum.get("orientation") == rft.TURNED
+    rows = [("Material axis 1", "along the width (turned by 90°)" if turned else "along the length, as stated"),
+            ("ν12 of the material", f"{minimum['nu12_material']:.4g}"), ("ν12 along the length", f"{minimum['nu12']:.4g}"),
+            ("Independent combinations", f"{d['practical_rank']} of {d['of']}"),
+            ("Condition number", "—" if d["condition_number"] is None else f"{d['condition_number']:.3g}"),
+            ("At a limit", ", ".join(d["active_bounds"]) or "none")]
+    if d["log_sd"] is not None:
+        rows.append(("Fit scatter, 1σ", ", ".join(f"{n} ±{math.expm1(d['log_sd'][n]):.2%}" for n in names)))
+        rows.append(("Correlation", ", ".join(f"{a}–{b} {d['correlation'][i][j]:+.3f}" for i, a in enumerate(names)
+                                                for j, b in enumerate(names) if i < j)))
+    else:
+        rows.append(("Fit scatter, correlation", "not defined: the frequencies do not separate the parameters"))
+    return tuple(rows)
 
 
 COUNT_HEADERS = ("Estimation records", "State", "This solution", "Estimation error", "Prediction error", "Lowest-error solution",
-                 "Rank", "Condition", "At a limit")
+                 "Rank", "Condition", "At a limit", "Attempts")
 
 
 def count_rows(counts: Mapping) -> tuple:
@@ -232,7 +294,8 @@ def count_rows(counts: Mapping) -> tuple:
                      "—" if own is None else values_text(own["values"]), "—" if own is None else text(own["fit_rms_ln"], "{:.3%}"),
                      "—" if own is None else text(own["holdout_rms_ln"], "{:.3%}"),
                      "—" if r["best"] is None else "the same" if r.get("candidate_is_best") else values_text(r["best"]["values"]),
-                     text(r["rank"], "{}"), text(r["condition"], "{:.3g}"), ", ".join(map(str, r["at_bound"])) or "—"))
+                     text(r["rank"], "{}"), text(r["condition"], "{:.3g}"), ", ".join(map(str, r["at_bound"])) or "—", "—" if not r.get("attempts") else
+                     f"{len(r['attempts'])}, {sum(not a['success'] for a in r['attempts'])} unsuccessful"))
     return tuple(rows)
 
 
@@ -361,14 +424,14 @@ def count_picture(counts: Mapping, width: int, height: int, scale: float) -> Opt
     at = [r["fit_records"] for r in good]
     everywhere = [r["fit_records"] for r in counts["rows"]]
     for axis, name in zip(parts, names):
-        unit = 1.0 if name == "nu" else 1000.0
+        unit = 1.0 if name.startswith("nu") else 1000.0
         axis.plot(at, [r["candidate"]["values"][name] / unit for r in good], "-o", color=ACCENT, linewidth=2.0, markersize=6,
                   label="this solution")
         other = [(r["fit_records"], r["best"]["values"][name] / unit) for r in good if not r.get("candidate_is_best")]
         if other:
             axis.plot(*zip(*other), "D", color=WARN, markersize=6, label="lowest error there")
             axis.legend(fontsize=7, frameon=False)
-        _plain(axis, "Estimation records", "", {"nu": "ν", "E": "E, GPa" if "nu" in names or names == ["E"] else "E1 = E2, GPa"}.get(
+        _plain(axis, "Estimation records", "", {"nu": "ν", "nu12": "ν12", "E": "E, GPa" if "nu" in names or names == ["E"] else "E1 = E2, GPa"}.get(
             name, f"{name}, GPa"))
         centre = np.mean([r["candidate"]["values"][name] / unit for r in good])
         low, high = axis.get_ylim()
@@ -470,6 +533,6 @@ def shape_picture(study: Mapping, u: int, v: int, record: int, width: int, heigh
     return _png(figure)
 
 
-__all__ = ["ThicknessEntry", "attempt_rows", "confirmation_text", "count_picture", "count_rows", "direct_rows", "error_picture",
+__all__ = ["ThicknessEntry", "attempt_rows", "confirmation_text", "count_picture", "control_text", "count_rows", "basis_rows", "basis_text", "diagnostic_rows", "direct_rows", "error_picture",
            "fit_rows", "influence_rows", "method_rows", "parameter_rows", "profile_picture", "residual_rows", "shape_picture",
            "statistics_rows", "summary_rows", "survey_picture"]

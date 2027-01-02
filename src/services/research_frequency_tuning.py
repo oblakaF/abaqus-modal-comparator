@@ -629,8 +629,14 @@ def minimum_nu(minimum: Mapping, held: float) -> float:
     return float(held) if value is None else float(value)
 
 
+AS_STATED, TURNED = "AS_STATED", "TURNED_90"  # where material direction 1 (the one nu12 is stated for) lies: along x, along y
+
+
 def is_turned(minimum: Mapping, held: float) -> bool:
-    """Whether a listed minimum has the material axes turned by 90 degrees against the statement of nu12."""
+    """Whether a listed minimum has the material axes turned by 90 degrees against the statement of nu12. The stored orientation
+    says it (ABM-PLATE-H-01-F1); a result of before it is read from its nu12 along x."""
+    if minimum.get("orientation") in (AS_STATED, TURNED):
+        return minimum["orientation"] == TURNED
     return abs(minimum_nu(minimum, held) - float(held)) > 1.0e-9 * max(1.0, abs(float(held)))
 
 
@@ -641,7 +647,8 @@ def numerical_alternatives(status: str, minima: Sequence[Mapping]) -> list:
               STARTS_DISAGREE: [f"competing minimum {k}" for k in range(1, len(minima) + 1)]}.get(status, [])
     return [{"alternative": label, "E1": m["values"].get("E", m["values"].get("E1")),
              "E2": m["values"].get("E", m["values"].get("E2")), "G12": m["values"]["G12"],
-             **({"nu12": m["nu12"]} if m.get("nu12") is not None else {})} for label, m in zip(labels, minima)]
+             **{key: m[key] for key in ("nu12", "orientation", "nu12_material") if m.get(key) is not None}}
+            for label, m in zip(labels, minima)]
 
 
 BENDING_BASIS = ("D11 = E1 t^3 / (12 (1 - nu12 nu21)), D22 = E2 t^3 / (12 (1 - nu12 nu21)), D12 = nu12 D22, D66 = G12 t^3 / 12, "
@@ -1122,10 +1129,13 @@ def _survey(problem: "_Problem") -> tuple:
     inputs = problem.inputs
     degree = min(problem.degree, SURVEY_DEGREE) if problem.top <= 12 else problem.degree
     tied = "E1" not in problem.names  # E1 = E2: the one line of the survey with that ratio
-    key = (inputs.a_mm, inputs.b_mm, inputs.nu12, degree, problem.top, tied, inputs.thickness_shape)
+    key = (inputs.a_mm, inputs.b_mm, inputs.nu12, degree, problem.top, tied, inputs.thickness_shape, problem.rotated)
     with _surveys_lock:
-        if key in _surveys:
-            return _surveys[key]
+        if key in _surveys:  # its solves are counted for every fit that rests on it, so a count does not depend on earlier fits
+            *kept, solves = _surveys[key]
+            problem.count += solves
+            return tuple(kept)
+    before = problem.count
     span = math.ceil(math.log(SURVEY_RATIO) / SURVEY_STEP)
     ratios = np.zeros(1) if tied else SURVEY_STEP * np.arange(-span, span + 1)
     low, high = (math.log(v) for v in SURVEY_SHEAR)
@@ -1134,8 +1144,10 @@ def _survey(problem: "_Problem") -> tuple:
     surrogate = Surrogate(unit, degree, problem.top)
     found = np.full((ratios.size, shears.size, problem.top), np.nan)
     for i, ratio in enumerate(ratios):
-        if ratio >= math.log(ratio_limit(inputs.nu12)):
+        if (-ratio if problem.rotated else ratio) >= math.log(ratio_limit(inputs.nu12)):
             continue
+        if problem.rotated:  # the stated nu12 belongs to the direction along y: nu12 E1 / E2 along x
+            surrogate = Surrogate(replace(unit, nu12=inputs.nu12 * math.exp(-ratio)), degree, problem.top)
         for j, shear in enumerate(shears):
             problem.step()
             try:
@@ -1146,7 +1158,7 @@ def _survey(problem: "_Problem") -> tuple:
     with _surveys_lock:
         while len(_surveys) >= 8:
             _surveys.pop(next(iter(_surveys)))
-        _surveys[key] = (ratios, shears, found)
+        _surveys[key] = (ratios, shears, found, problem.count - before)
     return ratios, shears, found
 
 
@@ -1230,9 +1242,12 @@ def search_range(inputs: AbaqusPlateInputs, request: "TuningRequest", cancel=Non
 
 
 def refine_from(inputs: AbaqusPlateInputs, request: "TuningRequest", minimum: Mapping, held_nu: float, ranges: Sequence[tuple],
-                cancel=None) -> Optional[dict]:
+                cancel=None, stated: Sequence[str] = ()) -> Optional[dict]:
     """One local fit of the same form from the values of ``minimum``: how this solution moves when an input changes. It does
-    not search for other solutions. None when cancelled; an unsuccessful attempt keeps its status and its reason."""
+    not search for other solutions. None when cancelled; an unsuccessful attempt keeps its status and its reason.
+
+    ``stated``: the parameters whose range the user stated. Such a range is never widened; one taken from the data gives way to a
+    factor 2 around the solution. The result carries the Poisson ratio along x that belongs to ITS moduli, and its orientation."""
     names = PARAMETERIZATIONS[request.parameterization]
     problem = _Problem(inputs, names, request.fit_rows(), request.degree, cancel, None, None)
     if is_turned(minimum, held_nu):
@@ -1241,8 +1256,11 @@ def refine_from(inputs: AbaqusPlateInputs, request: "TuningRequest", minimum: Ma
     limits = {name: (low, high) for name, low, high in ranges}
     lower, upper = (np.array([math.log(limits[name][k]) for name in names]) for k in (0, 1))
     try:
-        found = _from_start(problem, start, np.minimum(lower, start - math.log(2.0)), np.maximum(upper, start + math.log(2.0)),
-                            "the solution of the full data")
+        free = np.array([name not in stated for name in names])
+        lower = np.where(free, np.minimum(lower, start - math.log(2.0)), lower)
+        upper = np.where(free, np.maximum(upper, start + math.log(2.0)), upper)
+        found = _from_start(problem, start, lower, upper, "the solution of the full data")
+        found.update(_orientation(problem), at_bound=_at_bound(names, found["x"], lower, upper))
         if found["success"]:
             singular = np.linalg.svd(problem.jacobian(found["x"]), compute_uv=False)
             found["rank"] = int(np.sum(singular > PRACTICAL_RANK_RATIO * singular[0]))
@@ -1267,6 +1285,40 @@ def _survey_map(problem: "_Problem", lower: np.ndarray, upper: np.ndarray) -> di
             "level_inside_range": [[bool(v) for v in row] for row in inside], "note": SURVEY_NOTE}
 
 
+def _orientation(problem: "_Problem") -> dict:
+    """The material orientation of a solution of ``problem``, and the nu12 that belongs to material direction 1."""
+    return {"orientation": TURNED if problem.rotated else AS_STATED, "nu12_material": float(problem.inputs.nu12)}
+
+
+def _candidate_facts(problem: "_Problem", every: "_Problem", x: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> dict:
+    """What one solution's own Jacobian, residuals and range say about it (ABM-PLATE-H-01-F1). ``every`` holds the FIT and HOLDOUT
+    rows of the same orientation. Arrays; ``_candidate_document`` writes them."""
+    spectrum, J, names = every.spectrum(x), problem.jacobian(x), problem.names
+    singular = np.linalg.svd(J, compute_uv=False)
+    rank = int(np.sum(singular > PRACTICAL_RANK_RATIO * singular[0])) if singular.size else 0
+    residual = _residuals(spectrum, problem.rows)
+    correlation = log_sd = None
+    if rank == len(names):
+        sd, unscaled = _covariance_parts(J, residual)
+        correlation, log_sd = unscaled.round(6).tolist(), dict(zip(names, sd.tolist()))
+    return {"J": J, "spectrum": spectrum, "residual": residual, "singular": singular, "rank": rank,
+            "condition": float(singular[0] / singular[-1]) if singular.size and singular[-1] > 0 else math.inf,
+            "correlation": correlation, "log_sd": log_sd, "active": _at_bound(names, x, lower, upper),
+            "at_limit": problem.ratio_room(x) < RECIPROCITY_NEAR}
+
+
+def _candidate_document(facts: Mapping, every: "_Problem", names) -> dict:
+    rows = [{"record": o.record, "role": o.role, "rank": o.surrogate_rank, "exp_hz": o.hz,
+             "model_hz": float(facts["spectrum"][o.surrogate_rank - 1]),
+             "ln": math.log(float(facts["spectrum"][o.surrogate_rank - 1]) / o.hz)} for o in every.rows]
+    return {"practical_rank": facts["rank"], "of": len(names), "singular_values": facts["singular"].tolist(),
+            "condition_number": facts["condition"] if math.isfinite(facts["condition"]) else None,
+            "correlation": facts["correlation"], "log_sd": facts["log_sd"],
+            "active_bounds": facts["active"] + ([RECIPROCITY] if facts["at_limit"] else []),
+            "jacobian": [dict(zip(names, row)) | {"record": o.record} for o, row in zip(
+                [o for o in every.rows if o.role == FIT], facts["J"].tolist())], "rows": rows}
+
+
 def _even_starts(problem: "_Problem", seed: np.ndarray) -> list:
     """Two starts with E1 = E2, for a fit that follows branches (its spectrum has no rank crossings and is not surveyed)."""
     first, second = seed.copy(), seed.copy()
@@ -1280,6 +1332,13 @@ def _level(rows: int) -> float:
     return 0.5 * rows * MISFIT_RMS ** 2
 
 
+ONE_SEARCH_NOTE = "nu12 = 0: turning the material by 90° changes nothing but the names of the axes, so one search covers both."
+COVERED_NOTE = ("The stated and the turned material orientation were searched with the same survey and the same largest number of starts. "
+                "Turned end points with the stiff direction of the best solution are listed as attempts, not as solutions.")
+NOT_COVERED_NOTE = ("INCOMPLETE ORIENTATION SEARCH: the turned material orientation was searched from a few starts only, the stated one "
+                    "more widely. A turned solution that is not listed is not excluded.")
+
+
 def _with_wide_search(problem: "_Problem", fit: dict, seed: np.ndarray) -> dict:
     """The whole range searched, and not only around the data-scaled start; then the same material turned by 90 degrees.
 
@@ -1288,54 +1347,82 @@ def _with_wide_search(problem: "_Problem", fit: dict, seed: np.ndarray) -> dict:
     ``left_out`` with its values; the turned assignment of the best solution always stays listed. When nothing fits within
     the level there is no ground to separate, and only minima worse than every end of the first starts are left out."""
     lower, upper = fit["lower"], fit["upper"]
-    starts = ([("survey minimum", x) for x in _survey_starts(problem, lower, upper)] if problem.tracked is None else
+    surveyed = problem.tracked is None
+    starts = ([("survey minimum", x) for x in _survey_starts(problem, lower, upper)] if surveyed else
               [("equal moduli", x) for x in _even_starts(problem, seed)] if "E1" in problem.names else [])
     attempts = list(fit["starts"]) + [_from_start(problem, x, lower, upper, source) for source, x in starts]
     result = _collect(attempts, lower, upper)
-    turned = None
+    turned, coverage = [], {}
+    other = problem
+    if "E1" in problem.names:
+        other = problem.turned() if problem.inputs.nu12 != 0.0 else problem
+        coverage = {"stated": {"starts": len(attempts), "survey": surveyed}, "turned": None}
     if "E1" in problem.names and result["minima"]:
         best = result["minima"][0]
-        other = problem.turned() if problem.inputs.nu12 != 0.0 else problem
-        attempt = _from_start(other, _swap(problem.names, best["x"]), lower, upper, "best solution with the axes turned by 90°")
-        attempts.append(attempt)
-        problem.count = max(problem.count, 0) + (other.count if other is not problem else 0)
-        # an end point with the same stiff direction as the best solution is no turned material: it is the stated assignment with
-        # the Poisson ratio of the other one. It stays among the attempts and is no solution of its own
-        back = (attempt["x"][0] - attempt["x"][1]) * (best["x"][0] - best["x"][1]) > 0.0 and other is not problem and (
-            not _exchanged(problem.names, best, attempt))
-        if back:
-            attempt["returned"] = True
-            attempt["message"] = f"{attempt['message']} It came back to the stated assignment: not a turned material."
-        if attempt["success"] and not back:
-            turned = attempt
-            same = []  # solutions at the held nu12 that are this turned assignment as soon as nu12 turns with the axes
+        side = float(best["x"][0] - best["x"][1])
+
+        def attempt_from(source: str, x: np.ndarray) -> dict:
+            before = other.count
+            attempt = _from_start(other, x, lower, upper, source)
             if other is not problem:
-                for m in result["minima"][1:]:
-                    if (m["x"][0] - m["x"][1]) * (best["x"][0] - best["x"][1]) < 0.0 and m["cost"] <= max(_level(len(problem.rows)), best["cost"]):
-                        before = other.count
-                        again = _from_start(other, m["x"], lower, upper, "exchanged solution with nu12 along its own axis")
-                        problem.count += other.count - before
-                        attempts.append(again)
-                        if again["success"] and _same_minimum(again, turned):
-                            same.append(m)
+                problem.count += other.count - before
+            attempts.append(attempt)
+            # an end point with the same stiff direction as the best solution is no turned material: it is the stated assignment
+            # with the Poisson ratio of the other one. It stays among the attempts and is no solution of its own
+            if other is not problem and attempt["success"] and float(attempt["x"][0] - attempt["x"][1]) * side > 0.0 and (
+                    not _exchanged(problem.names, best, attempt)):
+                attempt["returned"] = True
+                attempt["message"] = f"{attempt['message']} It came back to the stated assignment: not a turned material."
+            elif attempt["success"]:
+                turned.append(attempt)
+            return attempt
+
+        first_turned = len(attempts)
+        attempt_from("best solution with the axes turned by 90°", _swap(problem.names, best["x"]))
+        placed = []
+        if other is not problem and surveyed:  # the same survey and the same number of starts for the turned assignment
+            before = other.count
+            placed = _survey_starts(other, lower, upper)
+            problem.count += other.count - before
+            for x in placed:
+                if float(x[0] - x[1]) * side <= 0.0:
+                    attempt_from("survey minimum with the axes turned by 90°", x)
+        if other is not problem:
+            same = []  # solutions at the held nu12 that are a turned assignment as soon as nu12 turns with the axes
+            for m in result["minima"][1:]:
+                if float(m["x"][0] - m["x"][1]) * side < 0.0 and m["cost"] <= max(_level(len(problem.rows)), best["cost"]):
+                    again = attempt_from("exchanged solution with nu12 along its own axis", m["x"])
+                    if again["success"] and any(_same_minimum(again, t) for t in turned if t is not again):
+                        same.append(m)
+            tried = attempts[first_turned:]
+            coverage["turned"] = {"starts": len(tried), "survey": surveyed, "not_converged": sum(not a["success"] for a in tried),
+                                  "came_back": sum(bool(a.get("returned")) for a in tried),
+                                  "survey_minima_with_the_stiff_direction_of_the_best": sum(float(x[0] - x[1]) * side > 0.0 for x in placed)}
             result = _collect([a for a in attempts if not a.get("returned") and (
                 a["rotated"] or not any(_same_minimum(a, m) for m in same))], lower, upper)
+        else:
+            result = _collect(attempts, lower, upper)
+    if coverage:
+        coverage["comparable"] = other is problem or bool(surveyed and coverage["turned"])
+        coverage["note"] = (ONE_SEARCH_NOTE if other is problem else COVERED_NOTE if coverage["comparable"] else NOT_COVERED_NOTE)
     minima = result["minima"]
     left = []
     if minima:
-        if turned is not None and len(minima) > 1 and minima[0]["rotated"] and minima[0]["cost"] >= 0.99 * minima[1]["cost"] - 1e-12:
-            minima[0], minima[1] = minima[1], minima[0]  # equal costs: the assignment as stated comes first
+        if len(minima) > 1 and minima[0]["rotated"] and not minima[1]["rotated"] and (
+                minima[0]["cost"] >= (1.0 - 1e-6) * minima[1]["cost"] - 1e-12):
+            # numerically equal costs: the assignment as stated comes first; otherwise the first one is the lowest
+            minima[0], minima[1] = minima[1], minima[0]
         level = _level(len(problem.rows))
         first = [s["cost"] for s in fit["starts"] if s["success"]]
         limit = level if minima[0]["cost"] <= level else max(first + [level])
         keep = []
         for m in minima:
-            partner = turned is not None and m is not minima[0] and _exchanged(problem.names, minima[0], m)
+            partner = bool(turned) and m is not minima[0] and _exchanged(problem.names, minima[0], m)
             (keep if m is minima[0] or m["cost"] <= limit or partner else left).append(m)
         minima = sorted(keep[1:], key=lambda m: m["cost"])
         minima = [keep[0]] + minima
         result.update(x=minima[0]["x"], rotated=minima[0]["rotated"])
-    return {**result, "starts": attempts, "minima": minima, "required": len(fit["starts"]),
+    return {**result, "starts": attempts, "minima": minima, "required": len(fit["starts"]), "orientation_search": coverage,
             "left_out": [{"values": dict(m["values"]), "nu12": m["nu12"], "cost": m["cost"],
                           "fit_rms_ln": math.sqrt(2.0 * m["cost"] / len(problem.rows))} for m in left]}
 
@@ -1368,9 +1455,16 @@ def _solve(problem: _Problem, x0: np.ndarray, factor: float, bounds: Optional[tu
 def _from_start(problem: _Problem, start: np.ndarray, lower: np.ndarray, upper: np.ndarray, source: str = "") -> dict:
     """One bounded least-squares run from ``start``, put inside the range and made admissible first. Every attempt is
     recorded; one that the forward model refuses is an unsuccessful attempt with the reason, not the end of the search."""
-    x_start, before = problem.admissible_start(start, lower, upper), problem.count
+    before, refused = problem.count, ""
+    try:
+        x_start = problem.admissible_start(start, lower, upper)
+    except TuningRefused as error:
+        x_start, refused = np.clip(start, lower, upper), str(error)
     record = {"source": source, "start": dict(zip(problem.names, np.exp(x_start).tolist())),
               "range": {n: [math.exp(lo), math.exp(hi)] for n, lo, hi in zip(problem.names, lower, upper)}, "rotated": problem.rotated}
+    if refused:
+        return {**record, "values": dict(record["start"]), "cost": math.inf, "status": -1, "success": False, "x": x_start,
+                "message": refused, "nu12": problem.nu12(x_start), "solves": 0}
     try:
         solution = least_squares(problem.residual, x_start, jac=problem.jacobian, bounds=(lower, upper), method="trf",
                                  x_scale=1.0, ftol=1e-14, xtol=1e-12, gtol=1e-12, max_nfev=200)
@@ -1625,22 +1719,24 @@ def run_tuning(inputs: AbaqusPlateInputs, request: TuningRequest, fe_elastic=(),
         if fit["rotated"]:
             problem, all_rows = problem.turned(), all_rows.turned()
         baseline_spectrum = all_rows.spectrum(base)
-        fitted_spectrum = all_rows.spectrum(x)
-        J = problem.jacobian(x)
+        facts = _candidate_facts(problem, all_rows, x, fit["lower"], fit["upper"])
+        J = facts["J"]
+        own = []  # every listed solution with its own numbers, never those of the first one
+        sides = {problem.rotated: (problem, all_rows)}
+        for m in fit["minima"]:
+            if bool(m["rotated"]) not in sides:
+                sides[bool(m["rotated"])] = (problem.turned(), all_rows.turned())
+            one, every = sides[bool(m["rotated"])]
+            try:
+                found = facts if m is fit["minima"][0] else _candidate_facts(one, every, m["x"], fit["lower"], fit["upper"])
+                own.append({**_orientation(one), "diagnostics": _candidate_document(found, every, names)})
+            except PlateForwardRefusal as refusal:
+                own.append({**_orientation(one), "diagnostics": {"problem": str(refusal.reason)}})
         first_mode = _first_mode_check(inputs, request, names, x, (fit["lower"], fit["upper"]), cancel, fit["rotated"])
     except _Cancelled:
         return _cancelled(inp, request, names)
-    singular = np.linalg.svd(J, compute_uv=False)
-    rank = int(np.sum(singular > PRACTICAL_RANK_RATIO * singular[0])) if singular.size else 0
-    condition = float(singular[0] / singular[-1]) if singular.size and singular[-1] > 0 else math.inf
-    r_after = _residuals(fitted_spectrum[:], fit_rows)
-    correlation = log_sd = None
-    if rank == len(names):
-        sd, unscaled = _covariance_parts(J, r_after)
-        correlation = unscaled.round(6).tolist()
-        log_sd = dict(zip(names, sd.tolist()))
-    active = _at_bound(names, x, fit["lower"], fit["upper"])
-    at_limit = problem.ratio_room(x) < RECIPROCITY_NEAR
+    singular, rank, condition, r_after = facts["singular"], facts["rank"], facts["condition"], facts["residual"]
+    correlation, log_sd, active, at_limit = facts["correlation"], facts["log_sd"], list(facts["active"]), facts["at_limit"]
     minima = fit["minima"]
     mirror = _is_mirror(names, minima)
     # the range cuts the exchanged assignment off: it was not (fully) searched, so its absence is not evidence for an axis
@@ -1696,6 +1792,7 @@ def run_tuning(inputs: AbaqusPlateInputs, request: TuningRequest, fe_elastic=(),
         status = NOT_IDENTIFIABLE
     else:
         status = MIRROR if mirror else SUPPORTED
+    fitted_spectrum = facts["spectrum"]
     fitted = {k: float(v) for k, v in _moduli(names, np.exp(x), inputs).items()}
     values = dict(zip(names, np.exp(x).tolist()))
     estimates = _estimates(names, values) if status in (SUPPORTED, MIRROR) else None
@@ -1703,7 +1800,8 @@ def run_tuning(inputs: AbaqusPlateInputs, request: TuningRequest, fe_elastic=(),
     if mirror:
         for label, m in zip(("assignment A", "assignment B"), minima[:2]):
             axes.append({"assignment": label, "E1 (FE X)": m["values"]["E1"], "E2 (FE Y)": m["values"]["E2"],
-                         "G12": m["values"]["G12"], "nu12 (along FE X)": m["nu12"], "cost": m["cost"]})
+                         "G12": m["values"]["G12"], "nu12 (along FE X)": m["nu12"], "cost": m["cost"],
+                         "orientation": TURNED if m["rotated"] else AS_STATED})
     rows = []
     for o in request.observations:
         if o.role == EXCLUDED:
@@ -1722,6 +1820,8 @@ def run_tuning(inputs: AbaqusPlateInputs, request: TuningRequest, fe_elastic=(),
     if failed:
         warnings.append(f"INCOMPLETE SEARCH: {len(failed)} of {len(fit['starts'])} attempts did not converge; a solution they would "
                         "have reached is not listed.")
+    if fit["orientation_search"] and not fit["orientation_search"]["comparable"]:
+        warnings.append(fit["orientation_search"]["note"])
     quality = assess_fit_quality(rows)
     correspondence = correspondence_summary(request.observations, request.correspondence)
     fit_rms = float(np.sqrt(np.mean(np.square(r_after))))
@@ -1774,14 +1874,14 @@ def run_tuning(inputs: AbaqusPlateInputs, request: TuningRequest, fe_elastic=(),
                                    "attempts": len(fit["starts"]), "attempts_failed": len(failed),
                                    "stated_start": sorted(n for n, _v in request.initial),
                                    "largest_E2_over_E1": None if inputs.nu12 == 0.0 else ratio_limit(inputs.nu12)},
-                        "survey": survey},
+                        "orientation_search": fit["orientation_search"], "survey": survey},
         first_mode_check=first_mode,
         assumption_sensitivity=assumption_sensitivity(),
         quantities=quantity_table(inp, names, fe_classification or "unavailable", specimen),
         accuracy_statement=ACCURACY_STATEMENT + (" Statistical SD: " + ", ".join(f"{n} ±{v:.1%}" for n, v in statistical.items())
                                                  if statistical else ""),
         fe_classification=fe_classification or "unavailable",
-        minima=[{"values": dict(m["values"]), "cost": m["cost"], "nu12": m["nu12"]} for m in minima],
+        minima=[{"values": dict(m["values"]), "cost": m["cost"], "nu12": m["nu12"], **more} for m, more in zip(minima, own)],
         evaluations=searched + (problem.count if fit["rotated"] else problem.count - searched) + all_rows.count)
 
 
@@ -1832,6 +1932,8 @@ def _first_mode_check(inputs, request, names, x, bounds, cancel, rotated=False) 
             "left_out_record": lowest.record, "left_out_hz": lowest.hz, "left_out_rank": lowest.surrogate_rank,
             "ranks_kept": {o.record: o.surrogate_rank for o in fit_rows},
             "values": dict(zip(names, np.exp(nearest["x"]).tolist())), "change": changes,
+            "nu12": problem.nu12(nearest["x"]), **_orientation(problem),
+            "attempts": [{k: v for k, v in s.items() if k != "x"} for s in fit["starts"]],
             "largest_change": max(abs(v) for v in changes.values()),
             "converged": all(s["success"] for s in fit["starts"]),
             "active_bounds": _at_bound(names, nearest["x"], *bounds),
@@ -1858,14 +1960,26 @@ def _cancelled(inputs, request, names) -> TuningResult:
                         fit_quality=assess_fit_quality(()), validity=dict(VALIDITY))
 
 
+def candidate_constants(inputs: AbaqusPlateInputs, candidate: Mapping) -> dict:
+    """The nine constants of a candidate along FE X and FE Y. In a candidate with the material turned by 90 degrees direction 1 lies
+    along Y: nu12 is its reciprocal value along X (ABM-PLATE-H-01), and the transverse constants the INP gives for directions 1 and
+    2 change places with the directions. They take no part in the Ritz model."""
+    turned = is_turned({"nu12": candidate.get("nu12"), "orientation": candidate.get("orientation")}, inputs.nu12)
+    along = {"nu12": minimum_nu(candidate, inputs.nu12), "nu13": inputs.nu13, "nu23": inputs.nu23, "G13": inputs.G13, "G23": inputs.G23}
+    if turned:
+        along.update(nu13=inputs.nu23, nu23=inputs.nu13, G13=inputs.G23, G23=inputs.G13)
+    return {"E1": candidate["E1"], "E2": candidate["E2"], "E3": inputs.E3, "G12": candidate["G12"], **along, "turned": turned}
+
+
 def abaqus_elastic_line(inputs: AbaqusPlateInputs, candidate: Mapping[str, float]) -> str:
-    """The *Elastic data a new Abaqus solve would use: the candidate E1, E2, G12; every other constant as in the INP."""
+    """The *Elastic data a new Abaqus solve would use: the candidate E1, E2, G12 and nu12; every other constant as in the INP."""
+    c = candidate_constants(inputs, candidate)
     if inputs.elastic_type == "ENGINEERING CONSTANTS":
-        return (f"*Elastic, type=ENGINEERING CONSTANTS\n{candidate['E1']:.6g}, {candidate['E2']:.6g}, {inputs.E3:.6g}, "
-                f"{inputs.nu12:.6g}, {inputs.nu13:.6g}, {inputs.nu23:.6g}, {candidate['G12']:.6g}, {inputs.G13:.6g}\n"
-                f"{inputs.G23:.6g},")
-    return (f"*Elastic, type=LAMINA\n{candidate['E1']:.6g}, {candidate['E2']:.6g}, {inputs.nu12:.6g}, {candidate['G12']:.6g}, "
-            f"{inputs.G13:.6g}, {inputs.G23:.6g}")
+        return (f"*Elastic, type=ENGINEERING CONSTANTS\n{c['E1']:.6g}, {c['E2']:.6g}, {c['E3']:.6g}, "
+                f"{c['nu12']:.6g}, {c['nu13']:.6g}, {c['nu23']:.6g}, {c['G12']:.6g}, {c['G13']:.6g}\n"
+                f"{c['G23']:.6g},")
+    return (f"*Elastic, type=LAMINA\n{c['E1']:.6g}, {c['E2']:.6g}, {c['nu12']:.6g}, {c['G12']:.6g}, "
+            f"{c['G13']:.6g}, {c['G23']:.6g}")
 
 
 SPECIMEN_BLOCK_WITHHELD = ("Withheld: the moduli were estimated with the specimen values, and the INP holds its own thickness, "
@@ -1943,6 +2057,26 @@ def restore_record_keys(value):
     return value
 
 
+def _check_saved_minima(values: Mapping) -> None:
+    """The solutions of a saved result are finite, and what each says about itself follows from its own numbers."""
+    names = values["parameter_names"]
+    for m in values["minima"]:
+        numbers = [float(m["values"][n]) for n in names]
+        if not all(math.isfinite(v) and v > 0.0 for v in numbers) or not (math.isfinite(float(m["cost"])) and float(m["cost"]) >= 0.0):
+            raise TuningRefused("The export is damaged: a solution has a constant or a cost that is not a finite number.")
+        if m.get("orientation") not in (None, AS_STATED, TURNED):
+            raise TuningRefused("The export is damaged: a solution names an unknown material orientation.")
+        if m.get("orientation") is not None and m.get("nu12") is not None and "E1" in names:
+            own = float(m["nu12_material"]) * (float(m["values"]["E1"]) / float(m["values"]["E2"]) if m["orientation"] == TURNED else 1.0)
+            if abs(own - float(m["nu12"])) > 1.0e-6 * max(1.0, abs(own)):
+                raise TuningRefused("The export is damaged: the nu12 of a solution does not follow from its orientation.")
+        rows = (m.get("diagnostics") or {}).get("rows")
+        if rows:
+            squares = 0.5 * sum(math.log(float(r["model_hz"]) / float(r["exp_hz"])) ** 2 for r in rows if r["role"] == FIT)
+            if abs(squares - float(m["cost"])) > 1.0e-6 * max(squares, float(m["cost"])) + 1.0e-12:
+                raise TuningRefused("The export is damaged: the cost of a solution does not follow from its own residuals.")
+
+
 ADDED_FIELDS = {"fit_quality": dict, "correspondence": dict, "validity": dict, "candidate_presentation": str,  # ABM-AUD-1
                 "statistics": dict,  # PMI-01B; absent in an earlier export, and then empty
                 "specimen": dict,  # MAT-5; absent in an earlier export, which used the INP values
@@ -1991,6 +2125,7 @@ def result_from_export(document: Mapping) -> TuningResult:
                                                               legacy=True)
         values.setdefault("validity", dict(VALIDITY))
         _check_saved_specimen(values.get("specimen", {}), values["inputs"])
+        _check_saved_minima(values)
         # never read from the file: a file cannot present the candidate of a HIGH_MISFIT fit as a proposal
         values["candidate_presentation"] = candidate_presentation_of(values.get("candidate"), recomputed)
         _check_saved_bending(TuningResult(**values))
@@ -2003,10 +2138,10 @@ def result_from_export(document: Mapping) -> TuningResult:
 
 __all__ = ["FIT_WITHIN", "HIGH_MISFIT", "FIT_NOT_ASSESSED", "HOLDOUT_WITHIN", "HOLDOUT_DISAGREES", "NO_HOLDOUT", "PROPOSAL",
            "DIAGNOSTIC_ONLY", "NO_CANDIDATE", "NOT_ESTABLISHED", "VALIDITY", "MISFIT_RMS", "HOLDOUT_WARNING",
-           "DOMAIN_NOTE", "RECIPROCITY", "ratio_limit", "search_problems", "assess_fit_quality", "candidate_presentation_of", "historical_statements", "correspondence_summary", "default_ranks", "fit_verdict",
+           "DOMAIN_NOTE", "RECIPROCITY", "AS_STATED", "TURNED", "ratio_limit", "search_problems", "assess_fit_quality", "candidate_presentation_of", "historical_statements", "correspondence_summary", "default_ranks", "fit_verdict",
            "MAX_SURROGATE_RANK", "validate_correspondence", "ACCURACY_STATEMENT", "ASSUMPTIONS", "AbaqusPlateInputs", "DECLARED", "FIT", "FREE", "HOLDOUT", "EXCLUDED",
            "MIRROR", "Observation", "PARAMETERIZATIONS", "RANK_ORDER", "RESULT_LABEL", "SUPPORTED", "Surrogate", "TIED",
-           "TuningRefused", "TuningRequest", "TuningResult", "abaqus_elastic_line", "assumption_sensitivity",
+           "TuningRefused", "TuningRequest", "TuningResult", "abaqus_elastic_line", "candidate_constants", "assumption_sensitivity",
            "bending_estimates", "bending_stiffness", "numerical_alternatives", "export_document", "observations_by_rank", "quantity_table", "read_dat_frequencies",
            "read_export", "read_inp", "restore_record_keys", "result_from_export", "run_tuning", "surrogate_discrepancy", "write_export",
            "COMPATIBLE", "SOLID_MODEL", "MIXED_ELEMENTS", "NO_SHELL_ELEMENTS", "IN_INCLUDE", "MISSING_DEFINITION",

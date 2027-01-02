@@ -2102,6 +2102,8 @@ def standalone_identity_rows(pset: spe.PlateModalSet) -> tuple:
                              "not usable for a shape review: " + (pset.shapes_problem or "the file gave no shapes")
                              + " The frequency-only route is not affected")),
             ("FE model, registration", "none")]
+    for record, reason in pset.ambiguous.items():
+        rows.append((f"Record {record}, class not certain", f"kept as read, not proposed for the estimate: {reason}"))
     if s.get("other_fitted_sets"):
         rows.insert(3, ("Further fitted sets in the file (not used)", ", ".join(s["other_fitted_sets"])))
     return tuple(rows)
@@ -3238,7 +3240,7 @@ def comparison_subject(block: dict, result: Optional[rft.TuningResult] = None) -
     solutions = [{"number": int(m["minimum"]), "values": {
                      **({"E": m["E1"]} if tied else {"E1": m["E1"], "E2": m["E2"]}), "G12": m["G12"],
                      "nu12": rft.minimum_nu(m, plate.nu12)},  # of this solution's own direction 1
-                  "ranks": dict(ranks)} for m in block["minima"]]
+                  "turned": rft.is_turned(m, plate.nu12), "ranks": dict(ranks)} for m in block["minima"]]
     return "E_G12" if tied else "E1_E2_G12", plate, solutions, observations, int(result.request["ritz_degree"])
 
 
@@ -3262,12 +3264,15 @@ def saved_comparison(document: dict, block: dict, result: Optional[rft.TuningRes
     return None if part is None else spe.comparison_from_document(part, comparison_subject(block, result)[2])
 
 
-MODE_COUNT_KEY = "mode_count_stability"
+MODE_COUNT_KEY, BASIS_KEY = "mode_count_stability", "ritz_basis_checks"
 
 
-def thickness_extras(profile, entered_mm: Optional[float], counts: Optional[dict]) -> dict:
-    """What an export keeps beside a result: the thickness measurements of a variable-thickness result and the mode-count check."""
+def thickness_extras(profile, entered_mm: Optional[float], counts: Optional[dict], basis: Optional[dict] = None) -> dict:
+    """What an export keeps beside a result: the thickness measurements of a variable-thickness result, the mode-count check and the
+    basis checks."""
     extras = {} if profile is None else {td.EXPORT_KEY: td.document(profile, entered_mm)}
+    if basis:
+        extras[BASIS_KEY] = {str(number): part for number, part in basis.items()}
     return extras if counts is None else {**extras, MODE_COUNT_KEY: counts}
 
 
@@ -3277,6 +3282,36 @@ def saved_extras(document, block: dict) -> tuple:
     plate = (onp.plate_from_inputs if block.get("schema") == onp.SCHEMA else rre.plate_from_document)(block["plate"])
     counts = document.get(MODE_COUNT_KEY)
     return td.profile_of_export(document, plate), None if counts is None else mcs.from_document(rft.restore_record_keys(counts))
+
+
+def saved_basis(document) -> dict:
+    """{solution number: its basis check} of an export; {} when it has none."""
+    try:
+        found = {int(k): dict(v, rows=[dict(r) for r in v["rows"]]) for k, v in (_read(document).get(BASIS_KEY) or {}).items()}
+        for part in found.values():
+            for row in part["rows"]:
+                if row["link"] not in ts.mc.STATUSES or not math.isfinite(float(row["hz"])) or (row["change"] is None) != (
+                        row["finer_hz"] is None) or row["change"] is not None and not math.isfinite(float(row["change"])):
+                    raise ValueError("a row is not admissible")
+            str(part["note"]), [int(v) for v in part["degrees"]], part["largest_change"]
+        return found
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
+        raise rft.TuningRefused(f"The saved basis check is damaged ({error}).") from None
+
+
+def live_basis_check(block: dict, result: Optional[rft.TuningResult], comparison: Optional[dict], number: int, cancel, tell) -> Optional[dict]:
+    """The basis check of one solution of a shown result; of a tracked one with the modes its branches have there, which its
+    comparison of the solutions holds."""
+    _form, plate, solutions, observations, degree = comparison_subject(block, result)
+    item = next(s for s in solutions if s["number"] == number)
+    ranks = item["ranks"]
+    if spe.is_tracked(block):
+        own = next((s for s in (comparison or {}).get("solutions", ()) if s["number"] == number), None)
+        if own is None:
+            raise rft.TuningRefused("Compare the solutions first: the modes this solution follows are not known without it.")
+        ranks = {r["record"]: r["rank"] for r in own["rows"]}
+    used = {o.record for o in observations if o.role != rft.EXCLUDED}
+    return ts.basis_check(plate, item["values"], {r: k for r, k in ranks.items() if r in used and k is not None}, degree, cancel, tell)
 
 
 def is_thickness_study(path) -> bool:
@@ -3780,12 +3815,15 @@ def abaqus_candidates(result: Optional[rft.TuningResult]) -> tuple:
         return ()
     if result.status == rft.MIRROR and len(result.axis_assignments) == 2:
         return tuple({"key": letter, "title": f"Ritz minimum {letter}", "E1": float(a["E1 (FE X)"]),
-                      "E2": float(a["E2 (FE Y)"]), "G12": float(a["G12"]), "cost": float(a["cost"])}
+                      "E2": float(a["E2 (FE Y)"]), "G12": float(a["G12"]), "cost": float(a["cost"]),
+                      "nu12": a.get("nu12 (along FE X)"), "orientation": a.get("orientation")}
                      for letter, a in zip("AB", result.axis_assignments))
     if result.status == rft.SUPPORTED and result.candidate:
         cost = float(result.minima[0]["cost"]) if result.minima else None
         return ({"key": "", "title": "Ritz candidate", "E1": float(result.candidate["E1"]),
-                 "E2": float(result.candidate["E2"]), "G12": float(result.candidate["G12"]), "cost": cost},)
+                 "E2": float(result.candidate["E2"]), "G12": float(result.candidate["G12"]), "cost": cost,
+                 "nu12": result.candidate.get("nu12"),
+                 "orientation": (result.minima[0] if result.minima else {}).get("orientation")},)
     return ()
 
 
@@ -3818,8 +3856,7 @@ def abaqus_export_unavailable(result: Optional[rft.TuningResult], sources: Optio
 def abaqus_lines(inputs: rft.AbaqusPlateInputs, candidate: dict) -> tuple:
     """The *Elastic, type=ENGINEERING CONSTANTS block: E1, E2, E3, nu12, nu13, nu23, G12, G13 on the first data line and
     G23 on the second. E1, E2 and G12 are the candidate's; every other constant is the INP's."""
-    values = {"E1": candidate["E1"], "E2": candidate["E2"], "E3": inputs.E3, "nu12": inputs.nu12, "nu13": inputs.nu13,
-              "nu23": inputs.nu23, "G12": candidate["G12"], "G13": inputs.G13, "G23": inputs.G23}
+    values = rft.candidate_constants(inputs, candidate)
     texts = []
     for name in ABAQUS_FIELDS:
         if values[name] is None:
@@ -3838,7 +3875,8 @@ def abaqus_frequency_rows(result: rft.TuningResult, inputs: rft.AbaqusPlateInput
     ranks = [row["rank"] for row in result.rows if row["rank"] is not None]
     if not ranks:
         raise rft.TuningRefused("The result holds no record with a rank.")
-    surrogate = rft.Surrogate(inputs, int(result.request["ritz_degree"]), max(max(ranks) + 4, 12))
+    surrogate = rft.Surrogate(replace(inputs, nu12=rft.minimum_nu(candidate, inputs.nu12)), int(result.request["ritz_degree"]),
+                              max(max(ranks) + 4, 12))
     spectrum = surrogate.frequencies(candidate["E1"], candidate["E2"], candidate["G12"])
     rows = []
     for row in result.rows:
@@ -3900,15 +3938,20 @@ def abaqus_documents(result: rft.TuningResult, sources: Sources) -> tuple:
         fit_rms, fit_count = _role_rms(rows, rft.FIT)
         holdout_rms, holdout_count = _role_rms(rows, rft.HOLDOUT)
         tied = "E" in result.parameter_names
+        constants = rft.candidate_constants(inputs, candidate)
+        kept = ("INP, held in the fit; along X here, because the material is turned by 90° (nu12 E1 / E2)" if constants["turned"] else
+                "INP, held in the fit")
+        moved = "INP, directions 1 and 2 exchanged with the material (not part of the fit)" if constants["turned"] else (
+            "INP, unchanged (not part of the fit)")
         fitted = "Ritz tuning (fitted" + (" as E1 = E2)" if tied else ")")
         table = [("E1", candidate["E1"], "MPa", fitted, inputs.E1), ("E2", candidate["E2"], "MPa", fitted, inputs.E2),
                  ("E3", inputs.E3, "MPa", "INP, unchanged (not part of the fit)", None),
-                 ("nu12", inputs.nu12, "-", "INP, held in the fit", None),
-                 ("nu13", inputs.nu13, "-", "INP, unchanged (not part of the fit)", None),
-                 ("nu23", inputs.nu23, "-", "INP, unchanged (not part of the fit)", None),
+                 ("nu12", constants["nu12"], "-", kept, None),
+                 ("nu13", constants["nu13"], "-", moved, None),
+                 ("nu23", constants["nu23"], "-", moved, None),
                  ("G12", candidate["G12"], "MPa", "Ritz tuning (fitted)", inputs.G12),
-                 ("G13", inputs.G13, "MPa", "INP, unchanged (not part of the fit)", None),
-                 ("G23", inputs.G23, "MPa", "INP, unchanged (not part of the fit)", None),
+                 ("G13", constants["G13"], "MPa", moved, None),
+                 ("G23", constants["G23"], "MPa", moved, None),
                  ("Density", inputs.density_t_mm3, "t/mm^3", "INP *Density, held in the fit", None),
                  ("Shell thickness", inputs.thickness_mm, "mm", "INP *Shell Section, held in the fit", None)]
         status = [("Label", result.label), ("Candidate status", ABAQUS_STATUS), ("Optimizer status", result.status),
@@ -4661,6 +4704,15 @@ def nu_request(plate: rre.Plate, observations, references: dict, degree: int) ->
 def check_nu_request(request: onp.ProfileRequest) -> None:
     """The service's own check of a profile request, unchanged; raises ValueError with the reason."""
     onp.check_request(request)
+
+
+def nu_request_of(block: dict) -> onp.ProfileRequest:
+    """The request a shown estimated-nu12 result was made with."""
+    asked = block["request"]
+    observations = tuple(rft.Observation(int(a[0]), float(a[3]), a[1], int(a[2] or 0)) for a in block["assignments"])
+    return onp.ProfileRequest(onp.plate_from_inputs(block["plate"]), observations, asked["reference_nu"], asked["reference_ratio"],
+                              degree=int(asked["degree"]), nu_step=asked["nu_step"], ln_ratio_step=asked["ln_ratio_step"],
+                              tracking_check=bool(asked["tracking_check"]))
 
 
 def nu_source(pset: spe.PlateModalSet) -> dict:

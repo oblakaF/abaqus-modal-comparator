@@ -368,7 +368,10 @@ class SeparationTests(unittest.TestCase):
                                                        "services.plate_ritz_forward"},
                           "materials_study_panel.py": {"domain.plate_material_problem"},
                           # REAL-FIT.R1: the research tuning page draws its own result
-                          "research_tuning_model.py": {"matplotlib.backends.backend_agg", "matplotlib.figure", "numpy"}}
+                          "research_tuning_model.py": {"matplotlib.backends.backend_agg", "matplotlib.figure", "numpy"},
+                          # ABM-PLATE-H-01: drawing of the measured thickness field; the polynomial it evaluates is the domain's
+                          "thickness_model.py": {"matplotlib.backends.backend_agg", "matplotlib.figure", "matplotlib.tri", "numpy",
+                                                 "domain.plate_thickness"}}
     # "from services import x" passes the "services" entry above whatever x is, so the modules added since the list was
     # last reviewed have the exact services they may take from that package. Every module not listed takes none new.
     # ABM-PLATE-POINT-MAC-GUI-1: trial_point_mac takes numpy, scipy, modal_core and reviewed_core only; it reads the modes it
@@ -394,10 +397,17 @@ class SeparationTests(unittest.TestCase):
                                                       "standalone_plate_estimation",  # PLATE-DIRECT-ESTIMATION-01
                                                       "beam_analytical_estimation",  # CANTILEVER-BEAM-ESTIMATION-01
                                                       "standalone_isotropic_plate",  # ISOTROPIC-PLATE-ESTIMATION-01
-                                                      "orthotropic_nu_profile"},  # MATERIAL-ESTIMATION-NU-GUI-01
+                                                      "orthotropic_nu_profile",  # MATERIAL-ESTIMATION-NU-GUI-01
+                                                      # ABM-PLATE-H-01: measured thickness beside the uniform one; no Abaqus
+                                                      "thickness_distribution", "thickness_study", "mode_count_stability"},
                          "research_tuning_panel.py": {"registered_ritz_estimation", "research_frequency_stability", "research_frequency_tuning",
                                                       "sandwich_trial_candidates", "solid_forward_runner",
-                                                      "standalone_isotropic_plate", "standalone_plate_estimation"}}
+                                                      "standalone_isotropic_plate", "standalone_plate_estimation",
+                                                      "orthotropic_nu_profile",  # the mode-count check with estimated nu12
+                                                      "thickness_distribution", "thickness_study", "mode_count_stability"},
+                         "thickness_model.py": {"thickness_distribution", "thickness_study", "mode_count_stability",
+                                                "research_frequency_tuning"},
+                         "thickness_widgets.py": {"thickness_distribution", "thickness_study"}}
 
     def test_the_new_gui_imports_only_its_own_modules_and_the_read_only_services(self):
         files = sorted(NEW_GUI.glob("*.py"))
@@ -425,6 +435,8 @@ class SeparationTests(unittest.TestCase):
                                                    "research_tuning_panel.py", "review_model.py", "review_panel.py",
                                                    "shape_model.py", "shape_panel.py",
                                                    "theme.py",
+                                                   "thickness_model.py",  # ABM-PLATE-H-01: texts and drawing of the thickness study
+                                                   "thickness_widgets.py",  # ABM-PLATE-H-01: the thickness editor
                                                    "tuning_widgets.py",  # WINDOWS-PREVIEW-02: layout widgets, no service
                                                    "window.py", "workspace_state.py"])
         stdlib = set(sys.stdlib_module_names) | {"__future__"}

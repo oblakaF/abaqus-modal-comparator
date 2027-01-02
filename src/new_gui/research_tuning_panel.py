@@ -44,7 +44,7 @@ from services import thickness_study as ts
 # AUDIT-FIX-01: the program itself asks about every existing file of an export (_write_safely), also the .txt beside it
 ASKED_LATER = QFileDialog.Option.DontConfirmOverwrite
 CANCELLABLE = ("fit", "registered_fit", "stability", "uncertainty", "isotropic", "nu_profile", "specimen_ends",
-               "thickness_study", "mode_count")
+               "thickness_study", "mode_count", "comparison", "solution_check")
 QUIET_JOBS = (None, "check", "solid_check")  # jobs that never hold the file choice
 # MANUAL-USER-UX-01: the expandable part of a result that holds what its verdict rests on
 VERDICT_FOLD = "Why this verdict: separate statements, reasons and status codes"
@@ -410,6 +410,9 @@ class ResearchTuningPanel(QWidget):
         self.shown_method = ""
         self.shown_profile: Optional[td.Profile] = None  # of a single result calculated with a measured profile
         self.mode_counts: Optional[dict] = None
+        self.basis_checks: dict = {}  # of the shown result: {solution number: basis check}
+        self.thickness_pair = {ts.UNIFORM: 1, ts.VARIABLE: 1}  # the displayed solution of each thickness method
+        self._run_entries = self._compare_points = None  # what was entered when the running job started
         self.repeated: dict = {}
         self._run_profile: Optional[td.Profile] = None
         self._run_entered: Optional[float] = None
@@ -2806,7 +2809,7 @@ class ResearchTuningPanel(QWidget):
 
 
     def _thickness_extras(self) -> dict:
-        return rm.thickness_extras(self.shown_profile, self._run_entered, self.mode_counts)
+        return rm.thickness_extras(self.shown_profile, self._run_entered, self.mode_counts, self.basis_checks)
 
     def export_isotropic(self, path: Optional[str] = None) -> bool:
         if self.thickness_study is not None:
@@ -2841,7 +2844,7 @@ class ResearchTuningPanel(QWidget):
         try:
             block = rm.open_isotropic(path)
             comparison = rm.saved_comparison(rft.read_export(path), block)
-            profile, counts = rm.saved_extras(path, block)
+            (profile, counts), basis = rm.saved_extras(path, block), rm.saved_basis(path)
         except rft.TuningRefused as error:
             self._say(f"Not opened: {error}")
             return False
@@ -2850,7 +2853,7 @@ class ResearchTuningPanel(QWidget):
         self._show_isotropic(block)
         self._comparison = (block, comparison)
         self.iso_saved_path = str(path)
-        self.shown_profile, self.mode_counts = profile, counts
+        self.shown_profile, self.mode_counts, self.basis_checks = profile, counts, basis
         self._show_thickness()
         self.iso_state.setText(f"Saved isotropic result opened: {Path(path).name}. Its profile is shown as saved; the "
                                "resolution of nu and the status were computed again. No calculation was run.")
@@ -3166,7 +3169,7 @@ class ResearchTuningPanel(QWidget):
         try:
             block, source = rm.open_nu(path)
             comparison = rm.saved_comparison(rft.read_export(path), block)
-            profile, counts = rm.saved_extras(path, block)
+            (profile, counts), basis = rm.saved_extras(path, block), rm.saved_basis(path)
         except rft.TuningRefused as error:
             self._say(f"Not opened: {error}")
             return False
@@ -3184,7 +3187,7 @@ class ResearchTuningPanel(QWidget):
         self._show_nu(block, source)
         self._comparison = (block, comparison)
         self.nu_saved_path = str(path)
-        self.shown_profile, self.mode_counts = profile, counts
+        self.shown_profile, self.mode_counts, self.basis_checks = profile, counts, basis
         self._show_thickness()
         name = Path(path).name
         self.nu_saved_note.setText(f"SAVED RESULT, shown as exported from {name}. The experimental file "
@@ -3573,7 +3576,20 @@ class ResearchTuningPanel(QWidget):
         self._run_profile = self.thickness.profile(plate.length_mm, plate.width_mm)[0] if (
             self.thickness.method != ts.UNIFORM and self.standalone) else None
         self._run_entered = self.plate_thickness()
+        self._run_entries = self._entries() if self.standalone else None
         self._run_thickness = self.thickness.signature()
+
+    def _entries(self) -> tuple:
+        """What a running estimation of a standalone plate rests on, as entered now, without the thickness points, which have their
+        own state: a result of other entries is never shown as theirs."""
+        categories = getattr(self, "reg_categories", {})
+        return (self.workflow, self._nu_inputs(), self.search.text().strip(), self.search_initial, self.search_bounds,
+                str(self._plate_texts().get("nu12", "")).strip() if getattr(self, "reg_fields", None) else "",
+                categories["nu12"].value() if "nu12" in categories else "", self.iso_mode.value() if hasattr(self, "iso_mode") else "",
+                None if self.registered is None else self.registered.identity)
+
+    def _entries_changed(self) -> bool:
+        return self._run_entries is not None and self._run_entries != self._entries()
 
     def thickness_edited(self) -> None:
         """The thickness entries changed. A uniform result does not rest on them and stays; of a comparison its uniform part
@@ -3610,16 +3626,18 @@ class ResearchTuningPanel(QWidget):
         self._show_thickness()
         self.state.setText(said)
 
-    def _start_study(self, form: str, plate: rre.Plate, request, estimate: Callable, mapping=None, statement=None) -> bool:
+    def _start_study(self, form: str, plate: rre.Plate, request, estimate: Callable, mapping=None, statement=None, review=None,
+                     tracking=None) -> bool:
         """Both thickness methods in one background job, then their comparison."""
         pset, profile = self.registered, self._run_profile
         self._study_request = request
+        self.thickness_pair = {ts.UNIFORM: 1, ts.VARIABLE: 1}
         self.state.setText("Estimating with the uniform thickness, then with the measured profile...")
 
         def work(cancel, solved):
             rm._standalone_unchanged(pset)
             return ts.run(pset, plate, profile, form, request, lambda p, r, told: estimate(p, r, cancel, told), mapping, statement,
-                          cancel, solved)
+                          cancel, solved, review, tracking)
 
         return self._start("thickness_study", work)
 
@@ -3627,6 +3645,10 @@ class ResearchTuningPanel(QWidget):
         if study is None:
             self._run_profile = None
             self.state.setText("Comparison cancelled. No result.")
+            return
+        if self._entries_changed():  # another entry changed while it ran: neither part is a result of what is entered now
+            self._run_profile = None
+            self.state.setText(rm.STALE_TEXT)
             return
         if study["form"] == ts.NU_FORM:
             study["nu_source"] = self._nu_run_source
@@ -3643,6 +3665,8 @@ class ResearchTuningPanel(QWidget):
         if study is not None and self.shown_method:
             study["extras"][self.shown_method] = {"stability": self.stability, "uncertainty": self.uncertainty,
                                                   "mode_counts": self.mode_counts}
+            if self.basis_checks:
+                study["convergence"][self.shown_method] = self.basis_checks
 
     def show_method(self, method: str) -> bool:
         """Show the result of one method of the comparison; both stay as they were calculated."""
@@ -3667,11 +3691,11 @@ class ResearchTuningPanel(QWidget):
                 else:
                     result, part = payload
                     self.block, self.saved_path = part, saved
-                    self._run_plate, self._run_review, self._run_tracking = study["plates"][method], None, None
+                    self._run_plate, self._run_review, self._run_tracking = (
+                        study["plates"][method], (study.get("reviews") or {}).get(method), study.get("tracking"))
                     self.request = None
                     if not saved:
-                        bounds = tuple(tuple(item) for item in study["ranges"] or ())
-                        self.request = replace(self._study_request, bounds=bounds)
+                        self.request = study["requests"][method]
                         self._use_inputs(self._run_plate)
                     self._show_result(result)
                     if extras.get("stability"):
@@ -3680,6 +3704,7 @@ class ResearchTuningPanel(QWidget):
                         self._show_uncertainty(extras["uncertainty"])
             self._run_plate = study["plates"][method]
             self._comparison, self.mode_counts, self.shown_method = (part, comparison), extras.get("mode_counts"), method
+            self.basis_checks = study["convergence"].get(method, {})
         finally:
             self._switching = False
         self._show_thickness()
@@ -3696,18 +3721,73 @@ class ResearchTuningPanel(QWidget):
         """With a result its comparison and its mode-count check go."""
         if not self._switching:
             self.thickness_study, self.shown_method, self.shown_profile = None, "", None
-        self.mode_counts = None
+            self.thickness_pair = {ts.UNIFORM: 1, ts.VARIABLE: 1}
+        self.mode_counts, self.basis_checks = None, {}
         self._show_thickness()
 
     def result_profile(self) -> Optional[td.Profile]:
         """The thickness measurements of the shown result: of a saved one as saved."""
         return self.thickness_study["profile"] if self.thickness_study is not None else self.shown_profile
 
-    def run_mode_count(self, number: int = 1) -> bool:
-        """The shown solution estimated again from fewer records, in the background; HOLDOUT is never fitted."""
+    def shown_solution(self) -> int:
+        """The number of the solution that the further checks are made for: the displayed one."""
         part = self._compared_part()
-        if part is None or self._active is not None or self.registered is None or not part["minima"] or self.nu_block is not None or (
-                self.saved_path or self.iso_saved_path):
+        return min(self.thickness_pair[self.shown_method or ts.UNIFORM], max(len(part["minima"]), 1)) if part is not None else 1
+
+    def show_solution(self, number: int) -> None:
+        """Display another solution in the thickness part of the page. A view: nothing is selected."""
+        part = self._compared_part()
+        if part is not None and 1 <= number <= len(part["minima"]) and number != self.shown_solution():
+            self.thickness_pair[self.shown_method or ts.UNIFORM] = int(number)
+            self._show_thickness()
+            self._refresh()
+
+    def _live_part(self) -> Optional[dict]:
+        part = self._compared_part()
+        return None if part is None or self._active is not None or self.registered is None or not part["minima"] or (
+            self.saved_path or self.iso_saved_path or self.nu_saved_path) else part
+
+    def check_problem(self, number: Optional[int] = None) -> str:
+        """Why the geometry and basis check of the displayed solution cannot start; "" when it can."""
+        part, number = self._live_part(), number or self.shown_solution()
+        if part is None:
+            return "It needs a result calculated in this session."
+        if number in self.basis_checks and not self._influence_missing(number):
+            return "It is done for this solution."
+        if spe.is_tracked(part) and self.comparison() is None:
+            return "Compare the solutions first: it needs the modes that this solution follows."
+        return ""
+
+    def _influence_missing(self, number: int) -> bool:
+        study = self.thickness_study
+        return study is not None and self.shown_method == ts.VARIABLE and ts.VARIABLE in study["results"] and number not in study["influence"]
+
+    def run_solution_check(self, number: Optional[int] = None) -> bool:
+        """For the displayed solution, in the background: the frequencies on a finer Ritz basis, and for the measured profile what
+        leaving out the points of one side changes."""
+        number = number or self.shown_solution()
+        if self.check_problem(number):
+            return False
+        part, study, result, comparison = self._compared_part(), self.thickness_study, self.result, self.comparison()
+        missing, count = self._influence_missing(number), [0]
+        self._say("")
+        self.state.setText("Checking the basis and the thickness points for this solution...")
+
+        def work(cancel, solved):
+            def tell(more: int) -> None:
+                count[0] += more
+                solved(count[0])
+
+            basis = rm.live_basis_check(part, result, comparison, number, cancel, tell)
+            rows = ts.influence(study, number, cancel, tell) if missing and basis is not None else None
+            return part, number, basis, rows, basis is None or missing and rows is None
+
+        return self._start("solution_check", work)
+
+    def run_mode_count(self, number: Optional[int] = None) -> bool:
+        """The displayed solution estimated again from fewer records, in the background; HOLDOUT is never fitted."""
+        part, number = self._live_part(), number or self.shown_solution()
+        if part is None:
             return False
         pset, plate, minimum = self.registered, self._run_plate, part["minima"][min(number, len(part["minima"])) - 1]
         self._say("")
@@ -3719,6 +3799,9 @@ class ResearchTuningPanel(QWidget):
             self.state.setText("Estimating again from fewer records...")
             return self._start("mode_count", lambda cancel, solved: (part, mcs.run_isotropic(
                 pset, plate, request, part["nu_mode"], part["reference_nu"], minimum, cancel, solved)))
+        if self.nu_block is not None:
+            self.state.setText("Estimating E, G12 and nu12 again from fewer records...")
+            return self._start("mode_count", lambda cancel, solved: (part, mcs.run_nu(rm.nu_request_of(part), minimum, cancel, solved)))
         if self.result is None or self.request is None:
             return False
         if spe.is_tracked(part):
@@ -3800,6 +3883,11 @@ class ResearchTuningPanel(QWidget):
                                         "Result shown")
         self.thickness_method.changed.connect(lambda: self.show_method(self.thickness_method.value()))
         inner.addWidget(self.thickness_method)
+        self.thickness_solution = ScrollSafeCombo()
+        self.thickness_solution.setObjectName("tuningThicknessSolution")
+        self.thickness_solution.setAccessibleName("Solution the checks and the pictures belong to")
+        self.thickness_solution.activated.connect(lambda _i: self.show_solution(int(self.thickness_solution.currentData() or 1)))
+        inner.addWidget(self.thickness_solution)
         self.thickness_note = _label("", "hint")
         inner.addWidget(self.thickness_note)
         self.thickness_parts = {}
@@ -3809,6 +3897,8 @@ class ResearchTuningPanel(QWidget):
         for key, title in (("summary", "Errors of both methods"), ("parameters", "Constants and bending stiffness"),
                            ("records", "Frequencies, each method at its own constants"),
                            ("direct", "Same constants, only the thickness differs"), ("influence", "Influence of the thickness points"),
+                           ("diagnostics", "This solution: orientation, identifiability, limits"),
+                           ("basis", "This solution on a finer Ritz basis"),
                            ("residuals", "Thickness measurements"), ("counts", "Stability with the number of records"),
                            ("attempts", "Every attempt of the search")):
             caption, box = _label(title, "sectionTitle"), QVBoxLayout()
@@ -3833,6 +3923,10 @@ class ResearchTuningPanel(QWidget):
         self.mode_count_button.clicked.connect(lambda: self.run_mode_count())
         row = QHBoxLayout()
         row.addWidget(self.mode_count_button)
+        self.solution_check_button = Button("Check thickness points and basis")
+        self.solution_check_button.setObjectName("tuningSolutionCheck")
+        self.solution_check_button.clicked.connect(lambda: self.run_solution_check())
+        row.addWidget(self.solution_check_button)
         row.addStretch(1)
         inner.addLayout(row)
         holder.setVisible(False)
@@ -3842,7 +3936,10 @@ class ResearchTuningPanel(QWidget):
         """Experiment, U and V of one record in one colour scale."""
         study, record = self.thickness_study, self.thickness_record.currentData()
         self.thickness_shapes.show_drawing(None if study is None or record is None else (
-            lambda w, h, s: tm.shape_picture(study, 1, 1, record, w, h, s)))
+            lambda w, h, s: tm.shape_picture(study, *self._pair(), record, w, h, s)))
+
+    def _pair(self) -> tuple:
+        return self.thickness_pair[ts.UNIFORM], self.thickness_pair[ts.VARIABLE]
 
     def _show_thickness(self) -> None:
         if not hasattr(self, "thickness_card"):
@@ -3861,13 +3958,17 @@ class ResearchTuningPanel(QWidget):
                 self.thickness_method.set_value(self.shown_method)
             self.thickness_method.buttons[1].setEnabled(ts.VARIABLE in study["results"])
             said.append("Comparison incomplete: " + study["incomplete"] if study["incomplete"] else ts.NO_WINNER)
+            u, v = self._pair()
+            if study["links_note"]:
+                said.append(study["links_note"])
             if ts.VARIABLE in study["results"]:
-                tables.update(summary=(tm.SUMMARY_HEADERS, tm.summary_rows(study)),
-                              parameters=(tm.PARAMETER_HEADERS, tm.parameter_rows(study)),
-                              records=(tm.METHOD_HEADERS, tm.method_rows(study)),
+                tables.update(summary=(tm.SUMMARY_HEADERS, tm.summary_rows(study, u, v)),
+                              parameters=(tm.PARAMETER_HEADERS, tm.parameter_rows(study, u, v)),
+                              records=(tm.METHOD_HEADERS, tm.method_rows(study, u, v)),
                               direct=(tm.DIRECT_HEADERS, tm.direct_rows(study["direct"][0]) if study["direct"] else ()),
-                              influence=(tm.INFLUENCE_HEADERS, tm.influence_rows(study)))
-                pictures["errors"] = lambda w, h, s: tm.error_picture(study, 1, 1, w, h, s)
+                              influence=(tm.INFLUENCE_HEADERS, tm.influence_rows(study, v)))
+                pictures["errors"] = lambda w, h, s: tm.error_picture(study, u, v, w, h, s)
+                said += [ts.correspondence_text(study), tm.SUMMARY_NOTE, tm.control_text(study, u)]
         if profile is not None:
             facts = td.evaluate(profile)
             tables["residuals"] = (tm.RESIDUAL_HEADERS, tm.residual_rows(facts))
@@ -3876,6 +3977,20 @@ class ResearchTuningPanel(QWidget):
         part = self._compared_part()
         if part is not None and (plate_result or self.iso_block is not None or self.nu_block is not None):
             said.append(rm.applicability_text(part["plate"]))
+        number = self.shown_solution()
+        solutions = range(1, len(part["minima"]) + 1) if part is not None and shown else ()
+        if self.thickness_solution.count() != len(solutions):
+            self.thickness_solution.clear()
+            for k in solutions:
+                self.thickness_solution.addItem(f"Solution {k}", k)
+        self.thickness_solution.setVisible(len(solutions) > 1)
+        self.thickness_solution.setCurrentIndex(number - 1 if solutions else -1)
+        basis = self.basis_checks.get(number)
+        if basis is not None:
+            tables["basis"] = (tm.BASIS_HEADERS, tm.basis_rows(basis))
+            said.append(tm.basis_text(basis))
+        if plate_result and len(result.minima) >= number:
+            tables["diagnostics"] = (tm.DIAGNOSTIC_HEADERS, tm.diagnostic_rows(result.minima[number - 1], result.parameter_names))
         if self.mode_counts is not None:
             counts = self.mode_counts
             tables["counts"] = (tm.COUNT_HEADERS, tm.count_rows(counts))
@@ -3885,7 +4000,7 @@ class ResearchTuningPanel(QWidget):
             block = self.block
             if tm.survey_of(result) is not None:
                 pictures["survey"] = lambda w, h, s: tm.survey_picture(result, block["minima"], w, h, s)
-        self.thickness_note.setText("\n".join(said))
+        self.thickness_note.setText("\n".join(text for text in said if text))
         for key, (caption, box) in self.thickness_parts.items():
             headers, rows = tables[key]
             caption.setVisible(bool(rows))
@@ -4329,6 +4444,7 @@ class ResearchTuningPanel(QWidget):
             return False
         statement = self.mapping_statement() if self.mapping is not None else None
         mapping = self.mapping if statement is not None and not spe.statement_problems(statement) else None
+        self._compare_points = (self.mapping, statement)
         fixed = part is self.block
         tracking = self._run_tracking if fixed and spe.is_tracked(part) else None
         pset, result, request, review = self.registered, self.result if fixed else None, self.request, self._run_review
@@ -4564,7 +4680,7 @@ class ResearchTuningPanel(QWidget):
                 else:
                     spe.check_request(self.registered, plate, request)  # every refusal, before anything starts
                 if self.thickness.method == ts.COMPARE:
-                    ts.check(plate, self.thickness.profile(plate.length_mm, plate.width_mm)[0], ts.FIXED_FORM, tracking is not None)
+                    ts.check(plate, self.thickness.profile(plate.length_mm, plate.width_mm)[0], ts.FIXED_FORM)
             else:
                 review = self.review if rre.review_is_current(self.review, self.registered, plate, request.degree) else None
                 rre.tracked_request(self.registered, plate, request, review)  # every refusal, before anything starts
@@ -4597,7 +4713,7 @@ class ResearchTuningPanel(QWidget):
             uniform = plate
             return self._start_study(ts.FIXED_FORM, plate, request, lambda p, r, cancel, told: spe.run_estimation(
                 rset, p, r, cancel, told, ranges if p == uniform else None), self.mapping if self._mapping_stated() else None,
-                self.mapping_statement() if self._mapping_stated() else None)
+                self.mapping_statement() if self._mapping_stated() else None, review, tracking)
         self.state.setText("Checking the source files and fitting...")
         if self.standalone:
             return self._start("registered_fit", lambda cancel, solved: rm.run_standalone(rset, plate, request, ranges,
@@ -4852,14 +4968,20 @@ class ResearchTuningPanel(QWidget):
     def repeated_text(self) -> str:
         if not self.repeated:
             return ""
-        pairs = ", ".join(f"{record} (like {other})" for record, other in self.repeated.items())
-        return f"Nearly the same shape and frequency as an earlier record: {pairs}. Left out until you choose a use for them."
+        pairs = ", ".join(f"{record} (like {other})" for record, other in self.repeated.items() if other is not None)
+        unsure = ", ".join(str(record) for record, other in self.repeated.items() if other is None)
+        return " ".join(text for text in (
+            f"Nearly the same shape and frequency as an earlier record: {pairs}." if pairs else "",
+            f"Not certain to be a mode, by the classification of the file: {unsure}." if unsure else "",
+            "Left out until you choose a use for them.") if text)
 
     def _show_records(self) -> None:
         records = self.sources.records
         # ABM-PLATE-H-01: a record that may repeat another one is left out of the proposal until the user puts it back
         self.repeated = {record: other for record, other, _mac in (spe.repeated_records(self.registered) if self.standalone
                                                                    and self.registered is not None else ())}
+        if self.standalone and self.registered is not None:  # kept as read; only the user can put such a record into a FIT
+            self.repeated.update({record: None for record in self.registered.ambiguous if record not in self.repeated})
         self._show_file_notes()
         holdout = set(rm.default_holdout([item for item in records if item[0] not in self.repeated]))
         # ABM-AUD-1: a grid of named controls, not a table with cell widgets: Qt does not expose a table's cell widgets to
@@ -5028,7 +5150,7 @@ class ResearchTuningPanel(QWidget):
             return self.open_thickness_study(path)
         try:
             result, stability, block, saved_sources = rm.open_saved_fe(path)
-            profile, counts = rm.saved_extras(path, block) if rm.is_standalone(block) else (None, None)
+            (profile, counts), basis = (rm.saved_extras(path, block), rm.saved_basis(path)) if rm.is_standalone(block) else ((None, None), {})
             comparison = rm.saved_comparison(rft.read_export(path), block, result) if rm.is_standalone(block) else None
         except rft.TuningRefused as error:
             self._say(f"Not opened: {error}")
@@ -5051,7 +5173,7 @@ class ResearchTuningPanel(QWidget):
         self._show_result(result)
         if stability:
             self._show_stability(stability)
-        self.shown_profile, self.mode_counts = profile, counts
+        self.shown_profile, self.mode_counts, self.basis_checks = profile, counts, basis
         self._show_thickness()
         self._show_summary()  # with the stability part and the name of the saved file's snapshot
         self.saved_note.setText(rm.SAVED_NOTE.format(name=Path(path).name)
@@ -5109,6 +5231,8 @@ class ResearchTuningPanel(QWidget):
             self.state.setText(f"Stability check: {count} surrogate solves...")
         elif token == self._token and self._active == "nu_profile":
             self.state.setText(f"Profile over nu12 and G12 / E: {count} Ritz solves...")
+        elif token == self._token and self._active in ("thickness_study", "mode_count", "comparison", "solution_check"):
+            self.state.setText(f"{self.state.text().split('...')[0]}... {count} model solves")
 
     def _done(self, token: int, kind: str, value) -> None:
         if token != self._token:
@@ -5166,12 +5290,31 @@ class ResearchTuningPanel(QWidget):
         elif kind == "fit":
             self._show_result(value)
         elif kind == "comparison":  # GUI-PREVIEW-R2
-            if value[1] is not None:
+            if value[1] is None:
+                self.state.setText("Comparison of the solutions cancelled. The result is unchanged.")
+            elif value[0] is not self._compared_part():  # the result it belongs to is gone
+                self.state.setText(rm.STALE_TEXT)
+            else:
+                if self._compare_points != (self.mapping, self.mapping_statement() if self.mapping is not None else None):
+                    value = (value[0], spe.without_shapes(value[1], "The stated positions of the measurement points changed during the "
+                                                                    "comparison. Compare the shapes again."))
                 self._comparison = value
                 if self.thickness_study is not None:
                     self.thickness_study["comparisons"][self.shown_method] = value[1]
         elif kind == "thickness_study":  # ABM-PLATE-H-01
             self._study_done(value)
+        elif kind == "solution_check":
+            part, number, basis, rows, cancelled = value
+            if cancelled:
+                self.state.setText("Check cancelled. The result is unchanged.")
+            elif part is self._compared_part():
+                self.basis_checks = {**self.basis_checks, number: basis}
+                if self.thickness_study is not None:
+                    self.thickness_study["convergence"][self.shown_method] = self.basis_checks
+                    if rows is not None:
+                        self.thickness_study["influence"][number] = rows
+                self.state.setText("Basis and thickness points checked for this solution.")
+                self._show_thickness()
         elif kind == "mode_count":
             if value[1] is None:
                 self.state.setText("Check cancelled. The result is unchanged.")
@@ -5184,6 +5327,8 @@ class ResearchTuningPanel(QWidget):
         elif kind == "isotropic":  # ISOTROPIC-PLATE-ESTIMATION-01
             if value is None:
                 self.state.setText("Isotropic estimation cancelled. No result.")
+            elif self._entries_changed():
+                self.state.setText(rm.STALE_TEXT)
             else:
                 self._show_isotropic(value)
                 self._take_profile()
@@ -5201,6 +5346,11 @@ class ResearchTuningPanel(QWidget):
                 self.state.setText(f"Inputs assessed: {value['refits']} refits, one input changed at a time.")
         elif kind == "registered_fit":
             result, block = value
+            if self.standalone and result.status != rft.CANCELLED and self._entries_changed():
+                self.request = None
+                self.state.setText(rm.STALE_TEXT)
+                self._refresh()
+                return
             self.block = block
             if block is not None and self.sources is not None:
                 self._use_inputs(self._run_plate)
@@ -5253,10 +5403,11 @@ class ResearchTuningPanel(QWidget):
             if self.shown_method and not study.get("path"):
                 self._sync_extras()
             parts = tuple(part for m in (ts.UNIFORM, ts.VARIABLE) for part in (
-                *((study["extras"].get(m) or {}).get(k) for k in ("stability", "uncertainty", "mode_counts")), study["comparisons"].get(m)))
+                *((study["extras"].get(m) or {}).get(k) for k in ("stability", "uncertainty", "mode_counts")), study["comparisons"].get(m),
+                *(study["convergence"].get(m) or {}).values(), *((study["influence"] or {}).values() if m == ts.VARIABLE else ())))
             fit, nu, iso = ((None if key is None else (study, *parts)) for key in (fit, nu, iso))
-        elif self.mode_counts is not None:
-            fit, nu, iso = ((None if key is None else (*key, self.mode_counts)) for key in (fit, nu, iso))
+        elif self.mode_counts is not None or self.basis_checks:
+            fit, nu, iso = ((None if key is None else (*key, self.mode_counts, *self.basis_checks.values())) for key in (fit, nu, iso))
         beam = None if self.beam_block is None or self.beam_saved_path is not None else (self.beam_block,)
         sandwich = None if self.sandwich_result is None else (self.sandwich_result,)
         return ((UNSAVED_FIT, fit), (UNSAVED_NU, nu), (UNSAVED_ISOTROPIC, iso), (UNSAVED_BEAM, beam),
@@ -6152,8 +6303,9 @@ class ResearchTuningPanel(QWidget):
         self.progress.setVisible(running and not solid_running)
         self.export_button.setEnabled(not running and live)
         part = self._compared_part()
-        self.mode_count_button.setEnabled(self._active is None and part is not None and self.nu_block is None and bool(part["minima"])
-                                          and self.registered is not None and not (self.saved_path or self.iso_saved_path))
+        self.mode_count_button.setEnabled(self._live_part() is not None and not spe.is_tracked(part))
+        self.solution_check_button.setEnabled(not self.check_problem())
+        self.solution_check_button.setToolTip(self.check_problem())
         why = rm.abaqus_export_unavailable(self.result, self.sources, self.block is not None, self.saved_path is not None)
         count = len(rm.abaqus_candidates(self.result)) if not why else 0
         self.abaqus_button.setEnabled(not running and not why)

@@ -233,6 +233,8 @@ def sensitivity_section(current: Solution, comparison: Optional[dict], result=No
         lines = [(int(r["record"]), ranks.get(int(r["record"])), [r[n] for n in names]) for r in result.sensitivity]
     else:
         return None
+    along = [(r["record"], r["rank"], [r["material_sensitivity"][n] for n in names]) for r in (item or {"rows": ()})["rows"]
+             if r.get("material_sensitivity")]
     unit = (comparison or {}).get("nu_sensitivity") == spe.NU_PER_UNIT
     heads = [NAMES[n] + (" (per unit)" if unit and n.startswith("nu") else "") + (" (fixed)" if n in held else "") for n in names]
     top = max([abs(v) for _r, _k, values in lines for v in values if v is not None] + [0.5])
@@ -244,7 +246,11 @@ def sensitivity_section(current: Solution, comparison: Optional[dict], result=No
            if unit else ""),
         tables=(Table(("Record", "Model mode", *heads), tuple(
             (str(r), str(k), *("—" if v is None else f"{v:+.4f}" for v in values)) for r, k, values in lines),
-            "Exact numbers"),))
+            "Exact numbers" + (", along the plate axes" if along else ""), "Each value changes alone; ν12 along the length is held."
+            if along else ""),) + ((Table(("Record", "Model mode", *heads), tuple(
+                (str(r), str(k), *("—" if v is None else f"{v:+.4f}" for v in values)) for r, k, values in along),
+                "Along the turned material", "The material's own ν12 is held, so ν12 along the length follows E1 and E2; the last column "
+                "is per unit of the material's ν12."),) if along else ()))
 
 
 def effects_section(solutions: tuple, plate: dict, ranges: dict) -> Optional[Section]:
@@ -351,13 +357,21 @@ def _search_tables(result) -> list:
         facts.append(("Largest admissible E2 / E1 with this ν12", f"{domain['largest_E2_over_E1']:.4g}"))
     if domain.get("worse_minima_not_listed"):
         facts.append(("Further local solutions, worse than all listed", str(len(domain["worse_minima_not_listed"]))))
+    oriented = result.initialization.get("orientation_search") or {}
+    if oriented.get("turned"):
+        facts.append(("Starts as stated and turned by 90°", f"{oriented['stated']['starts']} and {oriented['turned']['starts']}"))
+    if oriented:
+        facts.append(("Orientation search", oriented["note"]))
     facts.append(("Model solves", str(result.evaluations)))
     tables.append(Table(("Identifiability", "Value"), tuple(facts), "Identifiability"))
     return tables
 
 
 def _fixed_parameters(result, block, number: int, values: dict) -> tuple:
-    status, sd = result.status, (result.log_sd or {}) if number == 1 else {}
+    status, own = result.status, result.minima[number - 1] if number <= len(result.minima) else {}
+    facts = own.get("diagnostics")  # of this solution itself; an earlier file has them for the first one only
+    sd = (facts.get("log_sd") or {}) if facts is not None else (result.log_sd or {}) if number == 1 else {}
+    limits = facts.get("active_bounds") or () if facts is not None else result.active_bounds if number == 1 else ()
     treatment = {rft.SUPPORTED: ESTIMATED, rft.STARTS_DISAGREE: "Estimated, not unique",
                  rft.MIRROR: "Estimated, axis unresolved"}.get(status, "Not an estimate")
     if rm.quality_of(result).get("verdict") != rft.FIT_WITHIN and status in (rft.SUPPORTED, rft.MIRROR):
@@ -366,8 +380,8 @@ def _fixed_parameters(result, block, number: int, values: dict) -> tuple:
     for name in result.parameter_names:
         if name not in values:
             continue
-        spread = f"±{math.expm1(sd[name]):.2%} (1σ of the fit scatter)" if name in sd and status in (rft.SUPPORTED, rft.MIRROR) else "—"
-        if number == 1 and name in result.active_bounds:
+        spread = f"±{math.expm1(sd[name]):.2%} (1σ of the fit scatter)" if name in sd and status in spe.SHOWN_STATUSES else "—"
+        if name in limits:
             spread = "at the search limit"
         rows.append(({"E": "E1 = E2", "E1": "E1 (along length)", "E2": "E2 (along width)"}.get(name, name), modulus(values[name]),
                      treatment, spread))
@@ -375,10 +389,18 @@ def _fixed_parameters(result, block, number: int, values: dict) -> tuple:
     stated = {rre.MEASURED: "measured value", rre.DECLARED: "research assumption"}.get(categories[4] if len(categories) > 4 else "",
                                                                                        "entered value")
     nu, held = values.get("nu12", block["plate"]["nu12"]), float(block["plate"]["nu12"])
-    turned = rft.is_turned({"nu12": nu}, held)
+    turned = rft.is_turned({**own, "nu12": nu}, held)
     rows.append(("ν12 (along length)" if turned else "ν12", f"{nu:.4g}", FIXED,
                  f"from the stated {held:g}: material axis 1 lies along the width here" if turned else stated + ", not estimated"))
     return tuple(rows)
+
+
+def _own_rows(result, number: int, first: tuple) -> tuple:
+    """The frequencies of another solution from its own saved residuals; () in a file without them."""
+    kept = {int(r["record"]): r for r in ((result.minima[number - 1].get("diagnostics") or {}).get("rows") or ())} if (
+        number <= len(result.minima)) else {}
+    return tuple(Row(r.record, r.use, r.hz, kept[r.record]["model_hz"] if r.record in kept else None,
+                     kept[r.record]["rank"] if r.record in kept else None) for r in first) if kept else ()
 
 
 def fixed_view(result: rft.TuningResult, block: dict, stability: Optional[dict] = None, uncertainty: Optional[dict] = None,
@@ -405,7 +427,7 @@ def fixed_view(result: rft.TuningResult, block: dict, stability: Optional[dict] 
         solutions.append(Solution(number, values, _fixed_parameters(result, block, number, {**values, "nu12": own}),
                                   result.rms_fit_after if number == 1 else m.get("fit_rms_ln"),
                                   result.rms_holdout_after if number == 1 else m.get("holdout_rms_ln"),
-                                  first if number == 1 else _compared_rows(item) if item else (),
+                                  first if number == 1 else _compared_rows(item) if item else _own_rows(result, number, first),
                                   _stiffness_table(bending) if bending else None, bending))
     solutions = tuple(solutions)
     current = _shown(solutions, chosen)
@@ -417,7 +439,8 @@ def fixed_view(result: rft.TuningResult, block: dict, stability: Optional[dict] 
     if stability:
         statistics += [Table(("Question", "Verdict", "Basis"), rm.assessment_rows(stability), "Leave-one-out stability"),
                        Table(rm.stability_headers(stability), rm.stability_rows(stability), "Each estimation record left out once")]
-    advanced = _search_tables(result) + [
+    own = tm.diagnostic_rows(result.minima[current.number - 1], result.parameter_names) if current.number <= len(result.minima) else ()
+    advanced = [Table(tm.DIAGNOSTIC_HEADERS, own, "This solution: orientation, identifiability, limits")] + _search_tables(result) + [
         Table(("Statement", "Verdict", "Basis"), rm.statement_rows(block), "What is and is not established"),
         Table(("Item", "Value"), rm.fit_quality_rows(result), "Fit quality"),
         Table(rm.identity_headers(block), rm.identity_rows(block), "Mode identity of each record"),
@@ -642,14 +665,18 @@ def _thickness_sections(engine, view: View, pair: tuple) -> list:
         counted = [s for s in (study["comparisons"].get(m) for m in (ts.UNIFORM, ts.VARIABLE)) if s]
         records = tuple(int(r) for r, _hz in (counted[0]["solutions"][0].get("shapes") or {}).get("records", ())) if counted else ()
         letters = tuple(chr(64 + n) for n in u_v)
-        tables = [Table(tm.SUMMARY_HEADERS, tm.summary_rows(study, *u_v), f"Errors (U: solution {letters[0]}, V: solution {letters[1]})"),
-                  Table(tm.PARAMETER_HEADERS, tm.parameter_rows(study, *u_v), "Constants and bending stiffness"),
+        tables = [Table(tm.SUMMARY_HEADERS, tm.summary_rows(study, *u_v), f"Errors (U: solution {letters[0]}, V: solution {letters[1]})",
+                        tm.SUMMARY_NOTE),
+                  Table(tm.PARAMETER_HEADERS, tm.parameter_rows(study, *u_v), "Constants and bending stiffness", tm.control_text(study, u_v[0])),
                   Table(tm.METHOD_HEADERS, tm.method_rows(study, *u_v), "Frequencies, each method at its own constants",
-                        "Error = calculated / measured − 1. MAC is a check of the shapes; it selects nothing.")]
+                        "Error = calculated / measured − 1. MAC is a check of the shapes; it selects nothing. "
+                        + ts.correspondence_text(study))]
         tables += [Table(tm.DIRECT_HEADERS, tm.direct_rows(item), f"Same constants for all three: {item['name']}",
-                         "Only the thickness differs. Modes are followed from the uniform to the measured profile.")
+                         "Only the thickness differs. Modes are followed by shape; a group {…} has no single frequencies to compare. "
+                         + study["links_note"])
                    for item in study["direct"]]
-        tables.append(Table(tm.INFLUENCE_HEADERS, tm.influence_rows(study), "Influence of the thickness points"))
+        tables.append(Table(tm.INFLUENCE_HEADERS, tm.influence_rows(study, u_v[1]),
+                            f"Influence of the thickness points on V, solution {letters[1]}"))
         sections.append(Section("thickness", "Uniform (U) and measured (V) thickness", tuple(t for t in tables if t.rows),
                                 note=ts.NO_WINNER, picture=lambda w, h, s: tm.error_picture(study, *u_v, w, h, s),
                                 shape_records=records, shape_draw=lambda record: lambda w, h, s: tm.shape_picture(
@@ -660,12 +687,17 @@ def _thickness_sections(engine, view: View, pair: tuple) -> list:
             Table(tm.RESIDUAL_HEADERS, tm.residual_rows(facts), "Every measured place")),
             note=tm.terms_text(facts["fit"]["terms"]), picture=lambda w, h, s: tm.profile_picture(profile, facts, w, h, s)))
     counts = engine.mode_counts
-    if counts is not None or (view.kind != "profile" and not view.saved):
+    if counts is not None or not view.saved:
         sections.append(Section("counts", "Stability with the number of records", () if counts is None else (
             Table(tm.COUNT_HEADERS, tm.count_rows(counts), "The same estimation from fewer records"),),
-            note="Solution A is estimated again from the lowest records only, more of them each time. The records kept back are never "
-                 "fitted, and the ranks do not change.",
+            note="The displayed solution is estimated again from the lowest records only, more of them each time. The records kept back "
+                 "are never fitted, and the ranks do not change.",
             picture=None if counts is None else (lambda w, h, s: tm.count_picture(counts, w, h, s))))
+    basis = engine.basis_checks.get(view.current.number)
+    if basis is not None or not view.saved:
+        sections.append(Section("basis", "Finer Ritz basis and thickness points", () if basis is None else (
+            Table(tm.BASIS_HEADERS, tm.basis_rows(basis), f"Solution {view.current.letter}"),), note=tm.basis_text(basis) or (
+            "Repeats the displayed solution on a finer basis; for the measured thickness also without the points of one side.")))
     if view.kind == "fixed":
         result, minima = engine.result, engine.block["minima"]
         rows, drawn = tm.attempt_rows(result), tm.survey_of(result) is not None
